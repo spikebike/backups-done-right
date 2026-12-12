@@ -1,7 +1,7 @@
 # Cryptographic Hardening & Post-Quantum Roadmap
 
 **Created:** 2026-12-11  
-**Baseline:** Go `1.27.5` (`go.mod` minimum `1.26.1`), `github.com/libp2p/go-libp2p v0.48.0`  
+**Baseline:** Go `1.27.5` (`go.mod` pinned to `1.27.5`), `github.com/libp2p/go-libp2p v0.52.0`, `github.com/libp2p/go-libp2p-kad-dht v0.43.1`  
 **Purpose:** Track cryptographic, post-quantum (PQC), CNSA 2.0, and AI-guided threat recommendations for Backups Done Right (BDR) so each item can be discussed, prioritized, and implemented without anything getting dropped.
 
 ---
@@ -25,7 +25,7 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
 | :--- | :--- | :--- | :--- |
 | **Data at Rest (Client → Shards)** | XChaCha20-Poly1305 (256-bit key from `mnemonic` or optional `crypto.shared_key`) + **keyed BLAKE3** convergent nonces (HKDF-derived) | `internal/crypto/crypto.go`, `internal/crypto/identity.go`, `cmd/client/main.go` | **Hardened (1.2 Done).** ~128-bit PQ confidentiality vs. Grover’s algorithm; eliminates unkeyed file-confirmation leakage while allowing opt-in cross-client deduplication via `crypto.shared_key`. |
 | **Transport Key Exchange (In-Transit)** | **TLS 1.3 only** on QUIC v1 & TCP (`p2p.TLSOnlySecurity()`, Noise disabled) running on **Go 1.27.5** | `internal/p2p/security.go`, `cmd/server/main.go`, `cmd/client/main.go` | **Hardened (1.1 Done + Go 1.27.5).** Go 1.27.5 demotes 256-bit ECC by default (`tlsdemote256ecc`): order is `X25519MLKEM768` → `SecP256r1MLKEM768` → `SecP384r1MLKEM1024` → `MLKEM1024` → `CurveP384` → `CurveP521` → `X25519` → `CurveP256`, and ClientHello sends `{X25519MLKEM768, CurveP384}` initial shares. No Noise downgrade possible. |
-| **Ephemeral TLS Certificates** | Hardcoded `ecdsa.GenerateKey(elliptic.P256(), ...)` inside `go-libp2p@v0.48.0` (`p2p/security/tls/crypto.go:243`), 100-year cert lifetime (per process) | Upstream `go-libp2p` | **Still P-256** (unchanged through `go-libp2p v0.52.0`). Per-process handshake wrapper only—cannot retroactively decrypt ML-KEM sessions—but misaligned with P-384 / CNSA 2.0 guidance. |
+| **Ephemeral TLS Certificates** | Hardcoded `ecdsa.GenerateKey(elliptic.P256(), ...)` inside `go-libp2p@v0.52.0` (`p2p/security/tls/crypto.go:243`), 100-year cert lifetime (per process) | Upstream `go-libp2p` | **Option B Adopted (2.2 Done).** Per-process handshake wrapper only—cannot retroactively decrypt ML-KEM sessions. Upgraded to `go-libp2p v0.52.0` + `quic-go v0.64.1` + Go `1.27.5` with automated PQ TLS 1.3 regression test; tracking upstream for P-384/ML-DSA cert rotation. |
 | **Long-Term Identities & Recovery Integrity** | **Deterministic ECDSA P-384** default (`identity_key_type: "p384"`, optional `"ed25519"` legacy); **64-byte keyed BLAKE3 MAC** for recovery shards | `internal/crypto/identity.go`, `internal/crypto/libp2p.go` | **Hardened (1.3 & 2.1 Done).** Recovery MAC is 100% PQ; `libp2p.go` resolves remote keys via connection/Peerstore (`PubKeyHexForStream`/`PubKeyHexForPeer`) and parses PKIX (ECDSA/Ed25519) + self-describing libp2p protobuf keys. `MasterKey` is independent of identity curve. |
 | **Per-Peer Storage Encryption** | Streaming **XChaCha20** per peer (`DerivePeerKey` + deterministic piece nonce) with O(1) challenge seeking & zero-DB rescue | `internal/server/crypto.go`, `outbound_worker.go`, `engine.go`, `rescue.go`, `challenge_worker.go` | **Hardened (2.3 Done).** Exact 256 MB pieces, zero RAM spike; hides client blob boundaries, nonces, and zero-padding from remote peers and decorrelates mirrored shards across peers. |
 | **DoS / Resource Bounds** | Tuned `libp2p` `ResourceManager` (`NewServerResourceManager` / `NewClientResourceManager`); `MaxMessageSize = 512 MB` in Cap'n Proto decoder | `internal/p2p/security.go`, `internal/server/peer_client.go` | **libp2p bounds hardened (1.4 Done).** Cap'n Proto `MaxMessageSize` still 512 MB (**Item 3.4**). |
@@ -69,19 +69,13 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
     3. Updated `AddPeer` and `RegisterAndHandshakeDHT` to connect and populate Peerstore when a PeerID does not inline its public key (e.g. P-384).
   * **Benefit:** Removes Ed25519 lock-in, upgrades default node identities to CNSA 2.0's P-384 floor immediately, maintains full interop with legacy Ed25519 peers, and prepares the schema for future PQ PeerIDs.
 
-- [ ] **2.2 Eliminate Hardcoded P-256 Ephemeral TLS Certs & Prefer `SecP384r1MLKEM1024`**
-  * **Where:** Upstream `go-libp2p` (or optional custom package `internal/p2p/tls`) + `cmd/server/main.go`, `cmd/client/main.go`
-  * **Go 1.27.5 Impact (Verified in stdlib `crypto/tls/defaults.go` & `handshake_client.go`):**
-    * Go 1.27.5 enables `tlsdemote256ecc` by default: key-exchange preference is `X25519MLKEM768` → `SecP256r1MLKEM768` → `SecP384r1MLKEM1024` → `MLKEM1024` → **`CurveP384` → `CurveP521`** → `X25519` → `CurveP256`, and ClientHello sends `{X25519MLKEM768, CurveP384}` initial key shares (dropping standalone X25519 fallback).
-    * Go 1.27.5 also ships native **`crypto/mldsa`** (FIPS 204: `MLDSA44`, `MLDSA65`, `MLDSA87`) and native ML-DSA TLS 1.3 certificate support in `crypto/tls`.
-    * Remaining gap in `go-libp2p`: through `v0.52.0` (Nov 14, 2026), `p2p/security/tls/crypto.go:243` still hardcodes `elliptic.P256()` for the ephemeral per-process cert (100-year validity) and does not expose `CurvePreferences` (so Go prefers `X25519MLKEM768` ahead of `SecP384r1MLKEM1024`).
-  * **Upstream `go-libp2p` Timeline Outlook:**
-    * *P-384 long-term PeerIDs:* Already supported today (**Item 2.1**).
-    * *P-384 ephemeral TLS cert:* No published release yet, but wire-compatible under the existing libp2p TLS spec (single-line/option change), so likely near-term (weeks to a few months) following Dec 2026 Chrome/OpenSSH/NSA announcements.
-    * *Native PQ PeerIDs (ML-DSA in libp2p specs/multiformats):* Longer-term (6–18+ months) due to cross-implementation spec alignment.
-  * **Options:**
-    * **Option A (Custom BDR TLS Transport — Deferred):** Register a custom transport (`/bdr/tls/2.0.0`) using short-lived **ECDSA P-384** or **ML-DSA-87** certs (via Go 1.27.5 stdlib) and `CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.X25519MLKEM768}`. Downside: requires wrapping `go-libp2p`’s QUIC transport too and complicates public IPFS DHT interop until private DHT (**3.2**) is in place.
-    * **Option B (Recommended — Track Upstream `go-libp2p` + Pair with 2.1 & 3.1):** Rely on Go 1.27.5’s automatic `X25519MLKEM768` + `CurveP384` fallback via standard `libp2ptls` now, upgrade `go-libp2p` (currently `v0.48.0`, latest `v0.52.0+`) as upstream lands P-384/ML-DSA cert support, and achieve true quantum-safe peer authentication early via **Item 3.1** using Go 1.27.5’s stdlib `crypto/mldsa`.
+- [x] **2.2 Eliminate Hardcoded P-256 Ephemeral TLS Certs & Prefer `SecP384r1MLKEM1024` (Option B Adopted)**
+  * **Where:** `go.mod`, `go.sum`, `internal/p2p/security_test.go`
+  * **Decision & Action Taken (Option B):**
+    1. Pinned `go.mod` to **Go `1.27.5`** (enforcing Go 1.27's `tlsdemote256ecc` + `{X25519MLKEM768, CurveP384}` defaults and unlocking stdlib `crypto/mldsa` for Item 3.1).
+    2. Upgraded `github.com/libp2p/go-libp2p` (`v0.48.0` → `v0.52.0`), `github.com/libp2p/go-libp2p-kad-dht` (`v0.39.0` → `v0.43.1`), `quic-go` (`v0.59.0` → `v0.64.1`), and `golang.org/x/crypto` (`v0.49.0` → `v0.59.0`).
+    3. Verified `v0.52.0` still hardcodes `elliptic.P256()` in `p2p/security/tls/crypto.go:243`; deferred custom TLS/QUIC transport forking (Option A) to keep full QUIC & DHT compatibility while tracking upstream `go-libp2p` for P-384/ML-DSA ephemeral cert support.
+    4. Added live regression tests in `internal/p2p/security_test.go` (`TestLibp2pTLSNegotiatesPostQuantumHybridKeyExchange` asserting `X25519MLKEM768` / ML-KEM hybrid negotiation on TLS 1.3, and `TestQUICWithTLSOnlyAndP384Identities` verifying QUIC v1 + P-384 Peerstore resolution).
 
 - [x] **2.3 Wire Up Per-Peer Piece Obfuscation (`DerivePeerKey`)**
   * **Where:** `internal/server/crypto.go` (`DerivePeerKey`, `DerivePeerPieceNonce`, `NewPeerCipherReader`, `XORPeerPieceBytes`, `XORPeerPieceRangeAt`), `internal/server/outbound_worker.go`, `internal/server/engine.go`, `internal/server/rescue.go`, `internal/server/challenge_worker.go`
@@ -131,7 +125,7 @@ Use this section to capture decisions as we discuss each item:
 | 1.3 Symmetric MAC for recovery shards | **Done** (64-byte keyed BLAKE3 MAC via HKDF-BLAKE3, constant-time verify) | Tier 1 |
 | 1.4 `rcmgr` resource limits | **Done** (`NewServerResourceManager` + `NewClientResourceManager`, protocol + per-peer caps) | Tier 1 |
 | 2.1 Crypto-agile identities / P-384 | **Done** (deterministic FIPS 186-5 P-384 default + `identity_key_type` legacy `"ed25519"` opt-in + Peerstore/protobuf key agility; P-384↔P-384 & P-384↔Ed25519 E2E verified) | Tier 2 |
-| 2.2 Custom TLS transport vs. upstream `go-libp2p` | **Option B recommended** — Go 1.27.5 already gives `X25519MLKEM768` + `CurveP384` fallback by default; defer custom TLS fork, track upstream `go-libp2p` (`v0.52.0+`) for P-384 ephemeral cert, and use Go 1.27.5 stdlib `crypto/mldsa` in 3.1 | Tier 2 |
+| 2.2 Custom TLS transport vs. upstream `go-libp2p` | **Done (Option B)** — Pinned `go 1.27.5`, upgraded `go-libp2p` → `v0.52.0`, `kad-dht` → `v0.43.1`, `quic-go` → `v0.64.1`; added PQ hybrid TLS 1.3 + QUIC P-384 verification tests; tracking upstream for P-384 ephemeral cert | Tier 2 |
 | 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | **Done** (zero-overhead streaming XChaCha20 per peer + O(1) challenge sampling + zero-DB rescue unwrap; E2E verified over live TLS 1.3 libp2p) | Tier 2 |
 | 3.1 Hybrid ML-DSA-87 + P-384 app-layer auth | *Unlocked with zero external deps* via Go 1.27.5 stdlib `crypto/mldsa` | Tier 3 |
 | 3.2 Private DHT + subnet/ASN placement diversity | *Pending discussion* | |

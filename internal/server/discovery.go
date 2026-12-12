@@ -23,7 +23,7 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 	// DHT servers and participate in the routing table, making them much 
 	// easier to find. Nodes behind NAT will remain in client mode.
 	dhtOpts = append(dhtOpts, dht.Mode(dht.ModeAuto))
-	kademliaDHT, err := dht.New(ctx, e.Host, dhtOpts...)
+	kademliaDHT, err := dht.New(e.Host, dhtOpts...)
 	if err != nil {
 		log.Printf("DiscoveryWorker: failed to create DHT: %v", err)
 		return
@@ -67,6 +67,7 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 
 	// 4. Periodically Advertise ourselves and find others
 	go func() {
+		defer kademliaDHT.Close()
 		// Wait 30s initially to warm up the DHT routing table
 		// before we try to announce ourselves.
 		time.Sleep(30 * time.Second)

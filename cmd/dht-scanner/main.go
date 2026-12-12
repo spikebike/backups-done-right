@@ -45,10 +45,11 @@ func main() {
 	fmt.Printf("Scanner ID: %s\n", h.ID())
 
 	// 2. Initialize DHT in Auto mode
-	kademliaDHT, err := dht.New(ctx, h, dht.Mode(dht.ModeAuto))
+	kademliaDHT, err := dht.New(h, dht.Mode(dht.ModeAuto))
 	if err != nil {
 		log.Fatalf("failed to create DHT: %v", err)
 	}
+	defer kademliaDHT.Close()
 
 	// 3. Bootstrap the DHT
 	if err = kademliaDHT.Bootstrap(ctx); err != nil {
