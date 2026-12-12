@@ -59,6 +59,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		ip_address TEXT NOT NULL,
 		public_key TEXT UNIQUE NOT NULL,
+		pq_public_key TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'untrusted',
 		first_seen DATETIME DEFAULT CURRENT_TIMESTAMP,
 		last_seen DATETIME, -- Nullable to distinguish from 'never seen'
@@ -75,6 +76,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	CREATE TABLE IF NOT EXISTS clients (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		public_key TEXT UNIQUE NOT NULL,
+		pq_public_key TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'pending',
 		max_storage_size INTEGER NOT NULL DEFAULT 0, -- In bytes
 		current_storage_size INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +196,8 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_status TEXT NOT NULL DEFAULT 'none'")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_start_at DATETIME")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("UPDATE peers SET source = 'manual' WHERE is_manual = 1")
 	_, _ = db.Exec("UPDATE peers SET source = 'dht' WHERE is_manual = 0 AND last_seen IS NOT NULL")
 	

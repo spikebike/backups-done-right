@@ -13,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -80,13 +81,24 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 		return nil, fmt.Errorf("failed to connect to peer: %w", err)
 	}
 
-	stream, err := e.Host.NewStream(ctx, peerID, "/bdr/rpc/1.0.0")
+	stream, err := e.Host.NewStream(ctx, peerID, p2p.ProtocolRPC)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open RPC stream: %w", err)
 	}
 
+	// Upgrade stream to strict inner PQ-TLS 1.3 (ML-DSA-87 + SecP384r1MLKEM1024 only)
+	pinnedPQ := e.GetPinnedPQKey(ctx, expectedPeerPubKeyHex)
+	pqConn, remotePQFP, err := p2p.WrapClientStream(ctx, stream, e.PQTLSCert, pinnedPQ)
+	if err != nil {
+		return nil, fmt.Errorf("PQ-TLS handshake failed for peer RPC: %w", err)
+	}
+	if err := e.VerifyOrBindPQKey(ctx, expectedPeerPubKeyHex, remotePQFP); err != nil {
+		_ = pqConn.Close()
+		return nil, fmt.Errorf("PQ key binding rejected for peer RPC: %w", err)
+	}
+
 	// Apply bandwidth throttling
-	throttledStream := e.NewThrottledStream(ctx, stream)
+	throttledStream := e.NewThrottledStream(ctx, pqConn)
 
 	decoder := capnp.NewDecoder(throttledStream)
 	decoder.MaxMessageSize = 512 * 1024 * 1024 // 512MB limit for large erasure chunks

@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"strings"
 )
 
 // --- Shard Queries ---
@@ -64,4 +66,61 @@ func (e *Engine) GetPieceHash(ctx context.Context, shardID int64, pieceIndex int
 	_ = e.DB.QueryRowContext(ctx, "SELECT piece_hash FROM piece_challenges WHERE shard_id = ? AND piece_index = ? AND peer_id = ? LIMIT 1",
 		shardID, pieceIndex, peerID).Scan(&hash)
 	return hash
+}
+
+// --- Post-Quantum Identity Pinning ---
+
+// GetPinnedPQKey returns the pinned ML-DSA-87 fingerprint associated with a
+// node's ECDSA P-384 public key hex, or empty string if this node has not yet
+// completed a PQ-TLS handshake.
+func (e *Engine) GetPinnedPQKey(ctx context.Context, pubKeyHex string) string {
+	if pubKeyHex == "" {
+		return ""
+	}
+	if e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey && e.AdminPQPublicKey != "" {
+		return strings.ToLower(strings.TrimSpace(e.AdminPQPublicKey))
+	}
+	if v, ok := e.pqKeyCache.Load(pubKeyHex); ok {
+		if fp, ok := v.(string); ok && fp != "" {
+			return fp
+		}
+	}
+	if e.DB == nil {
+		return ""
+	}
+
+	var fp string
+	_ = e.DB.QueryRowContext(ctx, "SELECT pq_public_key FROM peers WHERE public_key = ? AND pq_public_key != ''", pubKeyHex).Scan(&fp)
+	if fp == "" {
+		_ = e.DB.QueryRowContext(ctx, "SELECT pq_public_key FROM clients WHERE public_key = ? AND pq_public_key != ''", pubKeyHex).Scan(&fp)
+	}
+	if fp != "" {
+		fp = strings.ToLower(strings.TrimSpace(fp))
+		e.pqKeyCache.Store(pubKeyHex, fp)
+	}
+	return fp
+}
+
+// VerifyOrBindPQKey enforces strict binding between a node's outer ECDSA P-384
+// public key and its inner ML-DSA-87 fingerprint. If a fingerprint is already
+// pinned and differs, an error is returned (blocking key substitution); on
+// first contact, the verified fingerprint is bound in memory and SQLite.
+func (e *Engine) VerifyOrBindPQKey(ctx context.Context, pubKeyHex, pqFingerprint string) error {
+	if pubKeyHex == "" || pqFingerprint == "" {
+		return fmt.Errorf("missing public key or PQ fingerprint for binding")
+	}
+	normalized := strings.ToLower(strings.TrimSpace(pqFingerprint))
+
+	if existing := e.GetPinnedPQKey(ctx, pubKeyHex); existing != "" {
+		if len(existing) != len(normalized) || subtle.ConstantTimeCompare([]byte(existing), []byte(normalized)) != 1 {
+			return fmt.Errorf("ML-DSA-87 fingerprint mismatch for %s: pinned=%s, presented=%s", pubKeyHex[:min(16, len(pubKeyHex))], existing, normalized)
+		}
+	}
+
+	e.pqKeyCache.Store(pubKeyHex, normalized)
+	if e.DB != nil {
+		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET pq_public_key = ? WHERE public_key = ? AND pq_public_key = ''", normalized, pubKeyHex)
+		_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET pq_public_key = ? WHERE public_key = ? AND pq_public_key = ''", normalized, pubKeyHex)
+	}
+	return nil
 }

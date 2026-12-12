@@ -2,7 +2,7 @@ package crypto
 
 import (
 	"crypto/ecdsa"
-	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
@@ -13,47 +13,56 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-// Libp2pKeyFromEd25519 converts a standard Go ed25519 private key to a libp2p private key.
-func Libp2pKeyFromEd25519(priv ed25519.PrivateKey) (libp2pcrypto.PrivKey, error) {
-	return libp2pcrypto.UnmarshalEd25519PrivateKey(priv)
+func validateP384PKIX(pkixBytes []byte) (*ecdsa.PublicKey, error) {
+	parsedKey, err := x509.ParsePKIXPublicKey(pkixBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse PKIX public key: %w", err)
+	}
+	ecKey, ok := parsedKey.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("unsupported public key type %T: only ECDSA P-384 is accepted (256-bit curves are disabled)", parsedKey)
+	}
+	if ecKey.Curve != elliptic.P384() {
+		return nil, fmt.Errorf("unsupported ECDSA curve %s: only NIST P-384 is accepted", ecKey.Curve.Params().Name)
+	}
+	return ecKey, nil
 }
 
-// PubKeyFromHex parses a hex-encoded public key into a libp2p PubKey.
-// It supports:
-//  1. Standard X.509 PKIX DER (ECDSA P-256/P-384/P-521, Ed25519) — BDR's canonical format
-//  2. Self-describing libp2p protobuf MarshalPublicKey bytes (future-proof for PQ keys)
-//  3. Legacy raw 32-byte Ed25519 public keys
+// PubKeyFromHex parses a hex-encoded ECDSA P-384 public key into a libp2p PubKey.
+// Accepts standard X.509 PKIX DER or self-describing libp2p protobuf bytes, and
+// strictly enforces NIST P-384 (rejecting Ed25519, P-256, RSA, etc. to prevent
+// identity downgrade attacks).
 func PubKeyFromHex(pubKeyHex string) (libp2pcrypto.PubKey, error) {
 	pubKeyBytes, err := hex.DecodeString(pubKeyHex)
 	if err != nil {
 		return nil, fmt.Errorf("invalid public key hex: %w", err)
 	}
 
-	// 1. Standard X.509 PKIX SubjectPublicKeyInfo (self-describing OID for ECDSA/Ed25519/etc.)
-	if parsedKey, err := x509.ParsePKIXPublicKey(pubKeyBytes); err == nil {
-		switch k := parsedKey.(type) {
-		case *ecdsa.PublicKey:
-			return libp2pcrypto.ECDSAPublicKeyFromPubKey(*k)
-		case ed25519.PublicKey:
-			return libp2pcrypto.UnmarshalEd25519PublicKey(k)
-		}
+	// 1. Standard X.509 PKIX SubjectPublicKeyInfo (BDR canonical format)
+	if ecKey, err := validateP384PKIX(pubKeyBytes); err == nil {
+		return libp2pcrypto.ECDSAPublicKeyFromPubKey(*ecKey)
 	}
 
-	// 2. Self-describing libp2p protobuf public key (supports any libp2p KeyType)
+	// 2. Self-describing libp2p protobuf public key (must still be ECDSA P-384)
 	if lpKey, err := libp2pcrypto.UnmarshalPublicKey(pubKeyBytes); err == nil {
+		if lpKey.Type() != libp2pcrypto.ECDSA {
+			return nil, fmt.Errorf("rejected non-ECDSA libp2p key type %v (only ECDSA P-384 is accepted)", lpKey.Type())
+		}
+		rawPKIX, err := lpKey.Raw()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := validateP384PKIX(rawPKIX); err != nil {
+			return nil, err
+		}
 		return lpKey, nil
 	}
 
-	// 3. Legacy raw 32-byte Ed25519 public key
-	if len(pubKeyBytes) == ed25519.PublicKeySize {
-		return libp2pcrypto.UnmarshalEd25519PublicKey(pubKeyBytes)
-	}
-
-	return nil, fmt.Errorf("failed to unmarshal public key (len=%d): unsupported key format", len(pubKeyBytes))
+	return nil, fmt.Errorf("failed to parse ECDSA P-384 public key (len=%d): only NIST P-384 keys are accepted", len(pubKeyBytes))
 }
 
-// PeerIDFromPubKeyHex converts a hex-encoded public key (ECDSA P-384, Ed25519,
-// or self-describing libp2p protobuf) into a libp2p peer.ID.
+// PeerIDFromPubKeyHex converts a hex-encoded ECDSA P-384 public key into a
+// libp2p peer.ID.
 func PeerIDFromPubKeyHex(pubKeyHex string) (peer.ID, error) {
 	libp2pPubKey, err := PubKeyFromHex(pubKeyHex)
 	if err != nil {
@@ -62,60 +71,40 @@ func PeerIDFromPubKeyHex(pubKeyHex string) (peer.ID, error) {
 	return peer.IDFromPublicKey(libp2pPubKey)
 }
 
-// PubKeyHexFromLibp2p encodes a libp2p public key into BDR's canonical hex
-// representation: X.509 PKIX DER for ECDSA and Ed25519 (maintaining full
-// compatibility with existing configs/DBs and OpenSSL tooling), falling back
-// to self-describing libp2p protobuf bytes for any other key types.
+// PubKeyHexFromLibp2p encodes a libp2p ECDSA P-384 public key into BDR's
+// canonical PKIX DER hex format, strictly rejecting any non-P-384 key type.
 func PubKeyHexFromLibp2p(pubKey libp2pcrypto.PubKey) (string, error) {
 	if pubKey == nil {
 		return "", fmt.Errorf("nil public key")
 	}
-
-	switch pubKey.Type() {
-	case libp2pcrypto.Ed25519:
-		rawBytes, err := pubKey.Raw()
-		if err != nil {
-			return "", fmt.Errorf("failed to get raw Ed25519 public key bytes: %w", err)
-		}
-		pkixBytes, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(rawBytes))
-		if err != nil {
-			return "", fmt.Errorf("failed to marshal Ed25519 PKIX public key: %w", err)
-		}
-		return hex.EncodeToString(pkixBytes), nil
-
-	case libp2pcrypto.ECDSA:
-		// go-libp2p's ECDSAPublicKey.Raw() already returns x509.MarshalPKIXPublicKey bytes.
-		pkixBytes, err := pubKey.Raw()
-		if err != nil {
-			return "", fmt.Errorf("failed to get PKIX ECDSA public key bytes: %w", err)
-		}
-		return hex.EncodeToString(pkixBytes), nil
-
-	default:
-		pbBytes, err := libp2pcrypto.MarshalPublicKey(pubKey)
-		if err != nil {
-			return "", fmt.Errorf("failed to marshal libp2p public key: %w", err)
-		}
-		return hex.EncodeToString(pbBytes), nil
+	if pubKey.Type() != libp2pcrypto.ECDSA {
+		return "", fmt.Errorf("rejected libp2p key type %v: only ECDSA P-384 is accepted", pubKey.Type())
 	}
+
+	// go-libp2p's ECDSAPublicKey.Raw() returns x509.MarshalPKIXPublicKey bytes.
+	pkixBytes, err := pubKey.Raw()
+	if err != nil {
+		return "", fmt.Errorf("failed to get PKIX ECDSA public key bytes: %w", err)
+	}
+	if _, err := validateP384PKIX(pkixBytes); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(pkixBytes), nil
 }
 
-// PubKeyHexForPeer resolves a peer's canonical hex public key in a crypto-agile
-// way: it first checks the host's Peerstore (required for non-inline keys like
-// ECDSA P-384, RSA, and future PQ keys), then falls back to inline PeerID
-// extraction (legacy Ed25519).
+// PubKeyHexForPeer resolves a peer's verified ECDSA P-384 canonical hex public
+// key from the host's Peerstore.
 func PubKeyHexForPeer(h host.Host, pid peer.ID) (string, error) {
 	if h != nil {
 		if pubKey := h.Peerstore().PubKey(pid); pubKey != nil {
 			return PubKeyHexFromLibp2p(pubKey)
 		}
 	}
-	return PubKeyHexFromPeerID(pid)
+	return "", fmt.Errorf("public key for peer %s not in Peerstore (connect first to complete TLS 1.3 handshake)", pid)
 }
 
-// PubKeyHexForStream extracts the remote peer's canonical hex public key from
-// an established libp2p stream, preferring the verified connection public key,
-// then Peerstore, then inline PeerID extraction.
+// PubKeyHexForStream extracts and validates the remote peer's ECDSA P-384
+// canonical hex public key from an established libp2p stream.
 func PubKeyHexForStream(h host.Host, s network.Stream) (string, error) {
 	if s != nil && s.Conn() != nil {
 		if pubKey := s.Conn().RemotePublicKey(); pubKey != nil {
@@ -124,16 +113,4 @@ func PubKeyHexForStream(h host.Host, s network.Stream) (string, error) {
 		return PubKeyHexForPeer(h, s.Conn().RemotePeer())
 	}
 	return "", fmt.Errorf("stream or connection is nil")
-}
-
-// PubKeyHexFromPeerID extracts an inline public key directly from a libp2p
-// peer.ID. NOTE: This only succeeds for small inline keys (<=42 bytes, e.g.
-// Ed25519). For ECDSA P-384 and larger keys, prefer PubKeyHexForPeer or
-// PubKeyHexForStream after handshake.
-func PubKeyHexFromPeerID(pid peer.ID) (string, error) {
-	pubKey, err := pid.ExtractPublicKey()
-	if err != nil {
-		return "", fmt.Errorf("failed to extract public key from peer ID (for non-inline keys like P-384, resolve via Peerstore after handshake): %w", err)
-	}
-	return PubKeyHexFromLibp2p(pubKey)
 }

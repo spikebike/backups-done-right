@@ -15,6 +15,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -28,15 +29,30 @@ type PendingStreamMeta struct {
 	Size            uint64
 }
 
-// HandleUnifiedStream processes incoming raw data streams for /bdr/stream/1.0.0
-// This is the new unified protocol that replaces /bdr/data and /bdr/upload.
+// HandleUnifiedStream processes incoming PQ-TLS-wrapped raw data streams for /bdr/stream/2.0.0.
 func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	peerID := s.Conn().RemotePeer()
 	defer s.Close()
 
 	pubKeyHex, err := crypto.PubKeyHexForStream(e.Host, s)
 	if err != nil {
-		log.Printf("UnifiedStream: failed to extract pubkey from peer %s: %v", peerID, err)
+		log.Printf("UnifiedStream: failed to extract P-384 pubkey from peer %s: %v", peerID, err)
+		return
+	}
+
+	ctx := context.Background()
+
+	// Upgrade stream to strict inner PQ-TLS 1.3 (ML-DSA-87 + SecP384r1MLKEM1024 only)
+	pinnedPQ := e.GetPinnedPQKey(ctx, pubKeyHex)
+	pqConn, remotePQFP, err := p2p.WrapServerStream(ctx, s, e.PQTLSCert, pinnedPQ)
+	if err != nil {
+		log.Printf("UnifiedStream: PQ-TLS handshake failed from peer %s: %v", peerID, err)
+		return
+	}
+	defer pqConn.Close()
+
+	if err := e.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP); err != nil {
+		log.Printf("UnifiedStream: PQ key binding rejected for peer %s: %v", peerID, err)
 		return
 	}
 
@@ -44,8 +60,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	e.streamSemaphore <- struct{}{}
 	defer func() { <-e.streamSemaphore }()
 
-	receiver := rpc.NewStreamReceiver(s)
-	ctx := context.Background()
+	receiver := rpc.NewStreamReceiver(pqConn)
 
 	if e.Verbose {
 		log.Printf("UnifiedStream: receiving batch from %s", peerID)
@@ -119,7 +134,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	// Send an ACK once the entire batch is received successfully
 	// For pulls, the response batch itself acts as the ACK.
 	if len(responseItems) > 0 {
-		sender := rpc.NewStreamSender(s)
+		sender := rpc.NewStreamSender(pqConn)
 		buf := e.StreamBufferPool.Get().([]byte)
 		defer e.StreamBufferPool.Put(buf)
 
@@ -134,7 +149,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 
 	// Always send a final status byte if it's a push (no response batch needed an ACK)
 	// or if we had an error.
-	s.Write([]byte{status})
+	pqConn.Write([]byte{status})
 
 	if totalInboundBytes > 0 {
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET inbound_bytes = inbound_bytes + ? WHERE public_key = ?", totalInboundBytes, pubKeyHex)
@@ -316,13 +331,24 @@ func (e *Engine) PushPieceBatched(ctx context.Context, peerID int64, items []rpc
 		return err
 	}
 
-	stream, err := e.Host.NewStream(ctx, pid, "/bdr/stream/1.0.0")
+	stream, err := e.Host.NewStream(ctx, pid, p2p.ProtocolStream)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
 
-	throttledStream := e.NewThrottledStream(ctx, stream)
+	// Upgrade stream to strict inner PQ-TLS 1.3 (ML-DSA-87 + SecP384r1MLKEM1024 only)
+	pinnedPQ := e.GetPinnedPQKey(ctx, pubKeyHex)
+	pqConn, remotePQFP, err := p2p.WrapClientStream(ctx, stream, e.PQTLSCert, pinnedPQ)
+	if err != nil {
+		return fmt.Errorf("PQ-TLS handshake failed for push stream: %w", err)
+	}
+	defer pqConn.Close()
+	if err := e.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP); err != nil {
+		return fmt.Errorf("PQ key binding rejected for push stream: %w", err)
+	}
+
+	throttledStream := e.NewThrottledStream(ctx, pqConn)
 	sender := rpc.NewStreamSender(throttledStream)
 
 	buf := e.StreamBufferPool.Get().([]byte)
@@ -378,16 +404,30 @@ func (e *Engine) PullPiece(ctx context.Context, peerID int64, checksumHex string
 	return e.PullPieceRaw(ctx, pid, checksumHex, out)
 }
 
-// PullPieceRaw opens a raw stream to a specific libp2p peer and pulls the data, writing it to out.
+// PullPieceRaw opens a PQ-TLS-wrapped raw stream to a specific libp2p peer and pulls the data, writing it to out.
 func (e *Engine) PullPieceRaw(ctx context.Context, pid peer.ID, checksumHex string, out io.Writer) error {
-	stream, err := e.Host.NewStream(ctx, pid, "/bdr/stream/1.0.0")
+	stream, err := e.Host.NewStream(ctx, pid, p2p.ProtocolStream)
 	if err != nil {
 		return fmt.Errorf("failed to open data stream: %w", err)
 	}
 	defer stream.Close()
 
+	pubKeyHex, err := crypto.PubKeyHexForStream(e.Host, stream)
+	if err != nil {
+		return fmt.Errorf("failed to extract P-384 pubkey for pull stream: %w", err)
+	}
+	pinnedPQ := e.GetPinnedPQKey(ctx, pubKeyHex)
+	pqConn, remotePQFP, err := p2p.WrapClientStream(ctx, stream, e.PQTLSCert, pinnedPQ)
+	if err != nil {
+		return fmt.Errorf("PQ-TLS handshake failed for pull stream: %w", err)
+	}
+	defer pqConn.Close()
+	if err := e.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP); err != nil {
+		return fmt.Errorf("PQ key binding rejected for pull stream: %w", err)
+	}
+
 	// Apply bandwidth throttling
-	throttledStream := e.NewThrottledStream(ctx, stream)
+	throttledStream := e.NewThrottledStream(ctx, pqConn)
 
 	// Single-item batch for Pull
 	sender := rpc.NewStreamSender(throttledStream)

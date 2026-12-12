@@ -3,14 +3,14 @@
 ## top-level
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `mnemonic` | string | Mandatory. The 24-word recovery phrase for the client's identity. |
-| `identity_key_type` | string | Optional. Network identity key curve: `"p384"` (default, deterministic ECDSA P-384) or `"ed25519"` (legacy). Changing this does not affect `MasterKey` or encrypted backups. |
+| `mnemonic` | string | Mandatory. The 24-word recovery phrase that deterministically derives the client's ECDSA P-384 + ML-DSA-87 hybrid identity and 256-bit `MasterKey`. |
 
 ## server
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `address` | string | Server address and port (e.g. `127.0.0.1:8081`) |
-| `expected_server_key` | string | Mandatory. The Hex public key of the server (get it via `server identity`). |
+| `expected_server_key` | string | Mandatory. The Hex ECDSA P-384 public key of the server (get it via `server identity`). |
+| `expected_server_pq_key` | string | Mandatory. The 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key (get it via `server identity`). Enforces post-quantum mutual TLS pinning on every stream. |
 
 ## crypto
 | Parameter | Type | Default | Description |
@@ -50,7 +50,8 @@ mnemonic: "word1 word2 ... word24"
 
 server:
   address: "127.0.0.1:8081"
-  expected_server_key: "4a2b...f3e1"
+  expected_server_key: "3076...a1b2"
+  expected_server_pq_key: "9f4c...7d0e"
 
 backup_directories:
   - path: "/home/bill"

@@ -142,11 +142,12 @@ func main() {
 		if cfg.Mnemonic == "" {
 			log.Fatal("Identity command requires a mnemonic in the config file")
 		}
-		id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, false, cfg.IdentityKeyType)
+		id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
 		if err != nil {
 			log.Fatalf("Failed to derive identity: %v", err)
 		}
-		fmt.Printf("Client Public Key (%s, Hex): %s\n", id.KeyType, id.PubKeyHex)
+		fmt.Printf("Client Public Key (P-384, Hex): %s\n", id.PubKeyHex)
+		fmt.Printf("Client PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
 		return
 	}
 
@@ -161,9 +162,9 @@ func main() {
 		}
 
 		fmt.Println("=== NEW CLIENT IDENTITY GENERATED ===")
-		fmt.Printf("Key Type: %s\n", id.KeyType)
 		fmt.Printf("Mnemonic: %s\n\n", m)
-		fmt.Printf("Public Key (Hex): %s\n", id.PubKeyHex)
+		fmt.Printf("Public Key (P-384, Hex): %s\n", id.PubKeyHex)
+		fmt.Printf("PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
 		fmt.Println("======================================")
 		fmt.Println("IMPORTANT: Write down the mnemonic. It is the ONLY way to recover your client.")
 		return
@@ -323,7 +324,7 @@ func main() {
 		log.Fatal("Mnemonic is mandatory. Provide it via client.yaml or --mnemonic flag. Run 'client keygen' to generate one.")
 	}
 
-	id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, false, cfg.IdentityKeyType)
+	id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
 	if err != nil {
 		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
 	}
@@ -359,6 +360,9 @@ func main() {
 		if cfg.Server.ExpectedServerKey == "" {
 			log.Fatal("expected_server_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
 		}
+		if cfg.Server.ExpectedServerPQKey == "" {
+			log.Fatal("expected_server_pq_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
+		}
 
 		rm, rmErr := p2p.NewClientResourceManager(cfg.Pipeline.UploadThreads)
 		if rmErr != nil {
@@ -377,7 +381,7 @@ func main() {
 		}
 
 		ctx := context.Background()
-		rpcClient, err = client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, verbose, extraVerbose)
+		rpcClient, err = client.NewCapnpRPCClient(ctx, p2pHost, serverAddr, cfg.Server.ExpectedServerKey, cfg.Server.ExpectedServerPQKey, id.PQTLSCert, verbose, extraVerbose)
 		if err != nil {
 			log.Fatalf("Failed to connect to server at %s: %v", serverAddr, err)
 		}

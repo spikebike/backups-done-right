@@ -14,11 +14,11 @@ type BackupSource struct {
 
 // ClientConfig represents the configuration for the trusted client node.
 type ClientConfig struct {
-	Mnemonic        string `yaml:"mnemonic"`          // 24-word recovery phrase
-	IdentityKeyType string `yaml:"identity_key_type"` // Optional: "p384" (default) or "ed25519" (legacy)
-	Server          struct {
-		Address           string `yaml:"address"`
-		ExpectedServerKey string `yaml:"expected_server_key"` // Hex string of the server's public key
+	Mnemonic string `yaml:"mnemonic"` // 24-word recovery phrase
+	Server   struct {
+		Address             string `yaml:"address"`
+		ExpectedServerKey   string `yaml:"expected_server_key"`    // Hex PKIX public key (ECDSA P-384) of the server
+		ExpectedServerPQKey string `yaml:"expected_server_pq_key"` // 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key
 	} `yaml:"server"`
 
 	Crypto struct {
@@ -66,9 +66,9 @@ type S3Config struct {
 
 // ServerConfig represents the configuration for the zero-knowledge server node.
 type ServerConfig struct {
-	Mnemonic        string `yaml:"mnemonic"`          // 24-word recovery phrase
-	IdentityKeyType string `yaml:"identity_key_type"` // Optional: "p384" (default) or "ed25519" (legacy)
-	AdminPublicKey  string `yaml:"admin_public_key"`  // Authorized client for management
+	Mnemonic         string `yaml:"mnemonic"`            // 24-word recovery phrase
+	AdminPublicKey   string `yaml:"admin_public_key"`    // Authorized client P-384 public key (hex) for management
+	AdminPQPublicKey string `yaml:"admin_pq_public_key"` // Optional 64-char hex ML-DSA-87 fingerprint pinned for the admin client
 	ContactInfo    string `yaml:"contact_info"`     // Optional contact info (email, social, etc.)
 	Network        struct {
 		ListenAddress        string `yaml:"listen_address"`

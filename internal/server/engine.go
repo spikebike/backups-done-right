@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
@@ -52,6 +53,10 @@ type Engine struct {
 	BasePieceBuffer            int
 	ChallengesPerPiece         int
 	AdminPublicKey             string
+	AdminPQPublicKey           string
+	PQTLSCert                  tls.Certificate
+	PQKeyFingerprint           string
+	pqKeyCache                 sync.Map // pubKeyHex -> pinned ML-DSA-87 fingerprint
 	ContactInfo                string
 	StandaloneMode             bool
 	ConfigPath                 string
@@ -111,7 +116,10 @@ type EngineConfig struct {
 	MaxUploadKBPS              int
 	MaxDownloadKBPS            int
 	MasterKey                  []byte
+	PQTLSCert                  tls.Certificate
+	PQKeyFingerprint           string
 	AdminPublicKey             string
+	AdminPQPublicKey           string
 	ContactInfo                string
 	MaxConcurrentStreams       int
 	StandaloneMode             bool
@@ -225,7 +233,10 @@ func NewEngine(cfg EngineConfig) *Engine {
 		ActivePeers:                make(map[int64]rpc.PeerNode),
 		StartTime:                  time.Now(),
 		MasterKey:                  cfg.MasterKey,
+		PQTLSCert:                  cfg.PQTLSCert,
+		PQKeyFingerprint:           cfg.PQKeyFingerprint,
 		AdminPublicKey:             cfg.AdminPublicKey,
+		AdminPQPublicKey:           cfg.AdminPQPublicKey,
 		ContactInfo:                cfg.ContactInfo,
 		StandaloneMode:             cfg.StandaloneMode,
 		ConfigPath:                 cfg.ConfigPath,

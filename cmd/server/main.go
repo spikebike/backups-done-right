@@ -65,9 +65,9 @@ func main() {
 			}
 
 			fmt.Println("=== NEW SERVER IDENTITY GENERATED ===")
-			fmt.Printf("Key Type: %s\n", id.KeyType)
 			fmt.Printf("Mnemonic: %s\n\n", m)
-			fmt.Printf("Public Key (Hex): %s\n", id.PubKeyHex)
+			fmt.Printf("Public Key (P-384, Hex): %s\n", id.PubKeyHex)
+			fmt.Printf("PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
 			fmt.Println("======================================")
 			fmt.Println("IMPORTANT: Write down the mnemonic. It is the ONLY way to recover your server.")
 			return
@@ -80,17 +80,17 @@ func main() {
 			if cfg.Mnemonic == "" {
 				log.Fatal("Identity command requires a mnemonic in the config file")
 			}
-			id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, true, cfg.IdentityKeyType)
+			id, err := crypto.DeriveIdentity(cfg.Mnemonic, true)
 			if err != nil {
 				log.Fatalf("Failed to derive identity: %v", err)
 			}
-			fmt.Printf("Server Public Key (%s, Hex): %s\n", id.KeyType, id.PubKeyHex)
+			fmt.Printf("Server Public Key (P-384, Hex): %s\n", id.PubKeyHex)
+			fmt.Printf("Server PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
 			return
 
 		case "recover":
 			recoverFlags := flag.NewFlagSet("recover", flag.ExitOnError)
 			mnemonicStr := recoverFlags.String("mnemonic", "", "The 24-word recovery mnemonic")
-			keyType := recoverFlags.String("key-type", crypto.IdentityKeyTypeP384, "Identity key type (p384 or ed25519)")
 			recoverFlags.Parse(flag.Args()[1:])
 
 			if *mnemonicStr == "" {
@@ -100,7 +100,7 @@ func main() {
 			if recoverFlags.NArg() > 0 {
 				destDir = recoverFlags.Arg(0)
 			}
-			runRecover(*mnemonicStr, *keyType, destDir, v > 0)
+			runRecover(*mnemonicStr, destDir, v > 0)
 			return
 
 		case "help":
@@ -135,7 +135,7 @@ func main() {
 	if verbose {
 		log.Println("Deriving identity and master key from mnemonic...")
 	}
-	id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, true, cfg.IdentityKeyType)
+	id, err := crypto.DeriveIdentity(cfg.Mnemonic, true)
 	if err != nil {
 		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
 	}
@@ -308,7 +308,10 @@ func main() {
 		MaxUploadKBPS:              cfg.Network.MaxUploadKBPS,
 		MaxDownloadKBPS:            cfg.Network.MaxDownloadKBPS,
 		MasterKey:                  id.MasterKey,
+		PQTLSCert:                  id.PQTLSCert,
+		PQKeyFingerprint:           id.PQKeyFingerprint,
 		AdminPublicKey:             cfg.AdminPublicKey,
+		AdminPQPublicKey:           cfg.AdminPQPublicKey,
 		ContactInfo:                cfg.ContactInfo,
 		MaxConcurrentStreams:       cfg.Network.MaxConcurrentStreams,
 		StandaloneMode:             cfg.Network.StandaloneMode,
@@ -349,20 +352,36 @@ func main() {
 		go engine.StartAdoptionWorker(ctx)
 	}
 
-	p2pHost.SetStreamHandler("/bdr/rpc/1.0.0", func(s network.Stream) {
-		// Apply bandwidth throttling
-		throttledStream := engine.NewThrottledStream(context.Background(), s)
-		defer throttledStream.Close()
+	p2pHost.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+		defer s.Close()
 
 		peerID := s.Conn().RemotePeer()
 		pubKeyHex, err := crypto.PubKeyHexForStream(p2pHost, s)
 		if err != nil {
-			log.Printf("Failed to extract pubkey from peer %s: %v", peerID, err)
+			log.Printf("Failed to extract P-384 pubkey from peer %s: %v", peerID, err)
 			return
 		}
 
+		streamCtx := context.Background()
+		pinnedPQ := engine.GetPinnedPQKey(streamCtx, pubKeyHex)
+		pqConn, remotePQFP, err := p2p.WrapServerStream(streamCtx, s, id.PQTLSCert, pinnedPQ)
+		if err != nil {
+			log.Printf("PQ-TLS handshake failed on RPC stream from peer %s: %v", peerID, err)
+			return
+		}
+		defer pqConn.Close()
+
+		if err := engine.VerifyOrBindPQKey(streamCtx, pubKeyHex, remotePQFP); err != nil {
+			log.Printf("PQ key binding rejected on RPC stream from peer %s: %v", peerID, err)
+			return
+		}
+
+		// Apply bandwidth throttling on the PQ-TLS-wrapped connection
+		throttledStream := engine.NewThrottledStream(streamCtx, pqConn)
+		defer throttledStream.Close()
+
 		// 1. Identify if it's a known client
-		status, quota, current, _ := engine.AuthorizeClient(context.Background(), pubKeyHex)
+		status, quota, current, _ := engine.AuthorizeClient(streamCtx, pubKeyHex)
 
 		// 2. Create combined handler that serves both roles
 		// Identification is lazy: peer registration happens on Announce or OfferShards
@@ -399,7 +418,7 @@ func main() {
 		<-rpcConn.Done()
 	})
 
-	p2pHost.SetStreamHandler("/bdr/stream/1.0.0", func(s network.Stream) {
+	p2pHost.SetStreamHandler(p2p.ProtocolStream, func(s network.Stream) {
 		engine.HandleUnifiedStream(s)
 	})
 
@@ -429,13 +448,13 @@ func (c *customCodec) Close() error {
 	return c.closer()
 }
 
-func runRecover(mnemonic, keyType, destDir string, verbose bool) {
+func runRecover(mnemonic, destDir string, verbose bool) {
 	if destDir == "" {
 		homeDir, _ := os.UserHomeDir()
 		destDir = filepath.Join(homeDir, "recovered")
 	}
 
-	id, err := crypto.DeriveIdentityWithType(mnemonic, true, keyType)
+	id, err := crypto.DeriveIdentity(mnemonic, true)
 	if err != nil {
 		log.Fatalf("Failed to derive identity: %v", err)
 	}
@@ -470,24 +489,41 @@ func runRecover(mnemonic, keyType, destDir string, verbose bool) {
 	db, _ := server.InitDB(":memory:")
 	defer db.Close()
 	engine := server.NewEngine(server.EngineConfig{
-		DB:        db,
-		P2PHost:   p2pHost,
-		Verbose:   verbose,
-		MasterKey: id.MasterKey,
+		DB:               db,
+		P2PHost:          p2pHost,
+		Verbose:          verbose,
+		MasterKey:        id.MasterKey,
+		PQTLSCert:        id.PQTLSCert,
+		PQKeyFingerprint: id.PQKeyFingerprint,
 	})
 
 	done := make(chan struct{})
-	p2pHost.SetStreamHandler("/bdr/rpc/1.0.0", func(s network.Stream) {
+	p2pHost.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+		defer s.Close()
 		log.Printf("Peer %s connected!", s.Conn().RemotePeer())
 
-		decoder := capnp.NewDecoder(s)
-		decoder.MaxMessageSize = 512 * 1024 * 1024
-		encoder := capnp.NewEncoder(s)
-		codec := &customCodec{decoder: decoder, encoder: encoder, closer: s.Close}
-		rpcConn := capnprpc.NewConn(transport.New(codec), nil)
-		peerNode := internalrpc.PeerNode(rpcConn.Bootstrap(context.Background()))
+		ctx := context.Background()
+		pubKeyHex, err := crypto.PubKeyHexForStream(p2pHost, s)
+		if err != nil {
+			log.Printf("Rejected non-P-384 peer %s during rescue: %v", s.Conn().RemotePeer(), err)
+			return
+		}
+		pqConn, remotePQFP, err := p2p.WrapServerStream(ctx, s, id.PQTLSCert, "")
+		if err != nil {
+			log.Printf("PQ-TLS handshake failed during rescue from %s: %v", s.Conn().RemotePeer(), err)
+			return
+		}
+		defer pqConn.Close()
+		_ = engine.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP)
 
-		err := engine.AttemptRescue(context.Background(), peerNode, s.Conn().RemotePeer(), destDir)
+		decoder := capnp.NewDecoder(pqConn)
+		decoder.MaxMessageSize = 512 * 1024 * 1024
+		encoder := capnp.NewEncoder(pqConn)
+		codec := &customCodec{decoder: decoder, encoder: encoder, closer: pqConn.Close}
+		rpcConn := capnprpc.NewConn(transport.New(codec), nil)
+		peerNode := internalrpc.PeerNode(rpcConn.Bootstrap(ctx))
+
+		err = engine.AttemptRescue(ctx, peerNode, s.Conn().RemotePeer(), destDir)
 		if err != nil {
 			log.Printf("Rescue from peer failed: %v", err)
 			return

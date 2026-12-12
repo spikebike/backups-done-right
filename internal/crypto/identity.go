@@ -1,21 +1,20 @@
 package crypto
 
 import (
-	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"hash"
 	"io"
 	"math/big"
-	"strings"
 	"time"
 
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
@@ -29,13 +28,9 @@ const (
 	// recovery shards (512-bit tag).
 	RecoveryMACSize = 64
 
-	// IdentityKeyTypeP384 selects deterministic ECDSA P-384 node identities
-	// (default, aligned with CNSA 2.0 192-bit classical floor).
-	IdentityKeyTypeP384 = "p384"
-
-	// IdentityKeyTypeEd25519 selects legacy deterministic Ed25519 node identities
-	// for backwards compatibility during rolling upgrades.
-	IdentityKeyTypeEd25519 = "ed25519"
+	// PQKeyFingerprintHexLen is the hex length of a 32-byte BLAKE3-256
+	// fingerprint of an ML-DSA-87 public key.
+	PQKeyFingerprintHexLen = 64
 )
 
 func blake3Wrapper() hash.Hash {
@@ -72,6 +67,13 @@ func VerifyRecoveryShard(masterKey, mac, data []byte) bool {
 	return subtle.ConstantTimeCompare(mac, expected) == 1
 }
 
+// PQPubKeyFingerprint returns the canonical 64-character lowercase hex
+// BLAKE3-256 fingerprint of an ML-DSA-87 public key.
+func PQPubKeyFingerprint(pub *mldsa.PublicKey) string {
+	sum := blake3.Sum256(pub.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
 // GenerateMnemonic creates a new 24-word recovery phrase.
 func GenerateMnemonic() (string, error) {
 	entropy, err := bip39.NewEntropy(256)
@@ -81,126 +83,122 @@ func GenerateMnemonic() (string, error) {
 	return bip39.NewMnemonic(entropy)
 }
 
-// DerivedIdentity holds the deterministic keys generated from a mnemonic.
+// DerivedIdentity holds the deterministic hybrid classical (ECDSA P-384) and
+// post-quantum (ML-DSA-87) identity keys plus the 256-bit MasterKey derived
+// from a single BIP-39 mnemonic.
 type DerivedIdentity struct {
-	TLSCert       tls.Certificate
-	MasterKey     []byte
-	Libp2pPrivKey libp2pcrypto.PrivKey
-	PubKeyHex     string
-	KeyType       string
+	TLSCert          tls.Certificate      // Self-signed ECDSA P-384 cert
+	PQTLSCert        tls.Certificate      // Self-signed ML-DSA-87 cert for inner PQ-TLS 1.3
+	MasterKey        []byte               // 256-bit symmetric master key
+	Libp2pPrivKey    libp2pcrypto.PrivKey // ECDSA P-384 libp2p identity key
+	PubKeyHex        string               // Canonical PKIX hex of ECDSA P-384 public key
+	PQKeyFingerprint string               // 64-char hex BLAKE3-256 fingerprint of ML-DSA-87 public key
 }
 
-// DeriveIdentity generates deterministic node identity keys (defaulting to
-// ECDSA P-384) and a 256-bit MasterKey from a BIP-39 mnemonic.
+// DeriveIdentity deterministically derives:
+//  1. A 256-bit MasterKey (HKDF-BLAKE3),
+//  2. An ECDSA P-384 libp2p identity key (FIPS 186-5 Appendix A.2.2), and
+//  3. An ML-DSA-87 (FIPS 204) post-quantum identity key & TLS 1.3 certificate.
 func DeriveIdentity(mnemonic string, isServer bool) (*DerivedIdentity, error) {
-	return DeriveIdentityWithType(mnemonic, isServer, IdentityKeyTypeP384)
-}
-
-// DeriveIdentityWithType generates deterministic node identity keys of the
-// requested keyType ("p384" or "ed25519"; empty defaults to "p384") and a
-// 256-bit MasterKey from a BIP-39 mnemonic. Note that MasterKey derivation is
-// independent of keyType so encrypted backups remain readable across identity
-// key migrations.
-func DeriveIdentityWithType(mnemonic string, isServer bool, keyType string) (*DerivedIdentity, error) {
 	if !bip39.IsMnemonicValid(mnemonic) {
 		return nil, fmt.Errorf("invalid mnemonic")
-	}
-
-	kt := strings.ToLower(strings.TrimSpace(keyType))
-	if kt == "" {
-		kt = IdentityKeyTypeP384
 	}
 
 	// 1. Generate Seed from Mnemonic
 	seed := bip39.NewSeed(mnemonic, "")
 
-	// 2. Derive Master Encryption Key (independent of identity key type)
+	// 2. Derive Master Encryption Key
 	masterKeyReader := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-master-encryption"))
 	masterKey := make([]byte, 32)
 	if _, err := io.ReadFull(masterKeyReader, masterKey); err != nil {
 		return nil, err
 	}
 
-	// 3. Derive Identity Private Key (P-384 default or legacy Ed25519)
-	var stdPrivKey crypto.Signer
-	var libp2pPrivKey libp2pcrypto.PrivKey
-	var err error
-
-	switch kt {
-	case IdentityKeyTypeP384:
-		ecdsaPriv, err := deriveDeterministicP384Key(seed)
-		if err != nil {
-			return nil, fmt.Errorf("failed to derive P-384 identity: %w", err)
-		}
-		stdPrivKey = ecdsaPriv
-		libp2pPrivKey, _, err = libp2pcrypto.ECDSAKeyPairFromKey(ecdsaPriv)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert P-384 key to libp2p key: %w", err)
-		}
-
-	case IdentityKeyTypeEd25519:
-		tlsSeedReader := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-tls-identity"))
-		tlsSeed := make([]byte, 32)
-		if _, err := io.ReadFull(tlsSeedReader, tlsSeed); err != nil {
-			return nil, err
-		}
-		edPriv := ed25519.NewKeyFromSeed(tlsSeed)
-		stdPrivKey = edPriv
-		libp2pPrivKey, err = Libp2pKeyFromEd25519(edPriv)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert Ed25519 key to libp2p key: %w", err)
-		}
-
-	default:
-		return nil, fmt.Errorf("unsupported identity_key_type %q (supported: %q, %q)", keyType, IdentityKeyTypeP384, IdentityKeyTypeEd25519)
+	// 3. Derive Outer ECDSA P-384 Identity Key (no Ed25519 / P-256 downgrade)
+	ecdsaPriv, err := deriveDeterministicP384Key(seed)
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive P-384 identity: %w", err)
 	}
-
+	libp2pPrivKey, _, err := libp2pcrypto.ECDSAKeyPairFromKey(ecdsaPriv)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert P-384 key to libp2p key: %w", err)
+	}
 	pubKeyHex, err := PubKeyHexFromLibp2p(libp2pPrivKey.GetPublic())
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode public key hex: %w", err)
+		return nil, fmt.Errorf("failed to encode P-384 public key hex: %w", err)
 	}
 
-	// 4. Create a Self-Signed TLS Certificate (retained for compatibility/inspection)
+	// 4. Derive Inner ML-DSA-87 Post-Quantum Identity Key (FIPS 204)
+	mldsaSeedReader := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-mldsa87-identity-v1"))
+	mldsaSeed := make([]byte, mldsa.PrivateKeySize) // 32 bytes
+	if _, err := io.ReadFull(mldsaSeedReader, mldsaSeed); err != nil {
+		return nil, err
+	}
+	mldsaPriv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), mldsaSeed)
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive ML-DSA-87 identity: %w", err)
+	}
+	pqFingerprint := PQPubKeyFingerprint(mldsaPriv.PublicKey())
+
+	// 5. Build self-signed certificates for P-384 (compat/inspection) and ML-DSA-87 (inner PQ-TLS 1.3)
 	commonName := "P2P-Backup-Client"
 	if isServer {
 		commonName = "P2P-Backup-Server"
 	}
 
-	template := x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().Unix()),
-		Subject: pkix.Name{
-			CommonName: commonName,
-		},
-		NotBefore:             time.Now().Add(-1 * time.Hour),
-		NotAfter:              time.Now().Add(100 * 365 * 24 * time.Hour), // 100 years
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		BasicConstraintsValid: true,
+	baseTemplate := func() x509.Certificate {
+		return x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().Unix()),
+			Subject: pkix.Name{
+				CommonName: commonName,
+			},
+			NotBefore:             time.Now().Add(-1 * time.Hour),
+			NotAfter:              time.Now().Add(100 * 365 * 24 * time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
 	}
 
-	certBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, stdPrivKey.Public(), stdPrivKey)
+	p384Tmpl := baseTemplate()
+	p384CertDER, err := x509.CreateCertificate(rand.Reader, &p384Tmpl, &p384Tmpl, ecdsaPriv.Public(), ecdsaPriv)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create certificate: %w", err)
+		return nil, fmt.Errorf("failed to create P-384 certificate: %w", err)
 	}
-
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certBytes})
-	privBytes, err := x509.MarshalPKCS8PrivateKey(stdPrivKey)
+	p384CertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p384CertDER})
+	p384PrivBytes, err := x509.MarshalPKCS8PrivateKey(ecdsaPriv)
+	if err != nil {
+		return nil, err
+	}
+	p384KeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p384PrivBytes})
+	tlsCert, err := tls.X509KeyPair(p384CertPEM, p384KeyPEM)
 	if err != nil {
 		return nil, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes})
 
-	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	pqTmpl := baseTemplate()
+	pqCertDER, err := x509.CreateCertificate(rand.Reader, &pqTmpl, &pqTmpl, mldsaPriv.PublicKey(), mldsaPriv)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create ML-DSA-87 certificate: %w", err)
+	}
+	pqLeaf, err := x509.ParseCertificate(pqCertDER)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse ML-DSA-87 certificate: %w", err)
+	}
+	pqTLSCert := tls.Certificate{
+		Certificate: [][]byte{pqCertDER},
+		PrivateKey:  mldsaPriv,
+		Leaf:        pqLeaf,
 	}
 
 	return &DerivedIdentity{
-		TLSCert:       tlsCert,
-		MasterKey:     masterKey,
-		Libp2pPrivKey: libp2pPrivKey,
-		PubKeyHex:     pubKeyHex,
-		KeyType:       kt,
+		TLSCert:          tlsCert,
+		PQTLSCert:        pqTLSCert,
+		MasterKey:        masterKey,
+		Libp2pPrivKey:    libp2pPrivKey,
+		PubKeyHex:        pubKeyHex,
+		PQKeyFingerprint: pqFingerprint,
 	}, nil
 }
 

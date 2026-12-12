@@ -417,14 +417,16 @@ func (e *Engine) AnnouncePeer(ctx context.Context, pubKeyHex, listenAddress, con
 	// Dynamic registration or update.
 	// Logic: If it's a new peer, it defaults to the appropriate status and the provided source.
 	// If it already exists, we preserve the existing source (so 'manual' stays 'manual').
+	pqKey := e.GetPinnedPQKey(ctx, pubKeyHex)
 	_, err := e.DB.ExecContext(ctx, `
-		INSERT INTO peers (ip_address, public_key, status, contact_info, source, is_manual)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO peers (ip_address, public_key, pq_public_key, status, contact_info, source, is_manual)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(public_key) DO UPDATE SET 
 			ip_address=excluded.ip_address,
 			contact_info=excluded.contact_info,
+			pq_public_key=CASE WHEN peers.pq_public_key = '' THEN excluded.pq_public_key ELSE peers.pq_public_key END,
 			last_seen=CURRENT_TIMESTAMP
-	`, listenAddress, pubKeyHex, status, contactInfo, source, isManual)
+	`, listenAddress, pubKeyHex, pqKey, status, contactInfo, source, isManual)
 
 	if err != nil {
 		return 0, fmt.Errorf("failed to announce peer: %w", err)

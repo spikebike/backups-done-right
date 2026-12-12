@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -40,14 +42,19 @@ func (c *customCodec) Close() error {
 }
 
 type CapnpRPCClient struct {
-	stream     io.ReadWriteCloser
-	rpcConn    *capnprpc.Conn
-	clientStub rpc.BackupServer
-	p2pHost    host.Host
-	serverID   peer.ID
+	stream              io.ReadWriteCloser
+	rpcConn             *capnprpc.Conn
+	clientStub          rpc.BackupServer
+	p2pHost             host.Host
+	serverID            peer.ID
+	localPQCert         tls.Certificate
+	expectedServerPQKey string
 }
 
-func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr string, expectedServerPubKeyHex string, verbose bool, extraVerbose bool) (*CapnpRPCClient, error) {
+func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr string, expectedServerPubKeyHex string, expectedServerPQKey string, localPQCert tls.Certificate, verbose bool, extraVerbose bool) (*CapnpRPCClient, error) {
+	if expectedServerPQKey == "" {
+		return nil, fmt.Errorf("expected_server_pq_key is mandatory to enforce ML-DSA-87 server pinning")
+	}
 	serverPID, err := crypto.PeerIDFromPubKeyHex(expectedServerPubKeyHex)
 	if err != nil {
 		return nil, fmt.Errorf("invalid server public key: %w", err)
@@ -75,34 +82,43 @@ func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr str
 		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
 
-	stream, err := p2pHost.NewStream(ctx, serverPID, "/bdr/rpc/1.0.0")
+	stream, err := p2pHost.NewStream(ctx, serverPID, p2p.ProtocolRPC)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open RPC stream: %w", err)
 	}
 
-	if verbose {
-		log.Printf("Connected to Server %s at %s\n", serverPID.String(), serverAddrStr)
+	// Upgrade stream to strict inner PQ-TLS 1.3 (ML-DSA-87 pinned + SecP384r1MLKEM1024 only)
+	pqConn, _, err := p2p.WrapClientStream(ctx, stream, localPQCert, expectedServerPQKey)
+	if err != nil {
+		_ = stream.Close()
+		return nil, fmt.Errorf("PQ-TLS handshake failed: %w", err)
 	}
 
-	decoder := capnp.NewDecoder(stream)
+	if verbose {
+		log.Printf("Connected to Server %s at %s (P-384 + ML-DSA-87 / SecP384r1MLKEM1024)\n", serverPID.String(), serverAddrStr)
+	}
+
+	decoder := capnp.NewDecoder(pqConn)
 	decoder.MaxMessageSize = 512 * 1024 * 1024 // 512MB limit for massive restores
-	encoder := capnp.NewEncoder(stream)
+	encoder := capnp.NewEncoder(pqConn)
 
 	codec := &customCodec{
 		decoder: decoder,
 		encoder: encoder,
-		closer:  stream.Close,
+		closer:  pqConn.Close,
 	}
 
 	rpcConn := capnprpc.NewConn(transport.New(codec), nil)
 	clientStub := rpc.BackupServer(rpcConn.Bootstrap(ctx))
 
 	return &CapnpRPCClient{
-		stream:     stream,
-		rpcConn:    rpcConn,
-		clientStub: clientStub,
-		p2pHost:    p2pHost,
-		serverID:   serverPID,
+		stream:              pqConn,
+		rpcConn:             rpcConn,
+		clientStub:          clientStub,
+		p2pHost:             p2pHost,
+		serverID:            serverPID,
+		localPQCert:         localPQCert,
+		expectedServerPQKey: expectedServerPQKey,
 	}, nil
 }
 
@@ -199,20 +215,26 @@ func (c *CapnpRPCClient) UploadItemsStreamed(ctx context.Context, items []rpc.St
 		return fmt.Errorf("raw data stream unavailable (no libp2p host)")
 	}
 
-	s, err := c.p2pHost.NewStream(ctx, c.serverID, "/bdr/stream/1.0.0")
+	s, err := c.p2pHost.NewStream(ctx, c.serverID, p2p.ProtocolStream)
 	if err != nil {
 		return fmt.Errorf("failed to open unified stream: %w", err)
 	}
 	defer s.Close()
 
-	sender := rpc.NewStreamSender(s)
+	pqConn, _, err := p2p.WrapClientStream(ctx, s, c.localPQCert, c.expectedServerPQKey)
+	if err != nil {
+		return fmt.Errorf("PQ-TLS handshake failed for upload stream: %w", err)
+	}
+	defer pqConn.Close()
+
+	sender := rpc.NewStreamSender(pqConn)
 	if err := sender.SendBatch(ctx, items); err != nil {
 		return err
 	}
 
 	// 5. Read ACK byte from server to ensure batch was processed
 	ack := make([]byte, 1)
-	if _, err := io.ReadFull(s, ack); err != nil {
+	if _, err := io.ReadFull(pqConn, ack); err != nil {
 		return fmt.Errorf("failed to read server ACK: %w", err)
 	}
 

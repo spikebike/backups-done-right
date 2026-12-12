@@ -5,6 +5,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"testing"
 
@@ -22,49 +25,42 @@ func TestRecoveryShardMAC(t *testing.T) {
 		t.Fatalf("expected MAC length %d, got %d", RecoveryMACSize, len(mac))
 	}
 
-	// Deterministic for same key + payload
 	mac2 := SignRecoveryShard(masterKey, payload)
 	if !bytes.Equal(mac, mac2) {
 		t.Fatalf("expected deterministic MAC")
 	}
 
-	// Valid verification
 	if !VerifyRecoveryShard(masterKey, mac, payload) {
 		t.Fatalf("expected valid MAC to verify")
 	}
-
-	// Wrong key must fail
 	if VerifyRecoveryShard(otherKey, mac, payload) {
 		t.Fatalf("expected wrong key to fail verification")
 	}
 
-	// Tampered payload must fail
 	tampered := append([]byte(nil), payload...)
 	tampered[0] ^= 0xff
 	if VerifyRecoveryShard(masterKey, mac, tampered) {
 		t.Fatalf("expected tampered payload to fail verification")
 	}
 
-	// Tampered MAC must fail
 	badMAC := append([]byte(nil), mac...)
 	badMAC[len(badMAC)-1] ^= 0x01
 	if VerifyRecoveryShard(masterKey, badMAC, payload) {
 		t.Fatalf("expected tampered MAC to fail verification")
 	}
 
-	// Truncated MAC must fail
 	if VerifyRecoveryShard(masterKey, mac[:32], payload) {
 		t.Fatalf("expected truncated MAC to fail verification")
 	}
 }
 
-func TestDeterministicP384AndEd25519Identities(t *testing.T) {
+func TestDeterministicHybridP384AndMLDSA87Identity(t *testing.T) {
 	mnemonic, err := GenerateMnemonic()
 	if err != nil {
 		t.Fatalf("GenerateMnemonic failed: %v", err)
 	}
 
-	// 1. Default DeriveIdentity must produce deterministic ECDSA P-384
+	// 1. Deterministic P-384 + ML-DSA-87 derivation
 	id1, err := DeriveIdentity(mnemonic, true)
 	if err != nil {
 		t.Fatalf("DeriveIdentity(1) failed: %v", err)
@@ -74,75 +70,73 @@ func TestDeterministicP384AndEd25519Identities(t *testing.T) {
 		t.Fatalf("DeriveIdentity(2) failed: %v", err)
 	}
 
-	if id1.KeyType != IdentityKeyTypeP384 {
-		t.Fatalf("expected default key type %q, got %q", IdentityKeyTypeP384, id1.KeyType)
-	}
 	ecKey, ok := id1.TLSCert.PrivateKey.(*ecdsa.PrivateKey)
 	if !ok || ecKey.Curve != elliptic.P384() {
 		t.Fatalf("expected *ecdsa.PrivateKey on P-384, got %T", id1.TLSCert.PrivateKey)
 	}
+	pqKey, ok := id1.PQTLSCert.PrivateKey.(*mldsa.PrivateKey)
+	if !ok || pqKey.PublicKey().Parameters() != mldsa.MLDSA87() {
+		t.Fatalf("expected *mldsa.PrivateKey with ML-DSA-87, got %T", id1.PQTLSCert.PrivateKey)
+	}
 	if id1.PubKeyHex != id2.PubKeyHex {
 		t.Fatalf("P-384 identity not deterministic: %s vs %s", id1.PubKeyHex, id2.PubKeyHex)
 	}
+	if id1.PQKeyFingerprint != id2.PQKeyFingerprint {
+		t.Fatalf("ML-DSA-87 fingerprint not deterministic: %s vs %s", id1.PQKeyFingerprint, id2.PQKeyFingerprint)
+	}
+	if len(id1.PQKeyFingerprint) != PQKeyFingerprintHexLen {
+		t.Fatalf("expected 64-char hex PQ fingerprint, got len %d", len(id1.PQKeyFingerprint))
+	}
+	if err := id1.PQTLSCert.Leaf.CheckSignatureFrom(id1.PQTLSCert.Leaf); err != nil {
+		t.Fatalf("ML-DSA-87 self-signed certificate verification failed: %v", err)
+	}
 
+	// 2. Round-trip P-384 PeerID (PKIX hex and libp2p protobuf hex)
 	pidP384, err := peer.IDFromPrivateKey(id1.Libp2pPrivKey)
 	if err != nil {
 		t.Fatalf("IDFromPrivateKey(P-384): %v", err)
 	}
 	roundTripP384, err := PeerIDFromPubKeyHex(id1.PubKeyHex)
-	if err != nil {
-		t.Fatalf("PeerIDFromPubKeyHex(P-384): %v", err)
-	}
-	if roundTripP384 != pidP384 {
-		t.Fatalf("P-384 PeerID round-trip mismatch: got %s, want %s", roundTripP384, pidP384)
+	if err != nil || roundTripP384 != pidP384 {
+		t.Fatalf("P-384 PeerID round-trip failed: got %s, want %s (err=%v)", roundTripP384, pidP384, err)
 	}
 
-	// Also verify self-describing libp2p protobuf hex parsing works for P-384
 	pbBytes, err := libp2pcrypto.MarshalPublicKey(id1.Libp2pPrivKey.GetPublic())
 	if err != nil {
 		t.Fatalf("MarshalPublicKey: %v", err)
 	}
 	pidFromPB, err := PeerIDFromPubKeyHex(hex.EncodeToString(pbBytes))
-	if err != nil {
-		t.Fatalf("PeerIDFromPubKeyHex(protobuf): %v", err)
-	}
-	if pidFromPB != pidP384 {
-		t.Fatalf("protobuf PeerID mismatch: got %s, want %s", pidFromPB, pidP384)
+	if err != nil || pidFromPB != pidP384 {
+		t.Fatalf("protobuf PeerID round-trip failed: got %s, want %s (err=%v)", pidFromPB, pidP384, err)
 	}
 
-	// 2. Legacy Ed25519 opt-in must remain deterministic and preserve the exact same MasterKey
-	edID, err := DeriveIdentityWithType(mnemonic, true, IdentityKeyTypeEd25519)
+	// 3. Zero downgrade: Ed25519 and P-256 keys MUST be rejected
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("DeriveIdentityWithType(ed25519) failed: %v", err)
+		t.Fatalf("ed25519.GenerateKey: %v", err)
 	}
-	if _, ok := edID.TLSCert.PrivateKey.(ed25519.PrivateKey); !ok {
-		t.Fatalf("expected ed25519.PrivateKey, got %T", edID.TLSCert.PrivateKey)
+	edPKIX, _ := x509.MarshalPKIXPublicKey(edPub)
+	if _, err := PeerIDFromPubKeyHex(hex.EncodeToString(edPKIX)); err == nil {
+		t.Fatalf("expected Ed25519 PKIX public key to be rejected")
 	}
-	if !bytes.Equal(id1.MasterKey, edID.MasterKey) {
-		t.Fatalf("MasterKey changed between P-384 and Ed25519 identity types (would break existing backups!)")
+	if _, err := PeerIDFromPubKeyHex(hex.EncodeToString(edPub)); err == nil {
+		t.Fatalf("expected raw Ed25519 public key to be rejected")
+	}
+	lpEdPub, _ := libp2pcrypto.UnmarshalEd25519PublicKey(edPub)
+	if _, err := PubKeyHexFromLibp2p(lpEdPub); err == nil {
+		t.Fatalf("expected PubKeyHexFromLibp2p to reject Ed25519 key")
 	}
 
-	pidEd, err := peer.IDFromPrivateKey(edID.Libp2pPrivKey)
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatalf("IDFromPrivateKey(Ed25519): %v", err)
+		t.Fatalf("ecdsa.GenerateKey(P-256): %v", err)
 	}
-	roundTripEd, err := PeerIDFromPubKeyHex(edID.PubKeyHex)
-	if err != nil {
-		t.Fatalf("PeerIDFromPubKeyHex(Ed25519): %v", err)
+	p256PKIX, _ := x509.MarshalPKIXPublicKey(&p256Priv.PublicKey)
+	if _, err := PeerIDFromPubKeyHex(hex.EncodeToString(p256PKIX)); err == nil {
+		t.Fatalf("expected ECDSA P-256 PKIX public key to be rejected")
 	}
-	if roundTripEd != pidEd {
-		t.Fatalf("Ed25519 PeerID round-trip mismatch: got %s, want %s", roundTripEd, pidEd)
-	}
-
-	// Legacy raw 32-byte Ed25519 hex must still parse
-	rawEd, _ := edID.Libp2pPrivKey.GetPublic().Raw()
-	pidFromRawEd, err := PeerIDFromPubKeyHex(hex.EncodeToString(rawEd))
-	if err != nil || pidFromRawEd != pidEd {
-		t.Fatalf("legacy raw Ed25519 PeerID parse failed: pid=%s err=%v", pidFromRawEd, err)
-	}
-
-	// 3. Unsupported key type must fail cleanly
-	if _, err := DeriveIdentityWithType(mnemonic, true, "p256"); err == nil {
-		t.Fatalf("expected unsupported key type 'p256' to fail")
+	_, lpP256Pub, _ := libp2pcrypto.ECDSAKeyPairFromKey(p256Priv)
+	if _, err := PubKeyHexFromLibp2p(lpP256Pub); err == nil {
+		t.Fatalf("expected PubKeyHexFromLibp2p to reject ECDSA P-256 key")
 	}
 }

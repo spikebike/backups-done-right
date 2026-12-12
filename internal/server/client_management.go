@@ -16,9 +16,13 @@ func (e *Engine) AuthorizeClient(ctx context.Context, pubKeyHex string) (status 
 		defaultQuota = 100 * 1024 * 1024 * 1024 // 100GB default for admin
 	}
 
-	_, err = e.DB.ExecContext(ctx, "INSERT OR IGNORE INTO clients (public_key, status, max_storage_size) VALUES (?, ?, ?)", pubKeyHex, defaultStatus, defaultQuota)
+	pqKey := e.GetPinnedPQKey(ctx, pubKeyHex)
+	_, err = e.DB.ExecContext(ctx, "INSERT OR IGNORE INTO clients (public_key, pq_public_key, status, max_storage_size) VALUES (?, ?, ?, ?)", pubKeyHex, pqKey, defaultStatus, defaultQuota)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("failed to register client: %w", err)
+	}
+	if pqKey != "" {
+		_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET pq_public_key = ? WHERE public_key = ? AND pq_public_key = ''", pqKey, pubKeyHex)
 	}
 
 	err = e.DB.QueryRowContext(ctx, "SELECT status, max_storage_size, current_storage_size FROM clients WHERE public_key = ?", pubKeyHex).Scan(&status, &quotaBytes, &currentSize)

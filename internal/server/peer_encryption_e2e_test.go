@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -14,6 +17,7 @@ import (
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
 	"capnproto.org/go/capnp/v3/rpc/transport"
 	"github.com/libp2p/go-libp2p"
+	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"p2p-backup/internal/crypto"
@@ -25,6 +29,8 @@ type testNode struct {
 	host       host.Host
 	engine     *Engine
 	pubKeyHex  string
+	pqFP       string
+	pqCert     tls.Certificate
 	listenAddr string
 	blobDir    string
 	masterKey  []byte
@@ -95,24 +101,36 @@ func startTestP2PServer(t *testing.T, baseDir string, name string, dataShards, p
 		BasePieceBuffer:            4,
 		MaxConcurrentStreams:       8,
 		MasterKey:                  id.MasterKey,
+		PQTLSCert:                  id.PQTLSCert,
+		PQKeyFingerprint:           id.PQKeyFingerprint,
 	})
 	t.Cleanup(func() { eng.Wait() })
 
 	handler := NewRPCHandler(eng, pubKeyHex)
 	eng.LocalPeerNode = rpc.PeerNode(capnp.NewClient(handler.NewServer()))
 
-	// Register RPC and unified data stream handlers
+	// Register PQ-TLS-wrapped RPC and unified data stream handlers
 	h.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+		defer s.Close()
 		remotePubKey, err := crypto.PubKeyHexForStream(h, s)
 		if err != nil {
-			s.Close()
 			return
 		}
+		streamCtx := context.Background()
+		pqConn, remotePQFP, err := p2p.WrapServerStream(streamCtx, s, id.PQTLSCert, eng.GetPinnedPQKey(streamCtx, remotePubKey))
+		if err != nil {
+			return
+		}
+		defer pqConn.Close()
+		if err := eng.VerifyOrBindPQKey(streamCtx, remotePubKey, remotePQFP); err != nil {
+			return
+		}
+
 		hnd := NewRPCHandler(eng, remotePubKey)
-		dec := capnp.NewDecoder(s)
+		dec := capnp.NewDecoder(pqConn)
 		dec.MaxMessageSize = 64 * 1024 * 1024
-		enc := capnp.NewEncoder(s)
-		codec := &customCodec{decoder: dec, encoder: enc, closer: s.Close}
+		enc := capnp.NewEncoder(pqConn)
+		codec := &customCodec{decoder: dec, encoder: enc, closer: pqConn.Close}
 		conn := capnprpc.NewConn(transport.New(codec), &capnprpc.Options{
 			BootstrapClient: capnp.NewClient(hnd.NewServer()),
 		})
@@ -124,6 +142,8 @@ func startTestP2PServer(t *testing.T, baseDir string, name string, dataShards, p
 		host:       h,
 		engine:     eng,
 		pubKeyHex:  pubKeyHex,
+		pqFP:       id.PQKeyFingerprint,
+		pqCert:     id.PQTLSCert,
 		listenAddr: h.Addrs()[0].String(),
 		blobDir:    blobDir,
 		masterKey:  id.MasterKey,
@@ -269,9 +289,11 @@ func TestPerPeerEncryptionEndToEnd(t *testing.T) {
 	defer rescueDB.Close()
 
 	rescueEngine := NewEngine(EngineConfig{
-		DB:        rescueDB,
-		P2PHost:   nodeA.host,
-		MasterKey: nodeA.masterKey,
+		DB:               rescueDB,
+		P2PHost:          nodeA.host,
+		MasterKey:        nodeA.masterKey,
+		PQTLSCert:        nodeA.pqCert,
+		PQKeyFingerprint: nodeA.pqFP,
 	})
 
 	peerClient, err := NewCapnpPeerClient(ctx, nodeA.engine, nodeB.listenAddr, nodeB.pubKeyHex, nodeA.engine.LocalPeerNode)
@@ -290,32 +312,49 @@ func TestPerPeerEncryptionEndToEnd(t *testing.T) {
 	}
 }
 
-func TestAddPeerP384AndEd25519Interop(t *testing.T) {
+func TestAddPeerRejectsEd25519AndEnforcesPQKeyPinning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	baseDir := t.TempDir()
 
-	// Node A (default P-384) adds both Node B (P-384) and Node C (legacy Ed25519) via AddPeer
+	// 1. P-384 + ML-DSA-87 Node A adds P-384 + ML-DSA-87 Node B -> succeeds and binds PQ fingerprint in DB
 	nodeA := startTestP2PServer(t, baseDir, "p384A", 2, 1, 64*1024)
 	nodeB := startTestP2PServer(t, baseDir, "p384B", 2, 1, 64*1024)
 
-	// Build a legacy Ed25519 peer node C
-	mnemonicC, err := crypto.GenerateMnemonic()
-	if err != nil {
-		t.Fatalf("GenerateMnemonic: %v", err)
+	maddrB := fmt.Sprintf("%s/p2p/%s", nodeB.listenAddr, nodeB.host.ID().String())
+	if err := nodeA.engine.AddPeer(ctx, maddrB); err != nil {
+		t.Fatalf("AddPeer(P-384 + ML-DSA-87) failed: %v", err)
 	}
-	idC, err := crypto.DeriveIdentityWithType(mnemonicC, true, crypto.IdentityKeyTypeEd25519)
-	if err != nil {
-		t.Fatalf("DeriveIdentityWithType(ed25519): %v", err)
+	var storedPubB, storedPQB string
+	if err := nodeA.engine.DB.QueryRow("SELECT public_key, pq_public_key FROM peers WHERE public_key = ?", nodeB.pubKeyHex).Scan(&storedPubB, &storedPQB); err != nil {
+		t.Fatalf("P-384 peer not found in DB after AddPeer: %v", err)
 	}
-	rmC, err := p2p.NewServerResourceManager(4)
-	if err != nil {
-		t.Fatalf("NewServerResourceManager: %v", err)
+	if storedPQB != nodeB.pqFP {
+		t.Fatalf("expected pinned ML-DSA-87 fingerprint %s in peers table, got %q", nodeB.pqFP, storedPQB)
 	}
+
+	// 2. Tampering with Node B's pinned PQ fingerprint (simulating key-swap attack) MUST cause dial rejection
+	nodeA.engine.pqKeyCache.Delete(nodeB.pubKeyHex)
+	_, _ = nodeA.engine.DB.Exec("UPDATE peers SET pq_public_key = ? WHERE public_key = ?", nodeA.pqFP, nodeB.pubKeyHex)
+	if client, err := NewCapnpPeerClient(ctx, nodeA.engine, nodeB.listenAddr, nodeB.pubKeyHex, nodeA.engine.LocalPeerNode); err == nil {
+		client.Close()
+		t.Fatalf("expected NewCapnpPeerClient to reject peer whose ML-DSA-87 cert no longer matches pinned pq_public_key")
+	}
+
+	// 3. Legacy Ed25519 peer MUST be rejected by AddPeer (zero 256-bit identity downgrade)
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	lpEdPriv, err := libp2pcrypto.UnmarshalEd25519PrivateKey(edPriv)
+	if err != nil {
+		t.Fatalf("UnmarshalEd25519PrivateKey: %v", err)
+	}
+	rmC, _ := p2p.NewServerResourceManager(4)
 	hostC, err := libp2p.New(
 		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
-		libp2p.Identity(idC.Libp2pPrivKey),
+		libp2p.Identity(lpEdPriv),
 		p2p.TLSOnlySecurity(),
 		libp2p.ResourceManager(rmC),
 	)
@@ -324,49 +363,8 @@ func TestAddPeerP384AndEd25519Interop(t *testing.T) {
 	}
 	defer hostC.Close()
 
-	dbC, _ := InitDB(filepath.Join(baseDir, "edC.db"))
-	defer dbC.Close()
-	engC := NewEngine(EngineConfig{
-		DB:           dbC,
-		BlobStoreDir: filepath.Join(baseDir, "edC_blobs"),
-		QueueDir:     filepath.Join(baseDir, "edC_queue"),
-		P2PHost:      hostC,
-		MasterKey:    idC.MasterKey,
-	})
-	defer engC.Wait()
-	hostC.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
-		remotePubKey, err := crypto.PubKeyHexForStream(hostC, s)
-		if err != nil {
-			s.Close()
-			return
-		}
-		hnd := NewRPCHandler(engC, remotePubKey)
-		dec := capnp.NewDecoder(s)
-		enc := capnp.NewEncoder(s)
-		codec := &customCodec{decoder: dec, encoder: enc, closer: s.Close}
-		conn := capnprpc.NewConn(transport.New(codec), &capnprpc.Options{
-			BootstrapClient: capnp.NewClient(hnd.NewServer()),
-		})
-		<-conn.Done()
-	})
-
-	// 1. AddPeer for P-384 Node B (non-inline PeerID -> must connect & resolve via Peerstore)
-	maddrB := fmt.Sprintf("%s/p2p/%s", nodeB.listenAddr, nodeB.host.ID().String())
-	if err := nodeA.engine.AddPeer(ctx, maddrB); err != nil {
-		t.Fatalf("AddPeer(P-384) failed: %v", err)
-	}
-	var storedPubB string
-	if err := nodeA.engine.DB.QueryRow("SELECT public_key FROM peers WHERE public_key = ?", nodeB.pubKeyHex).Scan(&storedPubB); err != nil {
-		t.Fatalf("P-384 peer public key not found in DB after AddPeer: %v", err)
-	}
-
-	// 2. AddPeer for legacy Ed25519 Node C
 	maddrC := fmt.Sprintf("%s/p2p/%s", hostC.Addrs()[0].String(), hostC.ID().String())
-	if err := nodeA.engine.AddPeer(ctx, maddrC); err != nil {
-		t.Fatalf("AddPeer(Ed25519) failed: %v", err)
-	}
-	var storedPubC string
-	if err := nodeA.engine.DB.QueryRow("SELECT public_key FROM peers WHERE public_key = ?", idC.PubKeyHex).Scan(&storedPubC); err != nil {
-		t.Fatalf("Ed25519 peer public key not found in DB after AddPeer: %v", err)
+	if err := nodeA.engine.AddPeer(ctx, maddrC); err == nil {
+		t.Fatalf("expected AddPeer to reject legacy Ed25519 peer, but it succeeded")
 	}
 }

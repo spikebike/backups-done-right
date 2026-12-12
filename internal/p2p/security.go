@@ -9,10 +9,10 @@ import (
 )
 
 const (
-	// ProtocolRPC is the Cap'n Proto control-plane protocol ID.
-	ProtocolRPC protocol.ID = "/bdr/rpc/1.0.0"
-	// ProtocolStream is the raw binary data-plane protocol ID.
-	ProtocolStream protocol.ID = "/bdr/stream/1.0.0"
+	// ProtocolRPC is the PQ-TLS-wrapped Cap'n Proto control-plane protocol ID.
+	ProtocolRPC protocol.ID = "/bdr/rpc/2.0.0"
+	// ProtocolStream is the PQ-TLS-wrapped raw binary data-plane protocol ID.
+	ProtocolStream protocol.ID = "/bdr/stream/2.0.0"
 )
 
 // TLSOnlySecurity returns a libp2p option that enables only TLS 1.3
