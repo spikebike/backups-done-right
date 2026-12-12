@@ -77,15 +77,15 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		log.Printf("RESCUE: Trimmed data length: %d", len(actualData))
 	}
 
-	// 3.5 Verify Signature (first 64 bytes)
-	if len(actualData) < 64 {
-		return fmt.Errorf("recovery shard is too small to contain signature")
+	// 3.5 Verify keyed BLAKE3 MAC (first 64 bytes)
+	if len(actualData) < crypto.RecoveryMACSize {
+		return fmt.Errorf("recovery shard is too small to contain authentication tag")
 	}
-	signature := actualData[:64]
-	ciphertext := actualData[64:]
+	mac := actualData[:crypto.RecoveryMACSize]
+	ciphertext := actualData[crypto.RecoveryMACSize:]
 
-	if !crypto.VerifyRecoveryShard(e.MasterKey, signature, ciphertext) {
-		return fmt.Errorf("recovery shard signature verification failed (corruption or malicious peer)")
+	if !crypto.VerifyRecoveryShard(e.MasterKey, mac, ciphertext) {
+		return fmt.Errorf("recovery shard MAC verification failed (corruption or malicious peer)")
 	}
 
 	// 4. Decrypt Bundle

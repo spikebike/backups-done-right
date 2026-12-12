@@ -12,6 +12,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	"github.com/multiformats/go-multiaddr"
+	"p2p-backup/internal/p2p"
 )
 
 const DiscoveryServiceTag = "bdr-v1.0"
@@ -23,11 +24,19 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 1. Create a basic libp2p host
-	h, err := libp2p.New(libp2p.ListenAddrStrings(
-		"/ip4/0.0.0.0/tcp/0",
-		"/ip6/::/tcp/0",
-	))
+	// 1. Create a basic libp2p host (TLS 1.3 only, bounded resource manager)
+	rm, err := p2p.NewServerResourceManager(4)
+	if err != nil {
+		log.Fatalf("failed to initialize resource manager: %v", err)
+	}
+	h, err := libp2p.New(
+		libp2p.ListenAddrStrings(
+			"/ip4/0.0.0.0/tcp/0",
+			"/ip6/::/tcp/0",
+		),
+		p2p.TLSOnlySecurity(),
+		libp2p.ResourceManager(rm),
+	)
 	if err != nil {
 		log.Fatalf("failed to create host: %v", err)
 	}

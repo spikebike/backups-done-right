@@ -1,0 +1,136 @@
+# Cryptographic Hardening & Post-Quantum Roadmap
+
+**Created:** 2026-12-11  
+**Baseline:** Go `1.27.5` (`go.mod` minimum `1.26.1`), `github.com/libp2p/go-libp2p v0.48.0`  
+**Purpose:** Track cryptographic, post-quantum (PQC), CNSA 2.0, and AI-guided threat recommendations for Backups Done Right (BDR) so each item can be discussed, prioritized, and implemented without anything getting dropped.
+
+---
+
+## 1. Threat Model & Context
+
+Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 2027), Firefox prioritizing P-384 fallbacks, OpenSSH moving defaults from Ed25519 to ECDSA P-384 with `ML-DSA-87 + P-384` hybrids, and NSA CNSA 2.0 guidance—reflect two converging pressures:
+
+1. **Shortened timelines for quantum cryptanalysis (Shor’s algorithm):** Lower qubit/gate estimates for breaking 256-bit elliptic curves (P-256, Ed25519, X25519) are pushing ecosystems to adopt a **192-bit classical transition floor (P-384)** and **NIST post-quantum hybrids (ML-KEM / ML-DSA)**.
+2. **AI-guided adversaries:** While AI does not break modern symmetric ciphers or lattice cryptography mathematically, it significantly amplifies **Sybil/Eclipse attacks on public DHTs**, **protocol/reputation gaming**, **traffic/metadata correlation**, and **automated fuzzing/exploit discovery** against custom parsers.
+
+### Critical Distinction: Confidentiality vs. Authentication
+* **Confidentiality ("Harvest Now, Decrypt Later" — HNDL)** is urgent **today**. Encrypted backup shards held by untrusted peers or recorded network traffic can be archived and decrypted years later.
+* **Authentication / Signatures** (PeerIDs, TLS certificates) only need to hold **at handshake time**. Moving identities from Ed25519/P-256 to P-384 raises the interim bar, **but P-384 is still broken by a full quantum computer (Shor’s algorithm)**. True long-term PQ authentication requires **ML-DSA** (FIPS 204) or symmetric MACs where only one party verifies.
+
+---
+
+## 2. Current BDR Cryptographic Audit
+
+| Layer | Current Implementation | Files | Assessment |
+| :--- | :--- | :--- | :--- |
+| **Data at Rest (Client → Shards)** | XChaCha20-Poly1305 (256-bit `MasterKey` derived from 24-word BIP-39 mnemonic via HKDF-BLAKE3) + BLAKE3 | `internal/crypto/crypto.go`, `internal/crypto/identity.go`, `cmd/client/main.go` | **Strong PQ confidentiality** (~128-bit security vs. Grover’s algorithm, matching CNSA 2.0 AES-256). **Weakness:** Convergent nonce uses *unkeyed* `BLAKE3(plaintext)[:24]` prepended in the clear, enabling offline file-confirmation attacks by untrusted peers. |
+| **Transport Key Exchange (In-Transit)** | `libp2p.New(...)` default transports: QUIC v1 (TLS 1.3) and TCP (TLS 1.3 or Noise) | `cmd/server/main.go`, `cmd/client/main.go` | **Mostly protected, one downgrade gap:** Go 1.26’s `crypto/tls` automatically negotiates hybrid PQ key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) on TLS 1.3 & QUIC. **Gap:** TCP still enables **Noise** (classical X25519 only), allowing an active MITM downgrade off PQ TLS 1.3. |
+| **Ephemeral TLS Certificates** | Hardcoded `ecdsa.GenerateKey(elliptic.P256(), ...)` inside `go-libp2p@v0.48.0` (`p2p/security/tls/crypto.go:243`), 100-year cert lifetime (per process) | Upstream `go-libp2p` | **Uses P-256** and does not rotate while the server process stays up. Not a confidentiality risk while ML-KEM hybrid key exchange is active, but misaligned with CNSA 2.0 / P-384 guidance. |
+| **Long-Term Identities & Recovery Signatures** | Ed25519 (`PeerID` + `SignRecoveryShard` / `VerifyRecoveryShard`) | `internal/crypto/identity.go`, `internal/crypto/libp2p.go` | **256-bit ECC.** `libp2p.go` calls `pid.ExtractPublicKey()`, which only works for ≤42-byte inline keys (Ed25519) and blocks migration to P-384 or ML-DSA. Also, recovery shards are self-verified using `masterKey`, so asymmetric Ed25519 is unnecessary there. |
+| **Per-Peer Storage Obfuscation** | `DerivePeerKey` (HKDF-SHA256) defined but unused | `internal/server/crypto.go` | Client chunks are already encrypted, but un-erasure-coded mirrored recovery shards or identical chunk patterns are not differentiated per peer. |
+| **DoS / Resource Bounds** | `rcmgr.InfiniteLimits` on client & server; `MaxMessageSize = 512 MB` in Cap'n Proto decoder | `cmd/server/main.go`, `cmd/client/main.go`, `internal/server/peer_client.go` | High exposure to automated/AI-orchestrated memory exhaustion, connection flooding, and Sybil attacks. |
+
+---
+
+## 3. Prioritized Recommendations
+
+### Tier 1: Immediate Wins (Low Effort, High ROI, Minimal/No Protocol Overhaul)
+
+- [x] **1.1 Disable Noise & Enforce TLS 1.3 Only in `libp2p`**
+  * **Where:** `internal/p2p/security.go`, `cmd/server/main.go`, `cmd/client/main.go`, `cmd/dht-scanner/main.go`
+  * **Action:** Pass `p2p.TLSOnlySecurity()` (`libp2p.Security(libp2ptls.ID, libp2ptls.New)`) explicitly in all `libp2p.New(...)` calls so TCP connections cannot be downgraded to classical X25519 Noise.
+  * **Benefit:** Guarantees Go hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768` / `SecP384r1MLKEM1024`) on *all* QUIC and TCP connections.
+  * **Compatibility note:** Verify all BDR nodes (and any public IPFS DHT bootstrap peers, if public DHT stays enabled) speak `/tls/1.0.0` (standard in modern `go-libp2p`).
+
+- [ ] **1.2 Switch Convergent Nonces from Unkeyed to Keyed BLAKE3**
+  * **Where:** `internal/crypto/crypto.go` (`Encrypt`, `EncryptTo`), `internal/crypto/identity.go`
+  * **Action:** Derive a dedicated 32-byte `NonceKey` from `MasterKey` via HKDF-BLAKE3 (e.g., info `"p2p-backup-convergent-nonce"`). Compute the 24-byte nonce using keyed BLAKE3 (`blake3.New(32, nonceKey)`) instead of unkeyed `blake3.Sum256(plaintext)`.
+  * **Benefit:** Preserves 100% of single-user convergent deduplication while completely eliminating offline file-confirmation attacks against shards held by untrusted peers.
+  * **Migration note:** Existing backups encrypted with unkeyed nonces still decrypt seamlessly (since the nonce is stored in the first 24 bytes of the ciphertext); only newly uploaded chunks change their encrypted hash (causing one-time re-upload for identical files unless versioned/migrated).
+
+- [x] **1.3 Replace Ed25519 Recovery Shard Signatures with a Symmetric MAC**
+  * **Where:** `internal/crypto/identity.go` (`DeriveRecoveryMACKey`, `SignRecoveryShard`, `VerifyRecoveryShard`, `RecoveryMACSize`), `cmd/client/main.go`, `internal/server/self_backup.go`, `internal/server/rescue.go`, `tests/integration_test.go`
+  * **Action:** Replaced Ed25519 recovery shard signatures with a 64-byte keyed BLAKE3 MAC (key derived from `MasterKey` via HKDF-BLAKE3) verified in constant time (`subtle.ConstantTimeCompare`).
+  * **Benefit:** Removes an unnecessary asymmetric 256-bit ECC primitive and makes recovery shard integrity 100% post-quantum secure today.
+
+- [x] **1.4 Replace `rcmgr.InfiniteLimits` with Tuned `libp2p` Resource Limits**
+  * **Where:** `internal/p2p/security.go` (`NewServerResourceManager`, `NewClientResourceManager`), `cmd/server/main.go`, `cmd/client/main.go`, `cmd/dht-scanner/main.go`
+  * **Action:** Replaced `rcmgr.InfiniteLimits` with autoscaled server limits (including `SetDefaultServiceLimits` and protocol/per-peer caps for `/bdr/rpc/1.0.0` and `/bdr/stream/1.0.0`) and tightly bounded client limits.
+  * **Benefit:** Directly mitigates automated/AI-driven connection floods, stream exhaustion, and OOM attacks.
+
+---
+
+### Tier 2: Medium-Term Hardening (Eliminating P-256 & Enabling Crypto Agility)
+
+- [ ] **2.1 Decouple Peer Identities from Ed25519 (Crypto Agility + P-384 Support)**
+  * **Where:** `internal/crypto/libp2p.go`, `internal/crypto/identity.go`, `internal/server/db.go`, `internal/server/peer_management.go`, `internal/server/client_management.go`
+  * **Problem:** `PubKeyHexFromPeerID` calls `pid.ExtractPublicKey()` and hardcodes `ed25519.PublicKey`. For larger keys (ECDSA P-384, RSA, or future ML-DSA), `peer.ID` is a SHA-256 multihash and does **not** inline the public key.
+  * **Action:**
+    1. Retrieve remote public keys from `host.Peerstore().PubKey(pid)` after handshake rather than `pid.ExtractPublicKey()`.
+    2. Store self-describing `libp2pcrypto.MarshalPublicKey(pubKey)` protobuf bytes (hex/base64 encoded) in SQLite and config (`expected_server_key`, `admin_public_key`), or introduce a versioned key prefix.
+    3. Support deterministic **ECDSA P-384** identity derivation from the BIP-39 mnemonic (supported out of the box by `go-libp2p/core/crypto` via `ECDSAKeyPairFromKey`).
+  * **Benefit:** Removes Ed25519 lock-in, unlocks P-384 identities immediately, and prepares the schema for future PQ PeerIDs.
+
+- [ ] **2.2 Eliminate Hardcoded P-256 Ephemeral TLS Certs & Prefer `SecP384r1MLKEM1024`**
+  * **Where:** New package (e.g., `internal/p2p/tls`) + `cmd/server/main.go`, `cmd/client/main.go`
+  * **Problem:** `go-libp2p@v0.48.0` hardcodes `elliptic.P256()` in `p2p/security/tls/crypto.go:243`, gives the cert a 100-year validity, and leaves `tls.Config.CurvePreferences` at Go's default (`X25519MLKEM768` first, with classical fallback).
+  * **Options to discuss:**
+    * **Option A (Custom BDR TLS Transport):** Register a thin BDR security transport (e.g., `/bdr/tls/2.0.0`) based on `libp2ptls` that generates **short-lived ECDSA P-384** certs (rotated periodically) and sets `CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024, tls.X25519MLKEM768}` (rejecting non-PQ classical fallbacks).
+      * *Note on QUIC:* `go-libp2p`'s QUIC transport builds its TLS config internally via `libp2ptls.NewIdentity`, so changing QUIC's cert/curve preferences requires either an upstream `go-libp2p` update/option or a small QUIC transport wrapper.
+      * *Note on Public DHT:* If keeping public IPFS DHT bootstrap nodes, standard `/tls/1.0.0` may remain needed for DHT peers while BDR-to-BDR traffic enforces `/bdr/tls/2.0.0`—or migrate to the private `/bdr/kad/1.0.0` DHT (see `TODO.md`).
+    * **Option B (Track Upstream `go-libp2p`):** Rely on Go 1.26's default PQ TLS 1.3 key exchange via standard `libp2ptls` now, and upgrade `go-libp2p` as upstream adds P-384 cert / `CurvePreferences` configuration.
+
+- [ ] **2.3 Wire Up Per-Peer Piece Obfuscation (`DerivePeerKey`)**
+  * **Where:** `internal/server/crypto.go`, `internal/server/outbound_worker.go`, `internal/server/data_stream.go`, `internal/server/repair_worker.go`
+  * **Action:** Decide whether to apply a lightweight per-peer outer stream encryption (using `DerivePeerKey` + XChaCha20) or unique per-peer keyed padding for mirrored shards (such as the 256 MB Recovery Shard).
+  * **Tradeoff:** Prevents colluding peers from correlating mirrored recovery shards or identifying identical pieces; adds a small streaming crypto step on outbound/pull and requires updating challenge offset sampling to run on the peer-specific ciphertext.
+
+---
+
+### Tier 3: Long-Term Post-Quantum Authentication & AI-Guided Threat Defenses
+
+- [ ] **3.1 Application-Layer Hybrid Post-Quantum Auth (`ML-DSA-87 + P-384`)**
+  * **Where:** `internal/crypto/identity.go`, `api/schema.capnp`, `internal/server/rpc_handler.go`, `internal/client/capnp_client.go`
+  * **Action:** Without waiting for upstream `go-libp2p` PQ `PeerID` standardization:
+    1. Deterministically derive an **ML-DSA-87** (FIPS 204) keypair from the existing 24-word BIP-39 mnemonic via HKDF-BLAKE3 (using Go’s stdlib once available or a vetted implementation like Cloudflare `circl`).
+    2. Pin/exchange the ML-DSA public key alongside `expected_server_key` and in peer records.
+    3. During `/bdr/rpc/1.0.0` session setup (`Announce` / client handshake), verify an ML-DSA-87 challenge-response signature bound to the underlying connection (ideally via TLS exporter bytes from `ExportKeyingMaterial` to prevent relay/MITM splicing).
+  * **Benefit:** Delivers full **CNSA 2.0–level confidentiality AND authentication** (ML-KEM-1024 + P-384 transport, ML-DSA-87 + P-384 identity auth, XChaCha20-Poly1305 at rest) while preserving `libp2p` NAT traversal.
+
+- [ ] **3.2 Private DHT (`/bdr/kad/1.0.0`) & Subnet/ASN Diversity for Reed-Solomon Placement**
+  * **Where:** `internal/server/discovery.go`, `internal/server/outbound_worker.go`, `internal/server/repair_worker.go`
+  * **Action:**
+    * Isolate BDR discovery from the public IPFS DHT (already planned in `TODO.md`).
+    * Enforce network diversity when placing erasure-coded pieces: never assign two pieces of the same shard to peers in the same `/24` IPv4 (or `/48` IPv6) subnet—and optionally same ASN—so an AI-orchestrated Sybil cluster on one VPS provider cannot capture `K+1` pieces of a shard.
+
+- [ ] **3.3 Unpredictable Adoption Testing & Graduated Trust Ramp**
+  * **Where:** `internal/server/adoption_worker.go`, `internal/server/challenge_worker.go`, `internal/server/peer_management.go`
+  * **Action:**
+    * Replace the predictable fixed 60-minute adoption timer (`docs/DHT_ADOPTION.md`) with randomized multi-stage verification windows so malicious/automated nodes cannot game the test window and drop data immediately afterward.
+    * Ramp peer quotas gradually based on sustained multi-day/multi-week challenge pass history rather than granting full trusted status in a single step.
+
+- [ ] **3.4 Fuzz Testing Custom Binary & RPC Parsers**
+  * **Where:** `internal/rpc/stream_io.go`, `internal/server/data_stream.go`, `internal/client/restorer.go`, `internal/server/peer_client.go`
+  * **Action:**
+    * Add Go native fuzz tests (`go test -fuzz`) for `/bdr/stream/1.0.0` binary header/batch framing, restore path normalization (preventing path traversal from a compromised/malicious manifest), and Cap'n Proto RPC handlers.
+    * Re-evaluate `MaxMessageSize = 512 MB` in `internal/server/peer_client.go`—now that bulk data uses `/bdr/stream/1.0.0`, the Cap'n Proto control plane likely needs a much smaller message cap (e.g., 16–32 MB) to shrink the DoS attack surface.
+
+---
+
+## 4. Discussion & Decision Log
+
+Use this section to capture decisions as we discuss each item:
+
+| Item | Decision / Notes | Target Milestone |
+| :--- | :--- | :--- |
+| 1.1 TLS-only (disable Noise) | **Done** (`internal/p2p/security.go`, applied to server, recover, client, dht-scanner) | Tier 1 |
+| 1.2 Keyed BLAKE3 convergent nonces | *Next up for discussion* | Tier 1 |
+| 1.3 Symmetric MAC for recovery shards | **Done** (64-byte keyed BLAKE3 MAC via HKDF-BLAKE3, constant-time verify) | Tier 1 |
+| 1.4 `rcmgr` resource limits | **Done** (`NewServerResourceManager` + `NewClientResourceManager`, protocol + per-peer caps) | Tier 1 |
+| 2.1 Crypto-agile identities / P-384 | *Pending discussion* | |
+| 2.2 Custom TLS transport vs. upstream `go-libp2p` | *Pending discussion* | |
+| 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | *Pending discussion* | |
+| 3.1 Hybrid ML-DSA-87 + P-384 app-layer auth | *Pending discussion* | |
+| 3.2 Private DHT + subnet/ASN placement diversity | *Pending discussion* | |
+| 3.3 Unpredictable adoption & graduated trust | *Pending discussion* | |
+| 3.4 Fuzzing & Cap'n Proto message cap reduction | *Pending discussion* | |

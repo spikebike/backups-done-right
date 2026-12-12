@@ -3,44 +3,60 @@ package crypto
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"hash"
+	"io"
 	"math/big"
 	"time"
 
 	"github.com/tyler-smith/go-bip39"
 	"golang.org/x/crypto/hkdf"
-	"hash"
 	"lukechampine.com/blake3"
+)
+
+const (
+	// RecoveryMACSize is the byte length of the keyed BLAKE3 MAC prepended to
+	// recovery shards (512-bit tag).
+	RecoveryMACSize = 64
 )
 
 func blake3Wrapper() hash.Hash {
 	return blake3.New(32, nil)
 }
 
-// DeriveSigningKey deterministically derives an Ed25519 signing key pair from the MasterKey
-// to be used for signing and verifying recovery shards.
-func DeriveSigningKey(masterKey []byte) ed25519.PrivateKey {
-	signingSeedReader := hkdf.New(blake3Wrapper, masterKey, nil, []byte("p2p-backup-signing-key"))
-	signingSeed := make([]byte, 32)
-	signingSeedReader.Read(signingSeed)
-	return ed25519.NewKeyFromSeed(signingSeed)
+// DeriveRecoveryMACKey deterministically derives a 32-byte symmetric MAC key
+// from masterKey via HKDF-BLAKE3 for authenticating recovery shards.
+func DeriveRecoveryMACKey(masterKey []byte) []byte {
+	macKeyReader := hkdf.New(blake3Wrapper, masterKey, nil, []byte("p2p-backup-recovery-mac"))
+	macKey := make([]byte, 32)
+	_, _ = io.ReadFull(macKeyReader, macKey)
+	return macKey
 }
 
-// SignRecoveryShard signs the data using an Ed25519 private key derived from the MasterKey.
+// SignRecoveryShard computes a 64-byte keyed BLAKE3 MAC over data using a key
+// derived from masterKey. Recovery shards are self-verified by the holder of
+// masterKey, so a symmetric MAC provides post-quantum integrity without
+// relying on 256-bit elliptic-curve signatures.
 func SignRecoveryShard(masterKey, data []byte) []byte {
-	privKey := DeriveSigningKey(masterKey)
-	return ed25519.Sign(privKey, data)
+	macKey := DeriveRecoveryMACKey(masterKey)
+	h := blake3.New(RecoveryMACSize, macKey)
+	_, _ = h.Write(data)
+	return h.Sum(nil)
 }
 
-// VerifyRecoveryShard verifies the data using an Ed25519 public key derived from the MasterKey.
-func VerifyRecoveryShard(masterKey, signature, data []byte) bool {
-	privKey := DeriveSigningKey(masterKey)
-	pubKey := privKey.Public().(ed25519.PublicKey)
-	return ed25519.Verify(pubKey, data, signature)
+// VerifyRecoveryShard verifies a recovery shard's 64-byte keyed BLAKE3 MAC in
+// constant time.
+func VerifyRecoveryShard(masterKey, mac, data []byte) bool {
+	if len(mac) != RecoveryMACSize {
+		return false
+	}
+	expected := SignRecoveryShard(masterKey, data)
+	return subtle.ConstantTimeCompare(mac, expected) == 1
 }
 
 // GenerateMnemonic creates a new 24-word recovery phrase.

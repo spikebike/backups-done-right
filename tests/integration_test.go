@@ -866,10 +866,10 @@ func TestDisasterRecovery(t *testing.T) {
 	enc.Close()
 
 	cipher, _ := crypto.Encrypt(key, buf.Bytes())
-	signature := crypto.SignRecoveryShard(key, cipher)
-	signedCipher := make([]byte, 64+len(cipher))
-	copy(signedCipher[:64], signature)
-	copy(signedCipher[64:], cipher)
+	mac := crypto.SignRecoveryShard(key, cipher)
+	signedCipher := make([]byte, crypto.RecoveryMACSize+len(cipher))
+	copy(signedCipher[:crypto.RecoveryMACSize], mac)
+	copy(signedCipher[crypto.RecoveryMACSize:], cipher)
 
 	h := hex.EncodeToString(crypto.Hash(signedCipher))
 	hashBytes, _ := hex.DecodeString(h)
@@ -912,13 +912,13 @@ func TestDisasterRecovery(t *testing.T) {
 	}
 
 	actualData := blobs[0].Data
-	if len(actualData) < 64 {
-		t.Fatalf("Downloaded payload too short for signature")
+	if len(actualData) < crypto.RecoveryMACSize {
+		t.Fatalf("Downloaded payload too short for MAC")
 	}
-	rcvSig := actualData[:64]
-	rcvCipher := actualData[64:]
-	if !crypto.VerifyRecoveryShard(key, rcvSig, rcvCipher) {
-		t.Fatalf("Test payload signature verification failed")
+	rcvMAC := actualData[:crypto.RecoveryMACSize]
+	rcvCipher := actualData[crypto.RecoveryMACSize:]
+	if !crypto.VerifyRecoveryShard(key, rcvMAC, rcvCipher) {
+		t.Fatalf("Test payload MAC verification failed")
 	}
 
 	dec, err := crypto.Decrypt(key, rcvCipher)

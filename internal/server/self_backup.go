@@ -153,13 +153,13 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 	        return
 	}
 
-	// 5.5 Sign the ciphertext to prove authenticity
-	signature := crypto.SignRecoveryShard(e.MasterKey, ciphertext)
-	// Prepend signature (64 bytes)
-	signedCiphertext := make([]byte, 64+len(ciphertext))
-	copy(signedCiphertext[:64], signature)
-	copy(signedCiphertext[64:], ciphertext)
-	ciphertext = signedCiphertext
+	// 5.5 Authenticate the ciphertext with a keyed BLAKE3 MAC
+	mac := crypto.SignRecoveryShard(e.MasterKey, ciphertext)
+	// Prepend MAC (64 bytes)
+	authenticatedCiphertext := make([]byte, crypto.RecoveryMACSize+len(ciphertext))
+	copy(authenticatedCiphertext[:crypto.RecoveryMACSize], mac)
+	copy(authenticatedCiphertext[crypto.RecoveryMACSize:], ciphertext)
+	ciphertext = authenticatedCiphertext
 
 	// 6. Ingest into a Special Dedicated Shard
 	blobHash := crypto.Hash(ciphertext)

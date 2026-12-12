@@ -14,6 +14,7 @@ import (
 
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	internalrpc "p2p-backup/internal/rpc"
 	"p2p-backup/internal/server"
 
@@ -23,7 +24,6 @@ import (
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 )
 
 type verbosity int
@@ -265,7 +265,7 @@ func main() {
 		log.Fatalf("Failed to convert identity to libp2p key: %v", err)
 	}
 
-	rm, rmErr := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(rcmgr.InfiniteLimits))
+	rm, rmErr := p2p.NewServerResourceManager(cfg.Network.MaxConcurrentStreams)
 	if rmErr != nil {
 		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 	}
@@ -273,6 +273,7 @@ func main() {
 	p2pOpts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.Identity(p2pPrivKey),
+		p2p.TLSOnlySecurity(), // Enforce TLS 1.3 (Go hybrid ML-KEM) and disable Noise downgrade
 		// NAT Traversal
 		libp2p.EnableRelay(), // Enable acting as a limited v2 relay for others (Circuit Relay v2)
 		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{}), // DCUtR: Automatically use relays to coordinate hole punches
@@ -468,11 +469,18 @@ func runRecover(mnemonic, destDir string, verbose bool) {
 		log.Fatalf("Failed to convert identity to libp2p key: %v", err)
 	}
 
+	rm, rmErr := p2p.NewServerResourceManager(4)
+	if rmErr != nil {
+		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
+	}
+
 	p2pOpts := []libp2p.Option{
 		libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/8080", "/ip4/0.0.0.0/udp/8080/quic-v1"),
 		libp2p.Identity(p2pPrivKey),
+		p2p.TLSOnlySecurity(),
 		libp2p.EnableRelay(),
 		libp2p.EnableHolePunching(),
+		libp2p.ResourceManager(rm),
 	}
 
 	p2pHost, err := libp2p.New(p2pOpts...)

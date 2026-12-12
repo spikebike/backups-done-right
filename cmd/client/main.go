@@ -19,11 +19,11 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/libp2p/go-libp2p"
-	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"p2p-backup/internal/client"
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/db"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -344,7 +344,7 @@ func main() {
 			log.Fatal("expected_server_key is mandatory in the 'server:' section of client.yaml. Run 'server identity' on your server to get it.")
 		}
 
-		rm, rmErr := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(rcmgr.InfiniteLimits))
+		rm, rmErr := p2p.NewClientResourceManager(cfg.Pipeline.UploadThreads)
 		if rmErr != nil {
 			log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 		}
@@ -353,6 +353,7 @@ func main() {
 		p2pHost, err := libp2p.New(
 			libp2p.Identity(p2pPrivKey),
 			libp2p.NoListenAddrs, // Client doesn't need to listen for incoming connections
+			p2p.TLSOnlySecurity(),
 			libp2p.ResourceManager(rm),
 		)
 		if err != nil {
@@ -836,22 +837,22 @@ func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, arg
 	}
 
 	actualData := blobs[0].Data
-	if len(actualData) < 64 {
-		return fmt.Errorf("recovery shard is too small to contain signature")
+	if len(actualData) < crypto.RecoveryMACSize {
+		return fmt.Errorf("recovery shard is too small to contain authentication tag")
 	}
 
-	signature := actualData[:64]
-	ciphertext := actualData[64:]
+	mac := actualData[:crypto.RecoveryMACSize]
+	ciphertext := actualData[crypto.RecoveryMACSize:]
 
-	if !crypto.VerifyRecoveryShard(key, signature, ciphertext) {
+	if !crypto.VerifyRecoveryShard(key, mac, ciphertext) {
 		if verbose {
-			log.Println("Signature verification failed! Data may be corrupted or malicious.")
+			log.Println("MAC verification failed! Data may be corrupted or malicious.")
 		}
-		return fmt.Errorf("recovery shard signature verification failed")
+		return fmt.Errorf("recovery shard MAC verification failed")
 	}
 
 	if verbose {
-		log.Println("Signature verified successfully. Unbundling...")
+		log.Println("MAC verified successfully. Unbundling...")
 	}
 
 	dec, err := crypto.Decrypt(key, ciphertext)
@@ -964,14 +965,14 @@ func uploadMetadata(ctx context.Context, filePaths []string, key []byte, rpcClie
 		return fmt.Errorf("encrypt bundle: %w", err)
 	}
 
-	// 3. Sign the ciphertext to prove authenticity
-	signature := crypto.SignRecoveryShard(key, ciphertext)
+	// 3. Authenticate the ciphertext with a keyed BLAKE3 MAC
+	mac := crypto.SignRecoveryShard(key, ciphertext)
 
-	// 4. Prepend signature (64 bytes)
-	signedCiphertext := make([]byte, 64+len(ciphertext))
-	copy(signedCiphertext[:64], signature)
-	copy(signedCiphertext[64:], ciphertext)
-	ciphertext = signedCiphertext
+	// 4. Prepend MAC (64 bytes)
+	authenticatedCiphertext := make([]byte, crypto.RecoveryMACSize+len(ciphertext))
+	copy(authenticatedCiphertext[:crypto.RecoveryMACSize], mac)
+	copy(authenticatedCiphertext[crypto.RecoveryMACSize:], ciphertext)
+	ciphertext = authenticatedCiphertext
 
 	encHash := crypto.Hash(ciphertext)
 	encHashHex := hex.EncodeToString(encHash)
