@@ -1,0 +1,132 @@
+# Client Disaster Recovery Guide
+
+This guide explains how to recover your files onto a brand-new machine (for example, after losing a laptop or hard drive) using **only your 24-word client recovery phrase**, the `client` binary, and your BDR server's address or `PeerID`.
+
+---
+
+## Prerequisites (Before a Disaster Happens)
+
+Because BDR enforces a strict zero-knowledge boundary, your server **never** sees your filenames, directory structure, file contents, or encryption keys. To recover after losing a client machine, you need:
+
+1. **Your 24-word client recovery phrase** stored safely offline (paper, password manager, etc.). It is the **only** way to derive your client identity (`PeerID` + `ML-DSA-87` key) and `MasterKey` to decrypt your manifest and files. Without it, recovery is cryptographically impossible.
+2. **Your BDR server's address or `PeerID`** (for example, `backup.example.com:8080`, `192.168.1.10:8080`, a libp2p multiaddr, or a bare libp2p `PeerID` resolvable via the DHT).
+3. **At least one completed backup** — at the end of every backup, the client automatically checkpoints `backup.db`, bundles it with `client.yaml` (including any `crypto.shared_key`), encrypts and MAC-signs the bundle with your `MasterKey`, and uploads it to the server as a special recovery blob.
+
+---
+
+## Step-by-Step Recovery Procedure
+
+### 1. Install or Rebuild the Client Binary
+
+Install Go `1.27.5+` and build the `client` binary (or copy your prebuilt `client` binary onto the new machine):
+
+```bash
+go build -o client ./cmd/client
+```
+
+Create a working directory for the recovered client state:
+
+```bash
+mkdir -p ~/bdr-client
+cd ~/bdr-client
+```
+
+### 2. Run `client init` and Enter Your Recovery Phrase
+
+```bash
+/path/to/repo/client init
+```
+
+`client init` walks you through three prompts:
+1. **24-word recovery phrase:** Paste your existing 24-word client recovery phrase *(entering it at the prompt keeps it out of shell history)*.
+2. **Server address:** Enter your server's `host:port`, libp2p multiaddr, or bare `PeerID` *(if using a private DHT to resolve a bare `PeerID`, pass `-bootstrap <multiaddr> -protocol-prefix <prefix>`)*.
+3. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity` on your server, then type `y` *(or pass `-server-pq-key <hex>` to verify automatically without prompting)*.
+
+Because the server already recognizes your derived client public key, `client init` automatically:
+- Writes a pinned **`client.yaml`** (mode `0600`)
+- Downloads, verifies, and decrypts your newest special recovery bundle
+- Restores your **`backup.db`** manifest (and merges your original `client.yaml` settings, such as `backup_directories` and `crypto.shared_key`, while keeping the newly pinned server address/keys)
+
+*(If your server was also rebuilt or you want to extract the recovery bundle into a separate staging directory instead, you can use `/path/to/repo/client recover ./recovered`.)*
+
+### 3. Inspect Snapshots and Browse Backed-Up Files (Offline)
+
+Once `backup.db` is restored, browsing your backup history is **100% offline** (no server traffic required):
+
+```bash
+# List all available backup snapshots (IDs, timestamps, status, counts)
+/path/to/repo/client backup --list
+
+# Browse all backed-up files in the latest snapshot (or pass -b <id> for an older snapshot)
+/path/to/repo/client ls
+/path/to/repo/client ls -b 3 /home/alice/Documents
+
+# View every historical version of a specific file
+/path/to/repo/client history /home/alice/Documents/report.pdf
+```
+
+### 4. Restore Your Files
+
+Restore a single file, a subdirectory, or an entire tree into a destination folder:
+
+```bash
+# Restore from the latest backup
+/path/to/repo/client restore /home/alice/Documents ./restored_docs
+
+# Restore from a specific earlier backup snapshot
+/path/to/repo/client restore -b 3 /home/alice/Documents ./restored_docs_v3
+```
+
+### 5. Verify Restored Integrity (Optional)
+
+Verify that every restored file on disk matches the backup snapshot byte-for-byte using full-file BLAKE3 checksums (offline):
+
+```bash
+/path/to/repo/client verify /home/alice/Documents ./restored_docs
+# Or against a specific backup ID:
+/path/to/repo/client verify -b 3 /home/alice/Documents ./restored_docs_v3
+```
+
+Once your files are back in place, you can resume normal incremental backups with `/path/to/repo/client backup`.
+
+---
+
+## How Recovery Works Under the Hood
+
+Here is what happens step by step when you run `client init` with an existing recovery phrase:
+
+### 1. Deterministic Identity & Key Derivation
+- From your 24-word BIP-39 mnemonic, the client deterministically derives the exact same:
+  - **256-bit `MasterKey`** (HKDF-BLAKE3) — decrypts your private metadata bundle (and your file chunks, unless `crypto.shared_key` is configured)
+  - **ECDSA P-384 libp2p key** — authenticates you to the server over outer TLS 1.3
+  - **ML-DSA-87 post-quantum key** — authenticates you over inner PQ-TLS 1.3 (`ML-DSA-87` + `SecP384r1MLKEM1024`)
+
+### 2. Server Probe & Key Pinning
+- `client init` connects to the server (resolving a bare `PeerID` through the DHT if needed), verifies the server's libp2p TLS 1.3 and inner PQ-TLS certificates, and asks you to confirm and pin both the P-384 and `ML-DSA-87` keys into `client.yaml` (`0600`).
+
+### 3. Zero-Knowledge Manifest Recovery (`backup.db` + `client.yaml`)
+- Because the server has zero knowledge of which special blob belongs to which client or which filenames exist, `client init` calls `ListSpecialItems` on the server (requiring an already-authorized client key) and scans special blobs newest-first.
+- For each candidate blob downloaded over PQ-TLS `/bdr/stream/2.0.0`, the client checks the **64-byte keyed BLAKE3 MAC** using your `MasterKey`. Blobs belonging to other clients (or corrupted/tampered blobs) fail the MAC check immediately and are skipped.
+- On the first valid MAC match, the client decrypts the XChaCha20-Poly1305 ciphertext, decompresses the `tar.zst` archive safely (using `filepath.Base` to prevent path traversal), extracts **`backup.db`**, and merges non-connection settings (like `crypto.shared_key` and `backup_directories`) from the recovered `client.yaml`.
+
+### 4. On-Demand File Restoration & Decryption
+- When you run `client restore`, the client queries your recovered `backup.db` for the ordered list of encrypted chunk hashes (`file_blobs`) for each requested file at the chosen backup ID.
+- It pulls those encrypted blobs in batches from the server over PQ-TLS `/bdr/stream/2.0.0`.
+- If the server purged its local shard copy (`keep_local_copy: false`) or recently recovered from its own hardware failure, the server transparently reconstructs the shard from $N$ of $N+K$ Reed-Solomon pieces held by remote peers before streaming the blobs back to you.
+- The client verifies every downloaded chunk's BLAKE3 hash, decrypts each chunk locally with your `dataKey` (`MasterKey` or recovered `crypto.shared_key`), decompresses with Zstandard, reassembles the file strictly confined inside your destination directory (`ResolveRestorePath`), and restores original permissions and modification times.
+
+---
+
+## What If Both the Client AND Server Were Lost?
+
+Recover the server first, then the client:
+1. Follow [SERVER_DISASTER_RECOVERY.md](SERVER_DISASTER_RECOVERY.md) (`server init` with your **server** 24-word phrase) to restore your server's `server.yaml` and `server_state.db` from surviving peers.
+2. Start the recovered server (`server -config server.yaml`).
+3. Run `client init` on the new client machine with your **client** 24-word phrase — the server automatically reconstructs both your special recovery blob (`backup.db`) and your file chunks on demand from its peers.
+
+---
+
+## See Also
+- [Getting Started](GETTING_STARTED.md)
+- [Client Commands Reference](CLIENT_COMMANDS.md)
+- [Server Disaster Recovery Guide](SERVER_DISASTER_RECOVERY.md)

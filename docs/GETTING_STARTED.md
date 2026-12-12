@@ -116,6 +116,7 @@ From `~/bdr-client`:
 
 ## Where to Go Next
 - [Client Commands & Bare-Metal Recovery](CLIENT_COMMANDS.md)
+- [Client Disaster Recovery Guide](CLIENT_DISASTER_RECOVERY.md)
 - [Client Configuration Reference](CLIENT_CONFIG.md)
 - [Server Configuration & Machine-Class Tuning](SERVER_CONFIG.md)
 - [Server Disaster Recovery Guide](SERVER_DISASTER_RECOVERY.md)
