@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	DiscoveryServiceTag      = "bdr-v1.0"
-	DiscoveryFindLimit       = 1000
-	SwarmEstimateInterval    = time.Hour
-	DHTPersistenceInterval   = 5 * time.Minute
+	DiscoveryServiceTag    = "bdr-v1.0"
+	DiscoveryFindLimit     = 1000
+	SwarmEstimateInterval  = time.Hour
+	DHTPersistenceInterval = time.Hour
 )
 
 // StartDiscoveryWorker initializes the DHT (public IPFS DHT by default, or an
