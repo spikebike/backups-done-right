@@ -105,7 +105,10 @@ func (c *Cluster) runDisasterRecoveryPhase(ctx context.Context, trustedNodes, un
 	}
 	fmt.Fprintf(c.out, "  Mirrored special recovery shard of %s replicated to %d surviving peer(s).\n", target.Name, specialCopies)
 
-	// Record target's trust_tier on DHT peers before failure so we can verify grace period protection.
+	// Record target's pre-failure hosted count (standard RS pieces from peers) and DHT trust tiers.
+	var preFailureHosted int
+	_ = target.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM hosted_shards").Scan(&preFailureHosted)
+
 	preFailureTiers := make(map[string]int)
 	for _, u := range untrustedNodes {
 		var tier int
@@ -201,20 +204,33 @@ func (c *Cluster) runDisasterRecoveryPhase(ctx context.Context, trustedNodes, un
 	fmt.Fprintf(c.out, "  [RESTORE OK] Verified all %d/%d files byte-for-byte on reborn %s!\n",
 		len(rebornNode.OriginalFiles), len(rebornNode.OriginalFiles), rebornNode.Name)
 
-	// 6. Verify reborn server rejoins the swarm and resumes hosting pieces from peers.
+	// 6. Verify reborn server rejoins the swarm and recovers full hosted parity
+	// with its peers (all wiped peer pieces audited, repaired, and re-replicated back onto p1!).
 	for _, p := range survivingPeers {
-		go p.Engine.TriggerSyncMirrored(ctx)
+		go func(sp *PeerNode) {
+			if pidDB, err := sp.Engine.GetPeerIDByPubKey(ctx, rebornNode.Identity.PubKeyHex); err == nil {
+				sp.Engine.AuditPeerPieces(ctx, pidDB)
+			}
+			sp.Engine.TriggerSyncMirrored(ctx)
+		}(p)
 	}
+	minExpectedHosted := max(preFailureHosted, 1)
 	rejoinTimeout := time.Duration(dr.RecoveryTimeoutSeconds) * time.Second
-	if err := c.waitWithObserver(ctx, fmt.Sprintf("Disaster Recovery: Reborn %s Rejoining Swarm", savedName), rejoinTimeout, func(s SwarmSnapshot) bool {
+	if err := c.waitWithObserver(ctx, fmt.Sprintf("Disaster Recovery: Reborn %s Rebuilding Hosted Parity (%d pcs)", savedName, minExpectedHosted), rejoinTimeout, func(s SwarmSnapshot) bool {
 		for _, ns := range s.Nodes {
 			if ns.Name == savedName {
-				return ns.Alive && ns.HostedPeerPieces > 0
+				if !ns.Alive || ns.HostedPeerPieces < minExpectedHosted {
+					return false
+				}
+			} else if ns.Role == "trusted" {
+				if ns.SealedShards == 0 || ns.FullyReplicated < ns.SealedShards {
+					return false
+				}
 			}
 		}
-		return false
+		return true
 	}); err != nil {
-		return fmt.Errorf("reborn %s did not resume hosting peer pieces: %w", savedName, err)
+		return fmt.Errorf("reborn %s did not recover full hosted parity (%d pieces): %w", savedName, minExpectedHosted, err)
 	}
 
 	// Verify offline_since was cleared on surviving peers once reborn target reconnected.

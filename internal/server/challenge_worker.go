@@ -133,6 +133,9 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 			_, _ = e.DB.ExecContext(ctx,
 				"UPDATE peers SET outbound_storage_size = MAX(0, outbound_storage_size - ?) WHERE id = ?",
 				e.PieceSize(), ch.peerID)
+			// Audit all remaining pieces we think this peer holds in a single RTT
+			// so a hardware-wiped peer gets every lost piece repaired promptly.
+			go e.AuditPeerPieces(context.Background(), ch.peerID)
 		}
 		status = "unavailable"
 	} else if bytes.Equal(receivedData, ch.expectedData) {

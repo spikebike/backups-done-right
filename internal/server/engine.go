@@ -389,6 +389,119 @@ func (e *Engine) SealActiveShard(ctx context.Context) (int64, error) {
 	return shardID, nil
 }
 
+// AuditPeerPieces performs a single-RTT read-only existence check against
+// peerID for every piece we believe it currently hosts (outbound_pieces with
+// status='uploaded'). Any pieces the peer reports missing (e.g. after a
+// hardware failure + bare-metal DB recovery onto an empty disk) are marked
+// 'lost' immediately and queued for repair + re-upload back onto the swarm.
+func (e *Engine) AuditPeerPieces(ctx context.Context, peerID int64) int {
+	if e.DB == nil {
+		return 0
+	}
+
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT op.shard_id, op.piece_index, COALESCE(s.mirrored, 0),
+		       COALESCE((SELECT pc.piece_hash FROM piece_challenges pc
+		                 WHERE pc.shard_id = op.shard_id AND pc.piece_index = op.piece_index AND pc.peer_id = op.peer_id
+		                 LIMIT 1), '') AS piece_hash
+		FROM outbound_pieces op
+		JOIN shards s ON s.id = op.shard_id
+		WHERE op.peer_id = ? AND op.status = 'uploaded'
+	`, peerID)
+	if err != nil {
+		return 0
+	}
+
+	type trackedPiece struct {
+		shardID    int64
+		pieceIndex int
+		isMirrored bool
+		pieceHash  string
+	}
+	var tracked []trackedPiece
+	var auditMetas []rpc.Metadata
+	for rows.Next() {
+		var tp trackedPiece
+		var mirrored int
+		if err := rows.Scan(&tp.shardID, &tp.pieceIndex, &mirrored, &tp.pieceHash); err == nil && tp.pieceHash != "" {
+			tp.isMirrored = mirrored == 1
+			tracked = append(tracked, tp)
+			auditMetas = append(auditMetas, rpc.Metadata{
+				Hash: tp.pieceHash,
+				Size: 0, // Size == 0 signals a read-only existence audit in OfferItems
+				Type: 1,
+			})
+		}
+	}
+	rows.Close()
+
+	if len(auditMetas) == 0 {
+		return 0
+	}
+
+	auditCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	client, err := e.GetOrDialPeer(auditCtx, peerID)
+	if err != nil {
+		return 0
+	}
+	defer client.Close()
+
+	missingIndices, err := client.OfferItems(auditCtx, auditMetas)
+	if err != nil || len(missingIndices) == 0 {
+		return 0
+	}
+
+	lostCount := 0
+	hasMirroredLoss := false
+	hasStandardLoss := false
+	pieceSize := e.PieceSize()
+
+	for _, idx := range missingIndices {
+		if int(idx) < 0 || int(idx) >= len(tracked) {
+			continue
+		}
+		tp := tracked[idx]
+		res, err := e.DB.ExecContext(ctx,
+			"UPDATE outbound_pieces SET status = 'lost' WHERE shard_id = ? AND piece_index = ? AND peer_id = ? AND status = 'uploaded'",
+			tp.shardID, tp.pieceIndex, peerID)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			lostCount++
+			if tp.isMirrored {
+				hasMirroredLoss = true
+			} else {
+				hasStandardLoss = true
+			}
+			_, _ = e.DB.ExecContext(ctx,
+				"DELETE FROM piece_challenges WHERE shard_id = ? AND piece_index = ? AND peer_id = ?",
+				tp.shardID, tp.pieceIndex, peerID)
+			_, _ = e.DB.ExecContext(ctx,
+				"UPDATE peers SET outbound_storage_size = MAX(0, outbound_storage_size - ?) WHERE id = ?",
+				pieceSize, peerID)
+		}
+	}
+
+	if lostCount > 0 {
+		log.Printf("AuditPeerPieces: Peer %d is missing %d previously hosted piece(s); triggering immediate repair & re-replication.", peerID, lostCount)
+		go func() {
+			bgCtx := context.Background()
+			if hasStandardLoss {
+				e.TriggerRepair(bgCtx)
+				e.TriggerOutbound(bgCtx)
+			}
+			if hasMirroredLoss {
+				e.TriggerSyncMirrored(bgCtx)
+			}
+		}()
+	}
+
+	return lostCount
+}
+
 // ReconcileHostedShards verifies that every hosted_shards row still exists in
 // the local BlobStore. After a hardware failure + DB recovery onto a blank disk,
 // this purges stale metadata for wiped peer pieces and updates per-peer storage
@@ -498,6 +611,19 @@ func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Meta
 		exists := false
 		if isClient {
 			exists = e.HasItem(ctx, item.Hash)
+		} else if item.Size == 0 {
+			// Read-only peer existence audit (used when a peer reconnects after
+			// an outage/hardware wipe to quickly detect all lost pieces in 1 RTT).
+			peerID, _ := e.GetPeerIDByPubKey(ctx, pubKey)
+			if peerID > 0 {
+				var existsForPeer bool
+				_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hosted_shards WHERE hash = ? AND peer_id = ?)", item.Hash, peerID).Scan(&existsForPeer)
+				exists = existsForPeer
+			}
+			if !exists {
+				plan.NeededIndices = append(plan.NeededIndices, int32(i))
+			}
+			continue
 		} else {
 			// Peer existence and deduplication check
 			var existsGlobally bool

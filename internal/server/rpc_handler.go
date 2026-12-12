@@ -356,6 +356,9 @@ func (a *peerNodeAdapter) Announce(ctx context.Context, call rpc.PeerNode_announ
 		// 3. Trigger Automatic Adoption for incoming peer if enabled
 		a.engine.MaybeStartAdoption(ctx, peerID)
 
+		// 4. Audit pieces this peer should be hosting so if it just recovered
+		// from a hardware wipe, all lost pieces are immediately re-replicated.
+		go a.engine.AuditPeerPieces(context.Background(), peerID)
 	}
 	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)

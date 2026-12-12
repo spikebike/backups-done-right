@@ -24,6 +24,7 @@
 | `data_shards_n` | int | 10 | Number of data shards for Reed-Solomon encoding |
 | `parity_shards_k` | int | 4 | Number of parity shards for Reed-Solomon encoding |
 | `target_piece_size_mb` | int | 256 | Size of each distributed piece in MB. Total shard = `data_shards_n × target_piece_size_mb` |
+| `target_piece_size_bytes` | int64 | — | Optional exact byte override for sub-MB pieces (primarily for accelerated testing; overrides `target_piece_size_mb` when > 0) |
 | `challenges_per_piece` | int | 8 | Number of Proof-of-Storage fingerprints generated per piece at upload |
 
 ## storage
@@ -39,6 +40,8 @@
 | `waste_threshold` | float64 | 0.5 | Percentage (0.0 to 1.0) of deleted bytes in a shard required to trigger GC repacking |
 | `gc_interval_minutes` | int | 720 | How often to run the background GC worker (default 12 hours) |
 | `self_backup_interval_minutes` | int | 1440 | How often to backup the server's own database to the swarm (default 24 hours) |
+| `peer_grace_period_hours` | int | 12 | Hours an offline peer is spared trust-tier demotion during reboots or hardware repair (`peer_grace_period_seconds` overrides in seconds for testing) |
+| `peer_eviction_hours` | int | 24 | Hours an unreachable peer stays offline before `RepairWorker` marks its pieces `'lost'` and re-replicates them (`peer_eviction_seconds` overrides in seconds for testing) |
 | `untrusted_peer_upload_limit_mb` | int | 1024 | Max MB an untrusted peer may store. Set to 0 to reject all untrusted peers |
 
 ### s3 (nested under storage)
@@ -60,12 +63,64 @@
 | `bootstrap_peers` | []string | — | List of multiaddrs (supports `/dns4/...`, `/dns6/...`, `/ip4/...`, `/ip6/...`) to seed the DHT from |
 | `automatic_adoption` | object | — | Configuration for testing new DHT-discovered peers |
 
-### automatic_adoption
+## adoption
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | false | If true, automatically test and promote new peers to 'trusted' |
-| `test_period_minutes` | int | 60 | Duration the peer must hold challenge data before verification |
-| `challenge_pieces` | int | 1 | Number of 256MB random pieces sent to the peer for testing |
+| `enabled` | bool | false | If true, automatically test and promote new DHT peers to `'trusted'` |
+| `test_period_minutes` | int | 60 | Baseline duration for the 3-stage cryptographically randomized adoption window (total span 1.0x–2.2x) |
+| `test_period_seconds` | int | — | Optional seconds override for accelerated testing |
+| `stages` | int | 3 | Number of randomized adoption checkpoints (intermediate 32-byte Proof-of-Storage checks + final full retrieval) |
+| `challenge_pieces` | int | 1 | Number of random test pieces (sized to `target_piece_size`) sent to the peer for testing |
+| `poll_interval_seconds` | int | 60 | How often `AdoptionWorker` checks for due adoption checkpoints |
+
+## workers
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `outbound_interval_seconds` | int | 60 | Interval for `OutboundWorker` queue scans and mirrored shard sync |
+| `challenge_interval_seconds` | int | 60 | Mean interval for `ChallengeWorker` Proof-of-Storage checks (jittered ±50% with `crypto/rand`) |
+| `discovery_interval_seconds` | int | 900 | Interval for DHT re-discovery and peer reconnection (default 15 minutes) |
+| `repair_interval_seconds` | int | 900 | Interval for `RepairWorker` swarm health checks and redundancy restoration (default 15 minutes) |
+
+## trust_ramp
+Controls the graduated outbound storage quota ramp for DHT-adopted peers (`is_manual = 0`). Manually added peers bypass the ramp.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `tiers` | []object | *(14-day schedule)* | Ordered list of `{min_age_seconds, min_pass_streak, max_pieces}` rules (`max_pieces: 0` = unlimited). Defaults to 4 → 16 → 64 → 256 → unlimited pieces over 0s / 24h / 72h / 7d / 14d. |
+
+## Recommended Settings by Machine Class
+
+Reed-Solomon encoding runs in parallel across CPU cores (both across sealed shards and inside `klauspost/reedsolomon`), while peer transfers and per-peer XChaCha20 encryption run concurrently across distinct destination peers up to `network.max_concurrent_streams`. Note that inbound and outbound `/bdr/stream/2.0.0` transfers share `max_concurrent_streams`, which also automatically scales the `libp2p` `ResourceManager` stream limits.
+
+| Parameter | Laptop / Slow Home Internet | Large Multi-Core File Server (10G–100G) |
+|-----------|-----------------------------|-----------------------------------------|
+| `network.max_concurrent_streams` | `2`–`4` (default `4`) | `16`–`32` (scales across CPU cores & peers) |
+| `network.max_upload_kbps` | `1000`–`5000` (avoid saturating uplink) | `0` (unlimited) |
+| `network.max_download_kbps` | `0` (or cap to taste) | `0` (unlimited) |
+| `network.require_subnet_diversity` | `false` (soft preference) | `true` (strict `/24` IPv4 & `/48` IPv6 placement) |
+| `client.yaml` `pipeline.upload_threads` | `2` | `8`–`16` |
+
+> **100G Throughput Note:** Each single peer-to-peer stream carries per-peer XChaCha20 + inner PQ-TLS 1.3 + outer TLS 1.3 on one goroutine (~3–15 Gbps per core). To utilize a 10G–100G link, set `max_concurrent_streams: 16`–`32` and maintain enough peers (`10+`) so outbound batches fan out across many parallel streams and CPU cores simultaneously.
+
+### Profile Example: Laptop / Home Desktop
+```yaml
+network:
+  listen_address: "0.0.0.0:8080"
+  enable_upnp: true
+  max_concurrent_streams: 4
+  max_upload_kbps: 2000     # ~2 MB/s cap so backups stay unobtrusive
+  max_download_kbps: 0
+```
+
+### Profile Example: Multi-Core 10G–100G File Server
+```yaml
+network:
+  listen_address: "0.0.0.0:8080"
+  max_concurrent_streams: 32
+  max_upload_kbps: 0        # unlimited
+  max_download_kbps: 0      # unlimited
+  require_subnet_diversity: true
+```
 
 ## Example
 ```yaml

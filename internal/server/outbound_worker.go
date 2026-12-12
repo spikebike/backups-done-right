@@ -220,7 +220,8 @@ func (e *Engine) processQueue(ctx context.Context) {
 			var isAssigned int
 			err = e.DB.QueryRowContext(ctx, "SELECT 1 FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND status IN ('pending', 'uploaded') LIMIT 1", job.ShardID, job.PieceIndex).Scan(&isAssigned)
 			if err == nil {
-				// Piece is already handled, skip processing it
+				// Piece is already handled on a healthy peer; remove redundant repair file from queue
+				_ = os.Remove(filePath)
 				continue
 			}
 		}
