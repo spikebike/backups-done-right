@@ -152,6 +152,13 @@ client gen-shared-key
 ```
 Generate a random 256-bit hex key for `crypto.shared_key` in `client.yaml`. Placing the same `shared_key` on multiple machines enables cross-client deduplication within that trust group while each machine retains its own unique `mnemonic` identity and private metadata backups.
 
+### bench
+```
+client bench [-threads N|1,2,4,8] [-duration 3s] [-block-kb 4096] [-pool-mb 256] [-compress=true|false] [-data random|compressible|zero] [-breakdown=true|false]
+client bench 8
+```
+Run a zero-I/O, in-memory benchmark of the client's exact crypto/hashing pipeline (optional Zstandard compression, plaintext chunk BLAKE3, full-file BLAKE3, convergent XChaCha20-Poly1305 encryption, and ciphertext BLAKE3) across one or more parallel thread counts, plus a per-stage throughput breakdown. Useful for tuning `pipeline.crypto_threads` and distinguishing CPU bottlenecks from disk or network I/O bottlenecks. Does not require `client.yaml` or a running server.
+
 ### addpeer / updatepeer / listpeers
 ```
 client addpeer <multiaddr_or_address:port>

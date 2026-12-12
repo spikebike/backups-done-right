@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -127,6 +128,7 @@ func main() {
 		fmt.Println("  gen-shared-key             Generate a random 256-bit hex key for crypto.shared_key (cross-client dedup)")
 		fmt.Println("  identity                   Show public key derived from mnemonic in config")
 		fmt.Println("  recover [destination]      Recover client database and config from server special blob")
+		fmt.Println("  bench [options]            Benchmark in-memory hashing, compression, and encryption throughput (zero I/O)")
 		flag.PrintDefaults()
 		os.Exit(1)
 	}
@@ -151,9 +153,15 @@ func main() {
 	isGenSharedKeyCmd := (command == "gen-shared-key")
 	isIdentityCmd := (command == "identity")
 	isRecoverCmd := (command == "recover")
+	isBenchCmd := (command == "bench")
 
 	if isInitCmd {
 		runInit(args[1:], *configPath, actualDBPath, *mnemonicFlag, *serverFlag, *serverPQKeyFlag, verbose)
+		return
+	}
+
+	if isBenchCmd {
+		runBench(args[1:])
 		return
 	}
 
@@ -202,8 +210,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isInitCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -998,6 +1006,55 @@ func main() {
 
 	if database != nil {
 		database.Close()
+	}
+}
+
+func runBench(subArgs []string) {
+	fs := flag.NewFlagSet("bench", flag.ExitOnError)
+	threadsFlag := fs.String("threads", strconv.Itoa(runtime.NumCPU()), "Number of parallel worker threads, or comma-separated sweep (e.g. 1,2,4,8,16)")
+	durationFlag := fs.Duration("duration", 3*time.Second, "Duration per benchmark measurement")
+	blockSizeKB := fs.Int("block-kb", 4096, "Block size in KiB (default 4096 = 4 MiB, matching client chunk size)")
+	poolMB := fs.Int("pool-mb", 256, "Total size in MiB of pre-generated in-memory fake data blocks")
+	compressFlag := fs.Bool("compress", true, "Include Zstandard compression before hashing/encryption")
+	dataPattern := fs.String("data", "random", "Fake data pattern: 'random', 'compressible', or 'zero'")
+	breakdownFlag := fs.Bool("breakdown", true, "Also benchmark each pipeline stage individually at the last thread count")
+	posArgs, _ := parseSubcommandFlags(fs, subArgs)
+
+	// Allow shorthand positional thread count: `client bench 8` or `client bench 1,4,8,16`.
+	threadsSpec := *threadsFlag
+	threadsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "threads" {
+			threadsExplicit = true
+		}
+	})
+	if !threadsExplicit && len(posArgs) > 0 {
+		threadsSpec = posArgs[0]
+	}
+
+	threadCounts, err := client.ParseThreadCounts(threadsSpec)
+	if err != nil {
+		log.Fatalf("Invalid -threads: %v", err)
+	}
+	if *durationFlag <= 0 {
+		log.Fatal("-duration must be > 0")
+	}
+	if *blockSizeKB <= 0 {
+		log.Fatal("-block-kb must be > 0")
+	}
+
+	_, err = client.RunCryptoBench(client.CryptoBenchOptions{
+		ThreadCounts: threadCounts,
+		Duration:     *durationFlag,
+		BlockSizeKB:  *blockSizeKB,
+		PoolMB:       *poolMB,
+		Compress:     *compressFlag,
+		DataPattern:  *dataPattern,
+		Breakdown:    *breakdownFlag,
+		Out:          os.Stdout,
+	})
+	if err != nil {
+		log.Fatalf("Benchmark failed: %v", err)
 	}
 }
 
