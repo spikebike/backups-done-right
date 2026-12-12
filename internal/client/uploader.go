@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"p2p-backup/internal/db"
@@ -26,6 +27,12 @@ type Uploader struct {
 	wg                 sync.WaitGroup
 	uploadWg           sync.WaitGroup
 	uploadPipelineChan chan pendingUpload
+	failedBatches      atomic.Int64
+}
+
+// FailedBatches returns the number of offer or upload batches that encountered an error.
+func (u *Uploader) FailedBatches() int64 {
+	return u.failedBatches.Load()
 }
 
 type pendingUpload struct {
@@ -136,6 +143,7 @@ func (u *Uploader) uploadWorker(workerID int) {
 				cancel()
 
 				if err != nil {
+					u.failedBatches.Add(1)
 					log.Printf("[Upload Pump %d] Failed to upload stream to server: %v", workerID, err)
 					// Note: On failure, we might lose DB sync status for this batch. Production versions should retry.
 				} else {
@@ -200,6 +208,7 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 	} else {
 		plan, err = u.RPCClient.OfferItems(ctx, itemsToOffer)
 		if err != nil {
+			u.failedBatches.Add(1)
 			log.Printf("[Offer Pipeline %d] Failed to prepare upload: %v", workerID, err)
 			releaseBatch(batch) // Abort, release all back to pool.
 			return

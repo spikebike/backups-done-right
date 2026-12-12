@@ -138,9 +138,10 @@ func main() {
 	uploadChan := make(chan client.UploadJob, 1000)
 	dbJobChan := make(chan db.DBJob, 1000)
 
-	db.StartDBWriter(database, dbJobChan)
+	dbWriterDone := db.StartDBWriter(database, dbJobChan)
 
 	crawler := client.NewCrawler(database, dbJobChan, backupDirs, jobChan, 4, verbose)
+	crawler.ExcludeSQLiteDB(*dbPath)
 
 	key := []byte("01234567890123456789012345678901")
 	archiveChan := make(chan client.FileArchive, 1000)
@@ -185,11 +186,23 @@ func main() {
 		log.Println("Crypto workers finished. Closing upload channel...")
 	}
 
-	// Close uploadChan to signal Uploader that no more uploads are coming
+	// Close uploadChan and archiveChan to signal downstream workers
 	close(uploadChan)
+	close(archiveChan)
 
-	// Wait for Uploader to finish uploading all files
+	// Wait for Uploader and StateManager to finish
 	uploader.Wait()
+	stateManager.Wait()
+
+	finCh := make(chan db.DBResult, 1)
+	dbJobChan <- db.DBJob{
+		Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = ?",
+		Args:       []interface{}{backupID},
+		ResultChan: finCh,
+	}
+	<-finCh
+	close(dbJobChan)
+	<-dbWriterDone
 
 	database.Close()
 

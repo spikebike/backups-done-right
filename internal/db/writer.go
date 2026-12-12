@@ -18,8 +18,13 @@ type DBResult struct {
 	Err error
 }
 
-func StartDBWriter(db *sql.DB, jobChan <-chan DBJob) {
+// StartDBWriter starts the batched SQLite writer goroutine and returns a
+// channel that is closed after jobChan is closed, all remaining writes are
+// committed, and all cached prepared statements are closed.
+func StartDBWriter(db *sql.DB, jobChan <-chan DBJob) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		stmtCache := make(map[string]*sql.Stmt)
 
 		getStmt := func(query string, tx *sql.Tx) (*sql.Stmt, error) {
@@ -141,4 +146,5 @@ func StartDBWriter(db *sql.DB, jobChan <-chan DBJob) {
 			}
 		}
 	}()
+	return done
 }

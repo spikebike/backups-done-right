@@ -111,6 +111,7 @@ func main() {
 		fmt.Println("  init [options]             Interactive setup/recovery: enter mnemonic & server address/handle to pin server keys, register or auto-recover")
 		fmt.Println("  backup <dir1> [dir2] ...   Backup specified directories (or 'backup --list' to list snapshots)")
 		fmt.Println("  ls [-b backup_id] [-a] [path] List backed-up files in local backup.db (offline)")
+		fmt.Println("  verify [-b backup_id] [-q] [backed_up_dir] <dir> Compare a backup snapshot against a directory using BLAKE3 checksums (offline)")
 		fmt.Println("  restore [-b backup_id] <file or dir> [destination_dir] Restore specified file/directory to a destination (default: newest backup, to 'restored_files' dir)")
 		fmt.Println("  history <file>             List all backed-up versions of a file (offline)")
 		fmt.Println("  status                     Show server status")
@@ -134,6 +135,7 @@ func main() {
 	isInitCmd := (command == "init")
 	isStatusCmd := (command == "status")
 	isLsCmd := (command == "ls")
+	isVerifyCmd := (command == "verify")
 	isRestoreCmd := (command == "restore")
 	isHistoryCmd := (command == "history")
 	isBackupCmd := (command == "backup")
@@ -200,8 +202,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isStatusCmd && !isLsCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, keygen, gen-shared-key, identity, recover, status, backup, ls, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isInitCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -353,10 +355,10 @@ func main() {
 		lsCmd := flag.NewFlagSet("ls", flag.ExitOnError)
 		backupIDPtr := lsCmd.Int64("b", 0, "List files as of a specific backup ID (0 = latest)")
 		includeDeleted := lsCmd.Bool("a", false, "Include deleted files when listing latest backup")
-		lsCmd.Parse(args[1:])
+		lsArgs, _ := parseSubcommandFlags(lsCmd, args[1:])
 
 		pathPrefix := ""
-		if lsArgs := lsCmd.Args(); len(lsArgs) > 0 {
+		if len(lsArgs) > 0 {
 			pathPrefix = lsArgs[0]
 		}
 
@@ -384,6 +386,102 @@ func main() {
 			fmt.Println("No matching files found in local backup database.")
 		}
 		fmt.Printf("Total: %d file(s)\n", len(entries))
+		if database != nil {
+			database.Close()
+		}
+		return
+	}
+
+	if isVerifyCmd {
+		verifyFS := flag.NewFlagSet("verify", flag.ExitOnError)
+		backupIDPtr := verifyFS.Int64("b", 0, "Backup ID to compare against (0 = latest)")
+		quietPtr := verifyFS.Bool("q", false, "Summary counts only (do not list individual differing files)")
+		verifyVerbosePtr := verifyFS.Bool("v", verbose, "List all differing files including extra local files")
+		vArgs, _ := parseSubcommandFlags(verifyFS, args[1:])
+		verifyVerbose := *verifyVerbosePtr
+
+		backupID := *backupIDPtr
+		bFlagSet := false
+		verifyFS.Visit(func(f *flag.Flag) {
+			if f.Name == "b" {
+				bFlagSet = true
+			}
+		})
+
+		// Also accept positional backup ID: `client verify <backup_id> <dir>`
+		// or `client verify <backup_id> <backed_up_dir> <local_dir>`.
+		if !bFlagSet && len(vArgs) >= 2 {
+			if parsedID, err := strconv.ParseInt(vArgs[0], 10, 64); err == nil && parsedID > 0 {
+				backupID = parsedID
+				vArgs = vArgs[1:]
+			}
+		}
+
+		if len(vArgs) < 1 || len(vArgs) > 2 {
+			log.Fatalf("Usage: client verify [-b backup_id] [-q] [backed_up_dir] <dir>  (or: client verify <backup_id> <dir>)")
+		}
+
+		var backupRoot, localDir string
+		if len(vArgs) == 1 {
+			localDir = vArgs[0]
+		} else {
+			backupRoot = vArgs[0]
+			localDir = vArgs[1]
+		}
+
+		report, err := client.VerifyBackupAgainstDir(context.Background(), database, client.VerifyOptions{
+			BackupID:        backupID,
+			BackupRoot:      backupRoot,
+			LocalDir:        localDir,
+			ExcludeSQLiteDB: actualDBPath,
+		})
+		if err != nil {
+			if database != nil {
+				database.Close()
+			}
+			log.Fatalf("Verification failed: %v", err)
+		}
+
+		fmt.Printf("\n=== Backup Verification (Backup #%d) ===\n", report.BackupID)
+		fmt.Printf("Backup Root:  %s\n", report.BackupRoot)
+		fmt.Printf("Local Dir:    %s\n", report.LocalDir)
+		fmt.Println(strings.Repeat("-", 42))
+		fmt.Printf("Identical:    %d\n", report.IdenticalCount)
+		fmt.Printf("Missing:      %d\n", report.MissingCount)
+		fmt.Printf("Changed:      %d\n", report.ChangedCount)
+		fmt.Printf("Extra:        %d\n", report.ExtraCount)
+		fmt.Println("==========================================")
+
+		if !*quietPtr {
+			const defaultLimit = 50
+			printed := 0
+			omitted := 0
+			for _, d := range report.Diffs {
+				if d.Kind == client.VerifyExtra && !verifyVerbose {
+					continue
+				}
+				if !verifyVerbose && printed >= defaultLimit {
+					omitted++
+					continue
+				}
+				switch d.Kind {
+				case client.VerifyMissing:
+					fmt.Printf("  [MISSING] %s\n", d.RelPath)
+				case client.VerifyChanged:
+					fmt.Printf("  [CHANGED] %s (%s)\n", d.RelPath, d.Reason)
+				case client.VerifyExtra:
+					fmt.Printf("  [EXTRA]   %s\n", d.RelPath)
+				}
+				printed++
+			}
+			if omitted > 0 {
+				fmt.Printf("  ... and %d more differing file(s) (re-run with -v to list all)\n", omitted)
+			}
+			if report.ExtraCount > 0 && !verifyVerbose {
+				fmt.Printf("  (%d extra local file(s) not in backup; re-run with -v to list them)\n", report.ExtraCount)
+			}
+		}
+
 		if database != nil {
 			database.Close()
 		}
@@ -516,9 +614,7 @@ func main() {
 	if isUpdatePeerCmd {
 		updateCmd := flag.NewFlagSet("updatepeer", flag.ExitOnError)
 		maxGB := updateCmd.Uint64("max", 0, "Set maximum storage quota in GB")
-		updateCmd.Parse(args[1:])
-
-		parsedArgs := updateCmd.Args()
+		parsedArgs, _ := parseSubcommandFlags(updateCmd, args[1:])
 		if len(parsedArgs) < 2 {
 			log.Fatalf("Usage: client updatepeer <id> <status> [--max=GB]")
 		}
@@ -619,10 +715,8 @@ func main() {
 
 	if isUpdateClientCmd {
 		updateCmd := flag.NewFlagSet("updateclient", flag.ExitOnError)
-		maxGB := updateCmd.Uint64("max", 0, "Set maximum storage quota in GB")
-		updateCmd.Parse(args[1:])
-
-		parsedArgs := updateCmd.Args()
+		maxGB := updateCmd.Uint64("max", 0, "Set maximum storage quota in GB (0 = unlimited)")
+		parsedArgs, _ := parseSubcommandFlags(updateCmd, args[1:])
 		if len(parsedArgs) < 2 {
 			log.Fatalf("Usage: client updateclient <id> <status> [--max=GB]")
 		}
@@ -634,7 +728,11 @@ func main() {
 		}
 		targetStatus := parsedArgs[1]
 
-		log.Printf("Updating client %d to status '%s' (Max: %d GB)...", clientID, targetStatus, *maxGB)
+		if *maxGB == 0 {
+			log.Printf("Updating client %d to status '%s' (Max: unlimited)...", clientID, targetStatus)
+		} else {
+			log.Printf("Updating client %d to status '%s' (Max: %d GB)...", clientID, targetStatus, *maxGB)
+		}
 
 		err = rpcClient.UpdateClient(ctx, clientID, targetStatus, *maxGB)
 		if err != nil {
@@ -648,10 +746,8 @@ func main() {
 
 	if isAddClientCmd {
 		addCmd := flag.NewFlagSet("addclient", flag.ExitOnError)
-		maxGB := addCmd.Uint64("max", 0, "Set maximum storage quota in GB")
-		addCmd.Parse(args[1:])
-
-		parsedArgs := addCmd.Args()
+		maxGB := addCmd.Uint64("max", 0, "Set maximum storage quota in GB (0 = unlimited)")
+		parsedArgs, _ := parseSubcommandFlags(addCmd, args[1:])
 		if len(parsedArgs) < 2 {
 			log.Fatalf("Usage: client addclient <public_key> <status> [--max=GB]")
 		}
@@ -660,7 +756,11 @@ func main() {
 		clientPK := parsedArgs[0]
 		targetStatus := parsedArgs[1]
 
-		log.Printf("Adding client %s... with status '%s' (Max: %d GB)...", clientPK[:16], targetStatus, *maxGB)
+		if *maxGB == 0 {
+			log.Printf("Adding client %s... with status '%s' (Max: unlimited)...", clientPK[:min(16, len(clientPK))], targetStatus)
+		} else {
+			log.Printf("Adding client %s... with status '%s' (Max: %d GB)...", clientPK[:min(16, len(clientPK))], targetStatus, *maxGB)
+		}
 
 		err = rpcClient.AddClient(ctx, clientPK, targetStatus, *maxGB)
 		if err != nil {
@@ -699,9 +799,7 @@ func main() {
 	if isRestoreCmd {
 		restoreCmd := flag.NewFlagSet("restore", flag.ExitOnError)
 		backupIDPtr := restoreCmd.Int64("b", 0, "Specify a backup ID to restore from (defaults to newest)")
-		restoreCmd.Parse(args[1:])
-
-		parsedArgs := restoreCmd.Args()
+		parsedArgs, _ := parseSubcommandFlags(restoreCmd, args[1:])
 		if len(parsedArgs) < 1 {
 			log.Fatalf("Usage: client restore [-b backup_id] <file or dir> [destination_dir]")
 		}
@@ -764,7 +862,7 @@ func main() {
 
 		// 3. DBWriter channel
 		dbJobChan := make(chan db.DBJob, 1000)
-		db.StartDBWriter(database, dbJobChan)
+		dbWriterDone := db.StartDBWriter(database, dbJobChan)
 
 		// Create a new backup record
 		resChan := make(chan db.DBResult)
@@ -788,6 +886,7 @@ func main() {
 			scanThreads = 4
 		}
 		crawler := client.NewCrawler(database, dbJobChan, backupPaths, jobChan, scanThreads, verbose)
+		crawler.ExcludeSQLiteDB(actualDBPath)
 		for _, s := range backupSources {
 			if len(s.Excludes) > 0 {
 				crawler.SetExcludes(s.Path, s.Excludes)
@@ -854,6 +953,24 @@ func main() {
 
 		stateManager.Wait()
 
+		// Record final backup status and end_time, then drain DBWriter before
+		// checkpointing and closing SQLite so no buffered writes are lost.
+		finalStatus := "completed"
+		if uploader.FailedBatches() > 0 {
+			finalStatus = "completed_with_errors"
+		}
+		finCh := make(chan db.DBResult, 1)
+		dbJobChan <- db.DBJob{
+			Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = ? WHERE id = ?",
+			Args:       []interface{}{finalStatus, backupID},
+			ResultChan: finCh,
+		}
+		if finRes := <-finCh; finRes.Err != nil {
+			log.Printf("Warning: Failed to mark backup #%d as %s: %v", backupID, finalStatus, finRes.Err)
+		}
+		close(dbJobChan)
+		<-dbWriterDone
+
 		// Print performance summary
 		stats.PrintSummary()
 
@@ -863,7 +980,8 @@ func main() {
 			fmt.Println("Backup completed.")
 		}
 
-		// Close the database so we can safely read it for upload
+		// Checkpoint WAL and close the database so backup.db is self-contained for metadata upload
+		_, _ = database.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 		database.Close()
 
 		if !*fakeUpload {
@@ -893,11 +1011,11 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	cfgOutFlag := initFS.String("config", defaultConfigPath, "Output path for client.yaml")
 	dbOutFlag := initFS.String("db", defaultDBPath, "Output path for recovered backup.db")
 	autoYes := initFS.Bool("yes", false, "Automatically accept and pin the server's cryptographic keys without prompting")
-	_ = initFS.Parse(subArgs)
+	initArgs, _ := parseSubcommandFlags(initFS, subArgs)
 
 	// Allow positional server argument: `client init <server>`
-	if *srvFlag == "" && len(initFS.Args()) > 0 {
-		*srvFlag = initFS.Args()[0]
+	if *srvFlag == "" && len(initArgs) > 0 {
+		*srvFlag = initArgs[0]
 	}
 
 	reader := bufio.NewReader(os.Stdin)
@@ -1193,4 +1311,40 @@ func runPrune(ctx context.Context, database *sql.DB, rpcClient client.RPCClient)
 	}
 
 	log.Println("Prune complete. Orphaned blobs marked for deletion on server.")
+}
+
+// parseSubcommandFlags parses flags with fs even when flags appear after or
+// interspersed with positional arguments (e.g., `updateclient 1 trusted --max=2500`).
+// A literal "--" terminates flag parsing and preserves remaining arguments as positional.
+func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flagArgs = append(flagArgs, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+				if f := fs.Lookup(name); f != nil {
+					isBool := false
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+						isBool = true
+					}
+					if !isBool && i+1 < len(args) {
+						i++
+						flagArgs = append(flagArgs, args[i])
+					}
+				}
+			}
+			continue
+		}
+		posArgs = append(posArgs, arg)
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, err
+	}
+	return append(posArgs, fs.Args()...), nil
 }

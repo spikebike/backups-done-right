@@ -94,6 +94,16 @@ List backed-up files recorded in local `backup.db` (**offline** — no server co
 - `-a`: include deleted files when listing the latest state.
 - `path_prefix`: optional substring/directory filter (e.g., `/home/alice/docs`).
 
+### verify
+```
+client verify [-b backup_id] [-v] [-q] <dir>
+client verify <backup_id> <dir> [-v] [-q]
+client verify [-b backup_id] <backed_up_dir> <local_dir> [-v] [-q]
+```
+Compare a backup snapshot recorded in local `backup.db` against a directory on disk (**offline** — no server connection required) using full-file BLAKE3 content checksums. Reports counts of **Identical**, **Missing**, **Changed**, and **Extra** (local-only) files, and lists missing/changed paths (use `-q` for summary counts only, or `-v` to list all diffs including extra files).
+- `-b <id>` (or positional `<backup_id>`): compare against a specific backup snapshot (defaults to the latest backup).
+- `<backed_up_dir> <local_dir>`: compare a backed-up directory tree against a different local directory (for example, to verify a restored folder after `client restore`).
+
 ### history
 ```
 client history <file> [file2 ...]

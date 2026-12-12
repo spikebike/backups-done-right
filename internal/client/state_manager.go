@@ -3,7 +3,6 @@ package client
 import (
 	"database/sql"
 	"log"
-	"sync"
 
 	"p2p-backup/internal/db"
 )
@@ -14,7 +13,7 @@ type StateManager struct {
 	DBJobChan   chan<- db.DBJob
 	ArchiveChan <-chan FileArchive
 	Verbose     bool
-	wg          sync.WaitGroup
+	done        chan struct{}
 
 	dirCache        map[string]int64 // fullPath -> dir_id
 	dirBackupsCache map[int64]bool   // dir_id -> true (already logged this run)
@@ -27,6 +26,7 @@ func NewStateManager(database *sql.DB, dbJobChan chan<- db.DBJob, archiveChan <-
 		DBJobChan:       dbJobChan,
 		ArchiveChan:     archiveChan,
 		Verbose:         verbose,
+		done:            make(chan struct{}),
 		dirCache:        make(map[string]int64),
 		dirBackupsCache: make(map[int64]bool),
 	}
@@ -34,8 +34,7 @@ func NewStateManager(database *sql.DB, dbJobChan chan<- db.DBJob, archiveChan <-
 
 // Start listens to the archive channel and processes files.
 func (s *StateManager) Start() {
-	s.wg.Add(1)
-	defer s.wg.Done()
+	defer close(s.done)
 
 	for archive := range s.ArchiveChan {
 		s.processArchive(archive)
@@ -47,7 +46,7 @@ func (s *StateManager) Start() {
 
 // Wait blocks until StateManager completes processing.
 func (s *StateManager) Wait() {
-	s.wg.Wait()
+	<-s.done
 }
 
 // getDirID securely fetches or creates the dir_id.

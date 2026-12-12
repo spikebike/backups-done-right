@@ -24,6 +24,7 @@ type Crawler struct {
 	DBJobChan       chan<- db.DBJob
 	BackupDirs      []string
 	Excludes        map[string][]string // rootDir -> patterns
+	GlobalExcludes  []string            // exact file/dir paths excluded across all roots
 	ScanThreads     int
 	JobChan         chan<- FileJob
 	CurrentBackupID int64
@@ -51,8 +52,33 @@ func (c *Crawler) SetExcludes(rootDir string, patterns []string) {
 	c.Excludes[rootDir] = patterns
 }
 
-// isExcluded checks if a path matches any exclusion patterns for its root.
+// ExcludeSQLiteDB excludes a SQLite database file and its WAL/SHM/journal sidecar
+// files from crawling across all roots (prevents a client from backing up its own
+// actively-written backup.db during a crawl; a clean checkpointed copy is uploaded
+// separately at the end of the backup as a special recovery blob).
+func (c *Crawler) ExcludeSQLiteDB(dbPath string) {
+	if dbPath == "" || dbPath == ":memory:" {
+		return
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		absPath = filepath.Clean(dbPath)
+	}
+	c.GlobalExcludes = append(c.GlobalExcludes,
+		absPath,
+		absPath+"-wal",
+		absPath+"-shm",
+		absPath+"-journal",
+	)
+}
+
+// isExcluded checks if a path matches any global or root-scoped exclusion patterns.
 func (c *Crawler) isExcluded(path string) bool {
+	for _, p := range c.GlobalExcludes {
+		if path == p || strings.HasPrefix(path, p+string(os.PathSeparator)) {
+			return true
+		}
+	}
 	for root, patterns := range c.Excludes {
 		if strings.HasPrefix(path, root) {
 			for _, p := range patterns {

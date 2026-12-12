@@ -449,7 +449,7 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 	archiveChan := make(chan client.FileArchive, fileCount+16)
 	dbJobChan := make(chan clientdb.DBJob, fileCount*4+64)
 
-	clientdb.StartDBWriter(database, dbJobChan)
+	dbWriterDone := clientdb.StartDBWriter(database, dbJobChan)
 
 	resChan := make(chan clientdb.DBResult, 1)
 	dbJobChan <- clientdb.DBJob{
@@ -489,6 +489,7 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 	}
 	<-finCh
 	close(dbJobChan)
+	<-dbWriterDone
 
 	// Wait for any async RS encoding spawned by shard sealing on the server
 	node.Engine.Wait()
