@@ -1156,6 +1156,34 @@ func (e *Engine) GetHostedItems(ctx context.Context, hashes []string) ([]rpc.Ite
 	return found, missing, nil
 }
 
+// GetItemsForClient retrieves only the requested blobs that clientPubKey is
+// authorized to read (present in blob_owners for clientPubKey, or legacy
+// unowned blobs with 0 blob_owners rows). Blobs owned exclusively by other
+// clients are reported as missing so Host A cannot read Host B's files.
+func (e *Engine) GetItemsForClient(ctx context.Context, clientPubKey string, hashes []string) ([]rpc.ItemData, []string, error) {
+	if clientPubKey == "" {
+		return nil, hashes, nil
+	}
+	var allowed []string
+	var denied []string
+	for _, h := range hashes {
+		var ownerCount int
+		_ = e.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ?", h).Scan(&ownerCount)
+		if ownerCount > 0 {
+			var isOwner bool
+			_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_public_key = ?)", h, clientPubKey).Scan(&isOwner)
+			if !isOwner {
+				denied = append(denied, h)
+				continue
+			}
+		}
+		allowed = append(allowed, h)
+	}
+	found, missing, err := e.GetItems(ctx, allowed)
+	missing = append(missing, denied...)
+	return found, missing, err
+}
+
 // GetItems retrieves the requested items. Returns found items, missing hashes, and error.
 func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {
 	var found []rpc.ItemData
@@ -1368,7 +1396,16 @@ func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Met
 	e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM clients WHERE public_key = ?)", pubKey).Scan(&isClient)
 
 	if isClient || pubKey == "insecure-local-client" {
-		rows, err := e.DB.QueryContext(ctx, "SELECT hash, size, special FROM blobs WHERE special = 1 AND deleted_at IS NULL")
+		rows, err := e.DB.QueryContext(ctx, `
+			SELECT b.hash, b.size, b.special
+			FROM blobs b
+			WHERE b.special = 1 AND b.deleted_at IS NULL
+			  AND (
+				EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash AND o.client_public_key = ?)
+				OR NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash)
+			  )
+			ORDER BY b.created_at ASC
+		`, pubKey)
 		if err != nil {
 			return nil, err
 		}

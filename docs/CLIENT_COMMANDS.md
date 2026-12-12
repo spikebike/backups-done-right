@@ -7,6 +7,8 @@ Options:
   -config string         Path to the client configuration file (default "client.yaml")
   -db string             Path to the local SQLite database (default "backup.db"; overrides sqlite_path in client.yaml when passed explicitly)
   -mnemonic string       Override 24-word recovery mnemonic (useful for bare-metal recover)
+  -host string           Optional host name for hierarchical group key derivation (used with -mnemonic)
+  -host-key string       Override 64-char hex derived per-host key (for provisioned managed hosts)
   -server string         Override server address (host:port or multiaddr, useful for bare-metal recover)
   -server-key string     Override expected server ECDSA P-384 public key hex
   -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
@@ -66,9 +68,20 @@ Once `backup.db` is recovered, browse and restore files:
 
 ### init
 ```
-client init [-server <addr_or_peerID>] [-mnemonic "<24 words>"] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
+client init [-server <addr_or_peerID>] [-mnemonic "<24 words>"] [-host <hostname>] [-host-key <hex>] [-shared-key <hex>] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
 ```
 Interactive first-time setup and bare-metal recovery wizard. Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT). Discovers and pins the server's ECDSA P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown clients as `pending` for admin approval), and automatically restores `backup.db` if a prior special recovery blob exists on the server.
+- Pass **`-host <hostname>`** with a **Group/Fleet Root Mnemonic** to derive and install only that host's `host_key` + group `crypto.shared_key` into `client.yaml` (never storing the group mnemonic on disk) and recover that exact host's `backup.db` onto replacement hardware or another machine.
+
+### provision
+```
+client provision -host <hostname> [-out host.yaml] [-mnemonic "<24 words>"] [-server <addr>] [-server-key <hex>] [-server-pq-key <hex>]
+```
+Offline fleet provisioning command for managing 1..N hosts under a single **Group/Fleet Root Mnemonic** (kept strictly in the admin's vault). Deterministically derives a unique, one-way 256-bit `host_key` (producing a distinct P-384 + `ML-DSA-87` identity and private `backup.db` `MasterKey`) plus the group's shared deduplication key (`crypto.shared_key`).
+- All hosts under the same Group Mnemonic deduplicate identical chunks with each other, while no host can impersonate another host, read another host's `backup.db`, or download another host's private blobs (`blob_owners` isolation).
+- Any compromised host can be cryptographically revoked individually via `client updateclient <id> blocked` without affecting the rest of the group.
+- A single BDR server supports an arbitrary number of independent Group Mnemonics (and standalone 1-host mnemonics for full privacy).
+- If `-out <path>` is passed, writes a ready-to-deploy `0600` `client.yaml` (inheriting `server.*` from your local `client.yaml` when present) without ever writing the Group Mnemonic into the file.
 
 ### backup
 ```

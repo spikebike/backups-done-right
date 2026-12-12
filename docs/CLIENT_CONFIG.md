@@ -5,7 +5,9 @@
 ## top-level
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `mnemonic` | string | Mandatory. The 24-word recovery phrase that deterministically derives the client's ECDSA P-384 + ML-DSA-87 hybrid identity and 256-bit `MasterKey`. |
+| `mnemonic` | string | 24-word recovery phrase for standalone single-host clients (deterministically derives the client's ECDSA P-384 + ML-DSA-87 hybrid identity and 256-bit `MasterKey`). Omit when using `host_key`. |
+| `host_name` | string | Optional host identifier (e.g. `web-01`) for managed hosts provisioned from a Group/Fleet Root Mnemonic via `client provision -host <name>` or `client init -host <name>`. |
+| `host_key` | string | Optional 64-character hex 256-bit per-host seed derived from a Group/Fleet Root Mnemonic (`HKDF(groupSeed, "p2p-backup-host-seed-v1:" + host_name)`). Replaces `mnemonic` on managed hosts so the Group Mnemonic never lives on disk. |
 
 ## server
 | Parameter | Type | Description |

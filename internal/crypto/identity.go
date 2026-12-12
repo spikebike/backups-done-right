@@ -15,6 +15,7 @@ import (
 	"hash"
 	"io"
 	"math/big"
+	"strings"
 	"time"
 
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
@@ -95,6 +96,108 @@ type DerivedIdentity struct {
 	PQKeyFingerprint string               // 64-char hex BLAKE3-256 fingerprint of ML-DSA-87 public key
 }
 
+// HostCredentials holds the derived per-host identity and group dedup key
+// generated from a Group/Fleet Root Mnemonic + host identifier.
+// Only HostKeyHex and DedupKeyHex are deployed to the managed host; the group
+// mnemonic remains strictly in the admin's vault.
+type HostCredentials struct {
+	HostID      string           // Normalized host identifier (lowercase, trimmed)
+	HostKeyHex  string           // 64-char hex 32-byte per-host seed (put in client.yaml host_key)
+	DedupKeyHex string           // 64-char hex 32-byte group dedup key (put in client.yaml crypto.shared_key)
+	Identity    *DerivedIdentity // Unique per-host P-384 + ML-DSA-87 identity and private backup.db MasterKey
+	DataKey     []byte           // 32-byte group dedup encryption key
+}
+
+// NormalizeHostID canonicalizes a host name/identifier for deterministic key
+// derivation (trimmed, lowercase, no control characters).
+func NormalizeHostID(hostID string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(hostID))
+	if norm == "" {
+		return "", fmt.Errorf("host identifier cannot be empty")
+	}
+	if strings.ContainsAny(norm, "\x00\r\n") {
+		return "", fmt.Errorf("host identifier contains invalid control characters")
+	}
+	return norm, nil
+}
+
+// DeriveGroupDedupKey deterministically derives the 256-bit cross-host
+// deduplication key shared by all hosts provisioned under groupMnemonic.
+func DeriveGroupDedupKey(groupMnemonic string) ([]byte, string, error) {
+	if !bip39.IsMnemonicValid(groupMnemonic) {
+		return nil, "", fmt.Errorf("invalid group mnemonic")
+	}
+	seed := bip39.NewSeed(groupMnemonic, "")
+	r := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-group-dedup-v1"))
+	key := make([]byte, KeySize)
+	if _, err := io.ReadFull(r, key); err != nil {
+		return nil, "", err
+	}
+	return key, hex.EncodeToString(key), nil
+}
+
+// DeriveHostSeed deterministically derives a one-way 256-bit per-host seed from
+// groupMnemonic + hostID. Knowing a host's seed reveals neither groupMnemonic
+// nor any other host's seed.
+func DeriveHostSeed(groupMnemonic, hostID string) ([]byte, string, error) {
+	if !bip39.IsMnemonicValid(groupMnemonic) {
+		return nil, "", fmt.Errorf("invalid group mnemonic")
+	}
+	normHost, err := NormalizeHostID(hostID)
+	if err != nil {
+		return nil, "", err
+	}
+	seed := bip39.NewSeed(groupMnemonic, "")
+	r := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-host-seed-v1:"+normHost))
+	hostSeed := make([]byte, 32)
+	if _, err := io.ReadFull(r, hostSeed); err != nil {
+		return nil, "", err
+	}
+	return hostSeed, hex.EncodeToString(hostSeed), nil
+}
+
+// DeriveIdentityFromHostKey derives a managed host's full P-384 + ML-DSA-87 +
+// private MasterKey identity from its 64-character hex host_key.
+func DeriveIdentityFromHostKey(hostKeyHex string) (*DerivedIdentity, error) {
+	trimmed := strings.TrimSpace(hostKeyHex)
+	if len(trimmed) != 64 {
+		return nil, fmt.Errorf("invalid host_key: expected 64-character hex string")
+	}
+	hostSeed, err := hex.DecodeString(trimmed)
+	if err != nil || len(hostSeed) != 32 {
+		return nil, fmt.Errorf("invalid host_key hex: %w", err)
+	}
+	return deriveIdentityFromSeed(hostSeed, false)
+}
+
+// DeriveHostCredentials derives the complete per-host identity and shared group
+// deduplication key for hostID under groupMnemonic.
+func DeriveHostCredentials(groupMnemonic, hostID string) (*HostCredentials, error) {
+	normHost, err := NormalizeHostID(hostID)
+	if err != nil {
+		return nil, err
+	}
+	hostSeed, hostKeyHex, err := DeriveHostSeed(groupMnemonic, normHost)
+	if err != nil {
+		return nil, err
+	}
+	id, err := deriveIdentityFromSeed(hostSeed, false)
+	if err != nil {
+		return nil, err
+	}
+	dataKey, dedupKeyHex, err := DeriveGroupDedupKey(groupMnemonic)
+	if err != nil {
+		return nil, err
+	}
+	return &HostCredentials{
+		HostID:      normHost,
+		HostKeyHex:  hostKeyHex,
+		DedupKeyHex: dedupKeyHex,
+		Identity:    id,
+		DataKey:     dataKey,
+	}, nil
+}
+
 // DeriveIdentity deterministically derives:
 //  1. A 256-bit MasterKey (HKDF-BLAKE3),
 //  2. An ECDSA P-384 libp2p identity key (FIPS 186-5 Appendix A.2.2), and
@@ -106,6 +209,10 @@ func DeriveIdentity(mnemonic string, isServer bool) (*DerivedIdentity, error) {
 
 	// 1. Generate Seed from Mnemonic
 	seed := bip39.NewSeed(mnemonic, "")
+	return deriveIdentityFromSeed(seed, isServer)
+}
+
+func deriveIdentityFromSeed(seed []byte, isServer bool) (*DerivedIdentity, error) {
 
 	// 2. Derive Master Encryption Key
 	masterKeyReader := hkdf.New(blake3Wrapper, seed, nil, []byte("p2p-backup-master-encryption"))

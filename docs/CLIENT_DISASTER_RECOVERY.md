@@ -49,6 +49,22 @@ Because the server already recognizes your derived client public key, `client in
 
 *(If your server was also rebuilt or you want to extract the recovery bundle into a separate staging directory instead, you can use `/path/to/repo/client recover ./recovered`.)*
 
+### Recovering a Managed Fleet Host (or Restoring Host A onto Host B)
+
+If your host was provisioned from a **Group/Fleet Root Mnemonic** (`client provision -host web-01`), you only need your **Group 24-word recovery phrase** and the **host name** (`web-01`) — either on replacement hardware or on another host (`web-02`):
+
+```bash
+# On replacement hardware (or on web-02 using separate -config/-db paths):
+/path/to/repo/client init -host web-01 -config web01.yaml -db web01.db
+```
+
+`client init -host web-01` re-derives `web-01`'s exact `host_key`, P-384 + `ML-DSA-87` identity, private `backup.db` `MasterKey`, and group `crypto.shared_key`, writes `web01.yaml` (`0600`) **without** saving the Group Mnemonic to disk, and automatically recovers `web-01`'s `backup.db` so you can browse and restore `web-01`'s files with:
+
+```bash
+/path/to/repo/client -db web01.db ls
+/path/to/repo/client -config web01.yaml -db web01.db restore /path/on/web01 ./restored_from_web01
+```
+
 ### 3. Inspect Snapshots and Browse Backed-Up Files (Offline)
 
 Once `backup.db` is restored, browsing your backup history is **100% offline** (no server traffic required):

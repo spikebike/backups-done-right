@@ -164,4 +164,30 @@ func TestMultiClientListAllItemsAndRefcountedDelete(t *testing.T) {
 	if rc, del := getBlobState(blobShared.Meta.Hash); rc != 1 || del {
 		t.Fatalf("expected resurrected blobShared to have rc=1, del=false, got rc=%d del=%v", rc, del)
 	}
+
+	// 6. GetItemsForClient prevents client B from reading client A's private or special blobs,
+	//    while allowing client A to read its own and both to read shared blobs.
+	foundB, missingB, err := eng.GetItemsForClient(ctx, clientB, []string{blobOnlyA.Meta.Hash, specialA.Meta.Hash, blobOnlyB.Meta.Hash})
+	if err != nil {
+		t.Fatalf("GetItemsForClient B: %v", err)
+	}
+	if len(foundB) != 1 || foundB[0].Meta.Hash != blobOnlyB.Meta.Hash || len(missingB) != 2 {
+		t.Fatalf("expected client B to only read blobOnlyB (2 denied), got found=%d missing=%v", len(foundB), missingB)
+	}
+
+	// 7. ListSpecialItems isolates per-client special recovery bundles.
+	specA, err := eng.ListSpecialItems(ctx, clientA)
+	if err != nil {
+		t.Fatalf("ListSpecialItems A: %v", err)
+	}
+	if len(specA) != 1 || specA[0].Hash != specialA.Meta.Hash {
+		t.Fatalf("expected client A to see only specialA, got %+v", specA)
+	}
+	specB, err := eng.ListSpecialItems(ctx, clientB)
+	if err != nil {
+		t.Fatalf("ListSpecialItems B: %v", err)
+	}
+	if len(specB) != 0 {
+		t.Fatalf("expected client B to see 0 special blobs, got %+v", specB)
+	}
 }

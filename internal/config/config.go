@@ -14,7 +14,9 @@ type BackupSource struct {
 
 // ClientConfig represents the configuration for the trusted client node.
 type ClientConfig struct {
-	Mnemonic string `yaml:"mnemonic"` // 24-word recovery phrase
+	Mnemonic string `yaml:"mnemonic,omitempty"`  // 24-word recovery phrase (standalone client)
+	HostName string `yaml:"host_name,omitempty"` // Optional host name for provisioned group/fleet hosts
+	HostKey  string `yaml:"host_key,omitempty"`  // Optional 64-char hex derived per-host key (replaces mnemonic on managed hosts)
 	Server   struct {
 		Address             string `yaml:"address"`
 		ExpectedServerKey   string `yaml:"expected_server_key"`    // Hex PKIX public key (ECDSA P-384) of the server

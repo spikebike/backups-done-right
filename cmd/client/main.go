@@ -58,6 +58,8 @@ func main() {
 	configPath := flag.String("config", "client.yaml", "Path to the client configuration file")
 	fakeUpload := flag.Bool("fake-upload", false, "Simulate upload process without connecting to server")
 	mnemonicFlag := flag.String("mnemonic", "", "Override 24-word recovery mnemonic (useful for bare-metal recover)")
+	hostFlag := flag.String("host", "", "Optional host name for hierarchical group key derivation (used with -mnemonic)")
+	hostKeyFlag := flag.String("host-key", "", "Override 64-char hex derived per-host key (for provisioned managed hosts)")
 	serverFlag := flag.String("server", "", "Override server address (host:port or multiaddr, useful for bare-metal recover)")
 	serverKeyFlag := flag.String("server-key", "", "Override expected server ECDSA P-384 public key hex")
 	serverPQKeyFlag := flag.String("server-pq-key", "", "Override expected server ML-DSA-87 fingerprint hex")
@@ -88,6 +90,12 @@ func main() {
 	if *mnemonicFlag != "" {
 		cfg.Mnemonic = *mnemonicFlag
 	}
+	if *hostFlag != "" {
+		cfg.HostName = *hostFlag
+	}
+	if *hostKeyFlag != "" {
+		cfg.HostKey = *hostKeyFlag
+	}
 	if *serverFlag != "" {
 		cfg.Server.Address = *serverFlag
 	}
@@ -109,7 +117,8 @@ func main() {
 	if len(args) == 0 {
 		fmt.Println("Usage: client [options] <command> [args...]")
 		fmt.Println("Commands:")
-		fmt.Println("  init [options]             Interactive setup/recovery: enter mnemonic & server address/handle to pin server keys, register or auto-recover")
+		fmt.Println("  init [options]             Interactive setup/recovery: enter mnemonic & server address/handle to pin server keys, register or auto-recover (supports -host <name> for group recovery)")
+		fmt.Println("  provision -host <name> [options] Derive per-host credentials (host_key + group dedup key) from a Group Mnemonic without putting the mnemonic on the host")
 		fmt.Println("  backup <dir1> [dir2] ...   Backup specified directories (or 'backup --list' to list snapshots)")
 		fmt.Println("  ls [-b backup_id] [-a] [path] List backed-up files in local backup.db (offline)")
 		fmt.Println("  verify [-b backup_id] [-q] [backed_up_dir] <dir> Compare a backup snapshot against a directory using BLAKE3 checksums (offline)")
@@ -135,6 +144,7 @@ func main() {
 
 	command := args[0]
 	isInitCmd := (command == "init")
+	isProvisionCmd := (command == "provision")
 	isStatusCmd := (command == "status")
 	isLsCmd := (command == "ls")
 	isVerifyCmd := (command == "verify")
@@ -156,7 +166,12 @@ func main() {
 	isBenchCmd := (command == "bench")
 
 	if isInitCmd {
-		runInit(args[1:], *configPath, actualDBPath, *mnemonicFlag, *serverFlag, *serverPQKeyFlag, verbose)
+		runInit(args[1:], *configPath, actualDBPath, *mnemonicFlag, *hostFlag, *hostKeyFlag, *serverFlag, *serverPQKeyFlag, verbose)
+		return
+	}
+
+	if isProvisionCmd {
+		runProvision(args[1:], cfg, *mnemonicFlag, *hostFlag)
 		return
 	}
 
@@ -179,15 +194,15 @@ func main() {
 	}
 
 	if isIdentityCmd {
-		if cfg.Mnemonic == "" {
-			log.Fatal("Identity command requires a mnemonic in the config file")
-		}
-		id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
+		id, _, err := client.ResolveClientIdentity(cfg)
 		if err != nil {
 			log.Fatalf("Failed to derive identity: %v", err)
 		}
-		fmt.Printf("Client Public Key (P-384, Hex): %s\n", id.PubKeyHex)
-		fmt.Printf("Client PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
+		if cfg.HostName != "" {
+			fmt.Printf("Host Name:                             %s\n", cfg.HostName)
+		}
+		fmt.Printf("Client Public Key (P-384, Hex):        %s\n", id.PubKeyHex)
+		fmt.Printf("Client PQ Key Fingerprint (ML-DSA-87): %s\n", id.PQKeyFingerprint)
 		return
 	}
 
@@ -210,8 +225,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -522,31 +537,15 @@ func main() {
 	}
 	// Do NOT defer database.Close() here, close it after pipeline finishes
 
-	// 1. Identity Derivation (Mnemonic Mandatory)
-	if cfg.Mnemonic == "" {
-		log.Fatal("Mnemonic is mandatory. Provide it via client.yaml or --mnemonic flag. Run 'client keygen' to generate one.")
-	}
-
-	id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
+	// 1. Identity Derivation (supports standalone mnemonic, managed host_key, or group mnemonic + host_name)
+	id, dataKey, err := client.ResolveClientIdentity(cfg)
 	if err != nil {
-		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
+		log.Fatalf("Identity error: %v", err)
 	}
-	// masterKey protects this client's private metadata backups (client.yaml + backup.db).
+	// masterKey protects this host's private metadata backups (client.yaml + backup.db).
 	masterKey := id.MasterKey
-
-	// dataKey encrypts file chunks and keys convergent nonces. By default it is
-	// this client's masterKey (strict per-client isolation). When crypto.shared_key
-	// is configured, all clients sharing that key deduplicate against each other
-	// while keeping distinct libp2p identities and private metadata backups.
-	dataKey := masterKey
-	if cfg.Crypto.SharedKey != "" {
-		dataKey, err = crypto.DeriveSharedKey(cfg.Crypto.SharedKey)
-		if err != nil {
-			log.Fatalf("Failed to load crypto.shared_key: %v", err)
-		}
-		if verbose {
-			log.Println("Using configured crypto.shared_key for cross-client deduplication (identities and metadata backups remain per-client).")
-		}
+	if verbose && cfg.Crypto.SharedKey != "" {
+		log.Println("Using configured crypto.shared_key for cross-host deduplication (identities and metadata backups remain per-host).")
 	}
 
 	p2pPrivKey := id.Libp2pPrivKey
@@ -1058,10 +1057,83 @@ func runBench(subArgs []string) {
 	}
 }
 
-func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, topServer, topServerPQKey string, verbose bool) {
+func runProvision(subArgs []string, baseCfg *config.ClientConfig, topMnemonic, topHost string) {
+	fs := flag.NewFlagSet("provision", flag.ExitOnError)
+	hostFlag := fs.String("host", topHost, "Host name to derive credentials for (e.g. web-01)")
+	mnemFlag := fs.String("mnemonic", topMnemonic, "24-word Group/Fleet Root Mnemonic (omit to prompt interactively or generate a new group)")
+	outFlag := fs.String("out", "", "Optional output path to write a ready-to-deploy 0600 client.yaml for this host")
+	srvFlag := fs.String("server", baseCfg.Server.Address, "Optional server address to embed in -out config")
+	srvKeyFlag := fs.String("server-key", baseCfg.Server.ExpectedServerKey, "Optional server P-384 key to embed in -out config")
+	srvPQFlag := fs.String("server-pq-key", baseCfg.Server.ExpectedServerPQKey, "Optional server ML-DSA-87 key to embed in -out config")
+	posArgs, _ := parseSubcommandFlags(fs, subArgs)
+
+	hostName := strings.TrimSpace(*hostFlag)
+	if hostName == "" && len(posArgs) > 0 {
+		hostName = strings.TrimSpace(posArgs[0])
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	prompt := func(label string) string {
+		fmt.Print(label)
+		line, _ := reader.ReadString('\n')
+		return strings.TrimSpace(line)
+	}
+
+	if hostName == "" {
+		hostName = prompt("Enter host name to provision (e.g. web-01): ")
+	}
+	if hostName == "" {
+		log.Fatal("Host name is required (pass -host <name>).")
+	}
+
+	mnemonic := strings.TrimSpace(*mnemFlag)
+	if mnemonic == "" {
+		mnemonic = prompt("Enter 24-word Group/Fleet Root Mnemonic (or press Enter to generate a new group): ")
+	}
+
+	res, err := client.ProvisionHost(client.ProvisionHostOptions{
+		GroupMnemonic:       mnemonic,
+		HostName:            hostName,
+		ServerAddress:       *srvFlag,
+		ExpectedServerKey:   *srvKeyFlag,
+		ExpectedServerPQKey: *srvPQFlag,
+		OutConfigPath:       *outFlag,
+	})
+	if err != nil {
+		log.Fatalf("Provision failed: %v", err)
+	}
+
+	if res.GeneratedGroupMnemonic {
+		fmt.Println("\n=== NEW 24-WORD GROUP/FLEET ROOT MNEMONIC GENERATED ===")
+		fmt.Printf("Group Mnemonic: %s\n", res.GroupMnemonic)
+		fmt.Println("=======================================================")
+		fmt.Println("IMPORTANT: Store this phrase ONLY in your admin vault — NEVER copy it onto managed hosts.")
+	}
+
+	c := res.Credentials
+	fmt.Printf("\n=== Provisioned Host Credentials (%s) ===\n", c.HostID)
+	fmt.Printf("  host_name:                %s\n", c.HostID)
+	fmt.Printf("  host_key:                 %s\n", c.HostKeyHex)
+	fmt.Printf("  crypto.shared_key:        %s\n", c.DedupKeyHex)
+	fmt.Printf("  Host P-384 Public Key:    %s\n", c.Identity.PubKeyHex)
+	fmt.Printf("  Host ML-DSA-87 PQ Key:    %s\n", c.Identity.PQKeyFingerprint)
+	fmt.Println("==========================================")
+	if res.OutConfigPath != "" {
+		fmt.Printf("Ready-to-deploy config written to: %s (mode 0600)\n", res.OutConfigPath)
+	}
+	fmt.Println("\nTo pre-authorize this host on the server from your admin client:")
+	fmt.Printf("  client addclient %s trusted [--max=GB]\n", c.Identity.PubKeyHex)
+	fmt.Printf("\nTo recover %s onto any machine later using ONLY the Group Mnemonic:\n", c.HostID)
+	fmt.Printf("  client init -host %s\n", c.HostID)
+}
+
+func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, topHost, topHostKey, topServer, topServerPQKey string, verbose bool) {
 	initFS := flag.NewFlagSet("init", flag.ExitOnError)
 	srvFlag := initFS.String("server", topServer, "Server address (host:port, libp2p multiaddr, or bare PeerID)")
-	mnemFlag := initFS.String("mnemonic", topMnemonic, "24-word recovery phrase (leave empty to prompt or generate a new one)")
+	mnemFlag := initFS.String("mnemonic", topMnemonic, "24-word recovery phrase (standalone or Group/Fleet Root Mnemonic when -host is set)")
+	hostFlag := initFS.String("host", topHost, "Optional host name (e.g. web-01): derives per-host host_key + group shared_key from Group Mnemonic without storing the mnemonic on disk")
+	hostKeyFlag := initFS.String("host-key", topHostKey, "Optional pre-provisioned 64-char hex host_key")
+	sharedKeyFlag := initFS.String("shared-key", "", "Optional pre-provisioned 64-char hex group dedup key (used with -host-key)")
 	pqKeyFlag := initFS.String("server-pq-key", topServerPQKey, "Optional expected server ML-DSA-87 fingerprint hex (skips prompt when matched)")
 	bootFlag := initFS.String("bootstrap", "", "Comma-separated bootstrap multiaddrs (used when resolving a bare server PeerID via DHT)")
 	prefixFlag := initFS.String("protocol-prefix", "", "Optional private DHT protocol prefix (used with -bootstrap)")
@@ -1083,8 +1155,14 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	}
 
 	mnemonic := strings.TrimSpace(*mnemFlag)
-	if mnemonic == "" && !*autoYes {
-		mnemonic = prompt("Enter your 24-word recovery phrase (or press Enter to generate a new one): ")
+	hostName := strings.TrimSpace(*hostFlag)
+	hostKey := strings.TrimSpace(*hostKeyFlag)
+	if hostKey == "" && mnemonic == "" && !*autoYes {
+		if hostName != "" {
+			mnemonic = prompt(fmt.Sprintf("Enter your 24-word Group/Fleet recovery phrase for host %q (or press Enter to generate a new group): ", hostName))
+		} else {
+			mnemonic = prompt("Enter your 24-word recovery phrase (or press Enter to generate a new one): ")
+		}
 	}
 
 	serverTarget := strings.TrimSpace(*srvFlag)
@@ -1122,6 +1200,9 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 
 	res, err := client.InitClient(ctx, client.InitOptions{
 		Mnemonic:          mnemonic,
+		HostName:          hostName,
+		HostKey:           hostKey,
+		SharedKey:         strings.TrimSpace(*sharedKeyFlag),
 		ServerTarget:      serverTarget,
 		ExpectedPQKey:     *pqKeyFlag,
 		BootstrapPeers:    bootstrapPeers,
@@ -1136,13 +1217,23 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	}
 
 	if res.GeneratedMnemonic {
-		fmt.Println("\n=== NEW 24-WORD RECOVERY PHRASE GENERATED ===")
-		fmt.Printf("Mnemonic: %s\n", res.Mnemonic)
-		fmt.Println("=============================================")
-		fmt.Println("IMPORTANT: Write this phrase down safely. It is the ONLY way to recover your backups.")
+		if res.HostName != "" {
+			fmt.Println("\n=== NEW 24-WORD GROUP/FLEET RECOVERY PHRASE GENERATED ===")
+			fmt.Printf("Group Mnemonic: %s\n", res.Mnemonic)
+			fmt.Println("=========================================================")
+			fmt.Println("IMPORTANT: Write this phrase down in your admin vault. It was NOT written to client.yaml.")
+		} else {
+			fmt.Println("\n=== NEW 24-WORD RECOVERY PHRASE GENERATED ===")
+			fmt.Printf("Mnemonic: %s\n", res.Mnemonic)
+			fmt.Println("=============================================")
+			fmt.Println("IMPORTANT: Write this phrase down safely. It is the ONLY way to recover your backups.")
+		}
 	}
 
 	fmt.Printf("\nConfiguration pinned and saved to: %s (mode 0600)\n", res.ConfigPath)
+	if res.HostName != "" {
+		fmt.Printf("  Host Name:               %s (using derived host_key; group mnemonic not stored on disk)\n", res.HostName)
+	}
 	fmt.Printf("  Client P-384 Public Key: %s\n", res.ClientIdentity.PubKeyHex)
 	fmt.Printf("  Client ML-DSA-87 PQ Key: %s\n", res.ClientIdentity.PQKeyFingerprint)
 

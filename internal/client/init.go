@@ -383,9 +383,138 @@ func RecoverClientBundle(ctx context.Context, rpcClient RPCClient, masterKey []b
 	return recoveredDBPath, recoveredConfigPath, true, nil
 }
 
+// ResolveClientIdentity derives a client's cryptographic identity (P-384 + ML-DSA-87
+// + private backup.db MasterKey) and chunk encryption dataKey from ClientConfig.
+// It supports three modes:
+//  1. Provisioned managed host (`host_key` set, optional `crypto.shared_key`) — no group mnemonic on disk.
+//  2. Group/fleet recovery (`mnemonic` + `host_name` set) — derives the host's identity & group dedup key.
+//  3. Standalone single-host client (`mnemonic` set, no `host_name`) — optional `crypto.shared_key`.
+func ResolveClientIdentity(cfg *config.ClientConfig) (*crypto.DerivedIdentity, []byte, error) {
+	if cfg == nil {
+		return nil, nil, fmt.Errorf("client config is nil")
+	}
+
+	var id *crypto.DerivedIdentity
+	var defaultDataKey []byte
+	var err error
+
+	switch {
+	case strings.TrimSpace(cfg.HostKey) != "":
+		id, err = crypto.DeriveIdentityFromHostKey(cfg.HostKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("derive identity from host_key: %w", err)
+		}
+		defaultDataKey = id.MasterKey
+
+	case strings.TrimSpace(cfg.Mnemonic) != "" && strings.TrimSpace(cfg.HostName) != "":
+		creds, cErr := crypto.DeriveHostCredentials(cfg.Mnemonic, cfg.HostName)
+		if cErr != nil {
+			return nil, nil, fmt.Errorf("derive host credentials for %q: %w", cfg.HostName, cErr)
+		}
+		id = creds.Identity
+		defaultDataKey = creds.DataKey
+
+	case strings.TrimSpace(cfg.Mnemonic) != "":
+		id, err = crypto.DeriveIdentity(cfg.Mnemonic, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("derive identity from mnemonic: %w", err)
+		}
+		defaultDataKey = id.MasterKey
+
+	default:
+		return nil, nil, fmt.Errorf("client identity required: configure 'mnemonic' or 'host_key' in client.yaml (or pass -mnemonic / -host-key)")
+	}
+
+	dataKey := defaultDataKey
+	if strings.TrimSpace(cfg.Crypto.SharedKey) != "" {
+		dataKey, err = crypto.DeriveSharedKey(cfg.Crypto.SharedKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("load crypto.shared_key: %w", err)
+		}
+	}
+
+	return id, dataKey, nil
+}
+
+// ProvisionHostOptions configures offline per-host credential derivation from a
+// Group/Fleet Root Mnemonic (`client provision --host <name>`).
+type ProvisionHostOptions struct {
+	GroupMnemonic       string // 24-word group mnemonic (generated if empty)
+	HostName            string // Mandatory host identifier (e.g. "web-01")
+	ServerAddress       string // Optional server address to embed in generated client.yaml
+	ExpectedServerKey   string // Optional server P-384 key to embed
+	ExpectedServerPQKey string // Optional server ML-DSA-87 fingerprint to embed
+	OutConfigPath       string // Optional path to write a ready-to-deploy 0600 client.yaml
+}
+
+// ProvisionHostResult holds the derived per-host credentials and optional config path.
+type ProvisionHostResult struct {
+	GroupMnemonic          string
+	GeneratedGroupMnemonic bool
+	Credentials            *crypto.HostCredentials
+	OutConfigPath          string
+}
+
+// ProvisionHost derives unique per-host credentials (host_key + shared group dedup key)
+// from a Group/Fleet Root Mnemonic without ever writing the group mnemonic to the host's config.
+func ProvisionHost(opts ProvisionHostOptions) (*ProvisionHostResult, error) {
+	if strings.TrimSpace(opts.HostName) == "" {
+		return nil, fmt.Errorf("host name is required (e.g. --host web-01)")
+	}
+	mnemonic := strings.TrimSpace(opts.GroupMnemonic)
+	generated := false
+	if mnemonic == "" {
+		var err error
+		mnemonic, err = crypto.GenerateMnemonic()
+		if err != nil {
+			return nil, fmt.Errorf("generate group mnemonic: %w", err)
+		}
+		generated = true
+	}
+
+	creds, err := crypto.DeriveHostCredentials(mnemonic, opts.HostName)
+	if err != nil {
+		return nil, err
+	}
+
+	if opts.OutConfigPath != "" {
+		enableComp := true
+		cfg := &config.ClientConfig{
+			HostName: creds.HostID,
+			HostKey:  creds.HostKeyHex,
+		}
+		cfg.Server.Address = opts.ServerAddress
+		cfg.Server.ExpectedServerKey = opts.ExpectedServerKey
+		cfg.Server.ExpectedServerPQKey = opts.ExpectedServerPQKey
+		cfg.Crypto.SharedKey = creds.DedupKeyHex
+		cfg.Crypto.BlockSizeBytes = 4 * 1024 * 1024
+		cfg.Crypto.EnableCompression = &enableComp
+		cfg.Pipeline.ScanThreads = 4
+		cfg.Pipeline.CryptoThreads = 4
+		cfg.Pipeline.UploadThreads = 2
+		cfg.Pipeline.MaxPipelineMemMB = 400
+		cfg.Pipeline.BatchUploadSize = 10
+		cfg.Storage.SQLitePath = "backup.db"
+
+		if err := WriteClientConfig(opts.OutConfigPath, cfg); err != nil {
+			return nil, fmt.Errorf("write host config %s: %w", opts.OutConfigPath, err)
+		}
+	}
+
+	return &ProvisionHostResult{
+		GroupMnemonic:          mnemonic,
+		GeneratedGroupMnemonic: generated,
+		Credentials:            creds,
+		OutConfigPath:          opts.OutConfigPath,
+	}, nil
+}
+
 // InitOptions configures the client initialization and optional auto-recovery workflow.
 type InitOptions struct {
-	Mnemonic          string // If empty, a new 24-word mnemonic is generated
+	Mnemonic          string // If empty (and HostKey empty), a new 24-word mnemonic is generated
+	HostName          string // Optional host name: derives per-host host_key + group shared_key from Mnemonic without storing Mnemonic in client.yaml
+	HostKey           string // Optional pre-provisioned 64-char hex host_key
+	SharedKey         string // Optional pre-provisioned 64-char hex group dedup key (used with HostKey)
 	ServerTarget      string // host:port, libp2p multiaddr, or bare PeerID
 	ExpectedPQKey     string // Optional pre-verified ML-DSA-87 fingerprint (skips TOFU prompt if matched)
 	BootstrapPeers    []string
@@ -412,6 +541,9 @@ const (
 type InitResult struct {
 	Mnemonic          string
 	GeneratedMnemonic bool
+	HostName          string
+	HostKey           string
+	SharedKey         string
 	ClientIdentity    *crypto.DerivedIdentity
 	ServerProbe       *ServerProbeResult
 	Status            InitStatus
@@ -424,6 +556,10 @@ type InitResult struct {
 // server's P-384 + ML-DSA-87 keys, checks server authorization, auto-recovers
 // backup.db + client settings if a prior special backup exists, and writes
 // a pinned client.yaml (0600).
+//
+// When opts.HostName is set with a group mnemonic, InitClient derives the host's
+// unique host_key + group shared_key and writes ONLY host_key/shared_key into
+// client.yaml (never persisting the group mnemonic on the managed host).
 func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = "client.yaml"
@@ -433,19 +569,60 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	}
 
 	mnemonic := strings.TrimSpace(opts.Mnemonic)
+	hostName := strings.TrimSpace(opts.HostName)
+	hostKey := strings.TrimSpace(opts.HostKey)
+	sharedKey := strings.TrimSpace(opts.SharedKey)
 	generated := false
-	if mnemonic == "" {
-		var err error
-		mnemonic, err = crypto.GenerateMnemonic()
-		if err != nil {
-			return nil, fmt.Errorf("generate mnemonic: %w", err)
-		}
-		generated = true
-	}
 
-	id, err := crypto.DeriveIdentity(mnemonic, false)
-	if err != nil {
-		return nil, fmt.Errorf("derive client identity from mnemonic: %w", err)
+	var id *crypto.DerivedIdentity
+	var err error
+	var normHost string
+
+	switch {
+	case hostKey != "":
+		id, err = crypto.DeriveIdentityFromHostKey(hostKey)
+		if err != nil {
+			return nil, fmt.Errorf("derive client identity from host_key: %w", err)
+		}
+		if hostName != "" {
+			normHost, err = crypto.NormalizeHostID(hostName)
+			if err != nil {
+				return nil, err
+			}
+		}
+		mnemonic = ""
+
+	case hostName != "":
+		if mnemonic == "" {
+			mnemonic, err = crypto.GenerateMnemonic()
+			if err != nil {
+				return nil, fmt.Errorf("generate group mnemonic: %w", err)
+			}
+			generated = true
+		}
+		creds, cErr := crypto.DeriveHostCredentials(mnemonic, hostName)
+		if cErr != nil {
+			return nil, fmt.Errorf("derive host credentials for %q: %w", hostName, cErr)
+		}
+		normHost = creds.HostID
+		hostKey = creds.HostKeyHex
+		if sharedKey == "" {
+			sharedKey = creds.DedupKeyHex
+		}
+		id = creds.Identity
+
+	default:
+		if mnemonic == "" {
+			mnemonic, err = crypto.GenerateMnemonic()
+			if err != nil {
+				return nil, fmt.Errorf("generate mnemonic: %w", err)
+			}
+			generated = true
+		}
+		id, err = crypto.DeriveIdentity(mnemonic, false)
+		if err != nil {
+			return nil, fmt.Errorf("derive client identity from mnemonic: %w", err)
+		}
 	}
 
 	rm, err := p2p.NewClientResourceManager(2)
@@ -486,9 +663,18 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	defer rpcClient.Close()
 
 	// Build baseline config with pinned server identity.
+	// Managed hosts store host_key + crypto.shared_key and NEVER store the group mnemonic.
 	enableComp := true
-	newCfg := &config.ClientConfig{
-		Mnemonic: mnemonic,
+	newCfg := &config.ClientConfig{}
+	if hostKey != "" {
+		newCfg.HostName = normHost
+		newCfg.HostKey = hostKey
+		newCfg.Crypto.SharedKey = sharedKey
+	} else {
+		newCfg.Mnemonic = mnemonic
+		if sharedKey != "" {
+			newCfg.Crypto.SharedKey = sharedKey
+		}
 	}
 	newCfg.Server.Address = probe.DialAddress
 	newCfg.Server.ExpectedServerKey = probe.PubKeyHex
@@ -559,6 +745,9 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	return &InitResult{
 		Mnemonic:          mnemonic,
 		GeneratedMnemonic: generated,
+		HostName:          normHost,
+		HostKey:           hostKey,
+		SharedKey:         newCfg.Crypto.SharedKey,
 		ClientIdentity:    id,
 		ServerProbe:       probe,
 		Status:            status,

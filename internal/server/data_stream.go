@@ -127,12 +127,13 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 		}
 	})
 
-	// Resolve batched client blob pulls in one GetItems call (supporting local shards + RS reconstruction).
+	// Resolve batched client blob pulls in one GetItemsForClient call (enforcing
+	// per-client blob_owners isolation while supporting local shards + RS reconstruction).
 	if err == nil && len(clientPullHashes) > 0 {
 		if authErr := e.authorizeClientRead(ctx, pubKeyHex); authErr != nil {
 			err = authErr
 		} else {
-			found, _, getErr := e.GetItems(ctx, clientPullHashes)
+			found, _, getErr := e.GetItemsForClient(ctx, pubKeyHex, clientPullHashes)
 			if getErr != nil {
 				err = fmt.Errorf("client blob pull failed: %w", getErr)
 			} else {
