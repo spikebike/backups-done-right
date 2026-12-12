@@ -114,9 +114,10 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 func (e *Engine) replenishPool(ctx context.Context) {
 	// Find pieces that have fewer than 3 challenges remaining
 	query := `
-		SELECT op.shard_id, op.piece_index, op.peer_id, s.hash as parent_hash
+		SELECT op.shard_id, op.piece_index, op.peer_id, COALESCE(s.hash, '') as parent_hash, COALESCE(s.sequence, 0) as sequence, p.public_key
 		FROM outbound_pieces op
 		JOIN shards s ON op.shard_id = s.id
+		JOIN peers p ON op.peer_id = p.id
 		LEFT JOIN piece_challenges pc ON op.shard_id = pc.shard_id AND op.piece_index = pc.piece_index AND op.peer_id = pc.peer_id
 		WHERE op.status = 'uploaded'
 		GROUP BY op.shard_id, op.piece_index, op.peer_id
@@ -133,11 +134,13 @@ func (e *Engine) replenishPool(ctx context.Context) {
 		pieceIndex int
 		peerID     int64
 		parentHash string
+		sequence   uint64
+		peerPubKey string
 	}
 	var targets []pieceToRefill
 	for rows.Next() {
 		var t pieceToRefill
-		if err := rows.Scan(&t.shardID, &t.pieceIndex, &t.peerID, &t.parentHash); err == nil {
+		if err := rows.Scan(&t.shardID, &t.pieceIndex, &t.peerID, &t.parentHash, &t.sequence, &t.peerPubKey); err == nil {
 			targets = append(targets, t)
 		}
 	}
@@ -179,6 +182,14 @@ func (e *Engine) replenishPool(ctx context.Context) {
 
 		if len(pieceData) < 32 {
 			continue
+		}
+
+		// Apply the peer's XChaCha20 stream cipher so regenerated hashes and
+		// challenge fingerprints match the ciphertext stored on that peer.
+		if e.peerEncryptionEnabled() {
+			if err := XORPeerPieceBytes(pieceData, e.MasterKey, t.peerPubKey, t.parentHash, t.sequence, t.pieceIndex); err != nil {
+				continue
+			}
 		}
 
 		// 1. Get the existing hash from the database to ensure consistency with what the peer tracks.

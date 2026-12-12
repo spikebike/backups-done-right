@@ -128,10 +128,16 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 
 	bundleLen := buf.Len()
 
-	// Padding Logic: Ensure the final encrypted piece is exactly 256MB.
-	// overhead = 24 (nonce) + 16 (tag) = 40 bytes.
-	const blockSize = 256 * 1024 * 1024
-	const overhead = 40
+	// Padding Logic: Ensure the final authenticated + encrypted piece matches the
+	// configured piece size (default 256MB), leaving room for AEAD (24 nonce + 16 tag)
+	// and the 64-byte recovery MAC so encodeMirroredShard never truncates it.
+	blockSize := 256 * 1024 * 1024
+	if e.ShardSize > 0 && e.DataShards > 0 {
+		if pieceSize := int(e.ShardSize / int64(e.DataShards)); pieceSize > 0 {
+			blockSize = pieceSize
+		}
+	}
+	const overhead = 40 + crypto.RecoveryMACSize
 
 	targetSize := ((bundleLen + overhead + blockSize - 1) / blockSize) * blockSize
 	paddingLen := targetSize - overhead - bundleLen

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -116,17 +115,21 @@ func (e *Engine) syncMirroredShards(ctx context.Context) {
 			size = targetPieceSize
 		}
 
-		var peers []int64
+		type peerTarget struct {
+			id        int64
+			pubKeyHex string
+		}
+		var peers []peerTarget
 		for pRows.Next() {
 			var peerID int64
 			var peerAddr, peerPubKey string
 			if err := pRows.Scan(&peerID, &peerAddr, &peerPubKey); err == nil {
-				peers = append(peers, peerID)
+				peers = append(peers, peerTarget{id: peerID, pubKeyHex: peerPubKey})
 			}
 		}
 		pRows.Close()
 
-		for _, peerID := range peers {
+		for _, peer := range peers {
 			job := QueueJob{
 				ShardID:         s.id,
 				PieceIndex:      0,
@@ -138,20 +141,20 @@ func (e *Engine) syncMirroredShards(ctx context.Context) {
 				TotalPieces:     s.total,
 			}
 
-			// Hash full shard (possibly inclusive of padding)
-			hashHex, err := e.hashPiece(ctx, job, size)
+			// Hash full shard (including padding and per-peer encryption)
+			hashHex, err := e.hashPieceForPeer(ctx, job, size, peer.pubKeyHex)
 			if err != nil {
 				continue
 			}
 			job.HashHex = hashHex
-			
+
 			// SYMMETRY FIX: Increment quota before starting the upload
-			e.DB.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = outbound_storage_size + ? WHERE id = ?", size, peerID)
-			
+			e.DB.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = outbound_storage_size + ? WHERE id = ?", size, peer.id)
+
 			// SYMMETRY FIX: Insert pending record so finalizeJobSuccess can update it or failJob can delete it
-			e.DB.ExecContext(ctx, "INSERT OR REPLACE INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (?, ?, ?, 'pending')", job.ShardID, job.PieceIndex, peerID)
-			
-			e.performUploadBatch(ctx, peerID, []QueueJob{job})
+			e.DB.ExecContext(ctx, "INSERT OR REPLACE INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (?, ?, ?, 'pending')", job.ShardID, job.PieceIndex, peer.id)
+
+			e.performUploadBatch(ctx, peer.id, []QueueJob{job})
 		}
 	}
 }
@@ -202,16 +205,13 @@ func (e *Engine) processQueue(ctx context.Context) {
 			continue
 		}
 
-		// Hash piece including any potential padding to piece size
+		// Normalize mirrored piece wire size; per-peer encrypted hash is computed
+		// in performUploadBatch once the target peer is assigned.
 		targetPieceSize := e.ShardSize / int64(e.DataShards)
-		hashHex, err := e.hashPiece(ctx, job, targetPieceSize)
-		if err != nil {
-			log.Printf("OutboundWorker: failed to hash piece %s: %v", filePath, err)
-			continue
+		if job.IsMirrored && job.Size < targetPieceSize {
+			job.Size = targetPieceSize
 		}
 
-		job.HashHex = hashHex
-		
 		// Ensure we don't re-queue a standard piece that is already pending or uploaded to any peer
 		if !job.IsMirrored {
 			var isAssigned int
@@ -318,6 +318,32 @@ func (e *Engine) processQueue(ctx context.Context) {
 }
 
 func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []QueueJob) {
+	var peerPubKey string
+	if err := e.DB.QueryRowContext(ctx, "SELECT public_key FROM peers WHERE id = ?", peerID).Scan(&peerPubKey); err != nil {
+		e.failJobs(ctx, peerID, jobs)
+		log.Printf("OutboundWorker: failed to look up public key for peer %d: %v", peerID, err)
+		return
+	}
+
+	// Compute per-peer encrypted wire hashes for any jobs assigned in processQueue.
+	var hashedJobs []QueueJob
+	for _, job := range jobs {
+		if job.HashHex == "" {
+			hashHex, err := e.hashPieceForPeer(ctx, job, job.Size, peerPubKey)
+			if err != nil {
+				log.Printf("OutboundWorker: failed to hash piece %s for peer %d: %v", job.FilePath, peerID, err)
+				e.failJob(ctx, peerID, job)
+				continue
+			}
+			job.HashHex = hashHex
+		}
+		hashedJobs = append(hashedJobs, job)
+	}
+	if len(hashedJobs) == 0 {
+		return
+	}
+	jobs = hashedJobs
+
 	client, err := e.GetOrDialPeer(ctx, peerID)
 	if err != nil {
 		e.failJobs(ctx, peerID, jobs)
@@ -329,10 +355,7 @@ func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []Qu
 	neededJobs, notNeededJobs, duplicateJobs, err := e.negotiateUpload(ctx, client, jobs)
 	if err != nil {
 		e.RemoveActivePeer(peerID)
-		var uniqueJobs []QueueJob
-		uniqueJobs = append(uniqueJobs, neededJobs...)
-		uniqueJobs = append(uniqueJobs, notNeededJobs...)
-		e.failJobs(ctx, peerID, uniqueJobs)
+		e.failJobs(ctx, peerID, jobs)
 		return
 	}
 
@@ -341,7 +364,7 @@ func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []Qu
 	}
 
 	if len(neededJobs) > 0 {
-		streamItems, openFiles := e.prepareStreamItems(ctx, neededJobs)
+		streamItems, openFiles := e.prepareStreamItems(ctx, neededJobs, peerPubKey)
 		defer func() {
 			for _, f := range openFiles {
 				if f != nil {
@@ -364,11 +387,11 @@ func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []Qu
 				return
 			}
 
-			e.finalizeUploads(ctx, peerID, neededJobs)
+			e.finalizeUploads(ctx, peerID, peerPubKey, neededJobs)
 		}
 	}
 
-	e.finalizeUploads(ctx, peerID, notNeededJobs)
+	e.finalizeUploads(ctx, peerID, peerPubKey, notNeededJobs)
 }
 
 func (e *Engine) negotiateUpload(ctx context.Context, client *CapnpPeerClient, jobs []QueueJob) ([]QueueJob, []QueueJob, []QueueJob, error) {
@@ -428,7 +451,7 @@ func (e *Engine) negotiateUpload(ctx context.Context, client *CapnpPeerClient, j
 	return neededJobs, notNeededJobs, duplicateJobs, nil
 }
 
-func (e *Engine) prepareStreamItems(ctx context.Context, jobs []QueueJob) ([]rpc.StreamItem, []io.Closer) {
+func (e *Engine) prepareStreamItems(ctx context.Context, jobs []QueueJob, peerPubKey string) ([]rpc.StreamItem, []io.Closer) {
 	var streamItems []rpc.StreamItem
 	var openFiles []io.Closer
 
@@ -444,24 +467,22 @@ func (e *Engine) prepareStreamItems(ctx context.Context, jobs []QueueJob) ([]rpc
 			log.Printf("OutboundWorker: failed to open shard piece %s: %v", job.FilePath, err)
 			continue
 		}
-		openFiles = append(openFiles, f)
 
-		targetPieceSize := e.ShardSize / int64(e.DataShards)
-		var reader io.Reader = f
-		if job.IsMirrored && int64(job.Size) == targetPieceSize {
-			var currentSize int64
-			if job.FilePath != "" {
-				stat, _ := f.(*os.File).Stat()
-				currentSize = stat.Size()
-			} else {
-				currentSize, _ = e.BlobStore.Stat(ctx, job.ShardKey)
-			}
+		// Stream exact job.Size bytes (zero-padding if the on-disk file is shorter)
+		var reader io.Reader = &PadReader{Reader: f, TotalSize: job.Size}
 
-			if currentSize < targetPieceSize {
-				padding := make([]byte, targetPieceSize-currentSize)
-				reader = io.MultiReader(f, bytes.NewReader(padding))
+		// Wrap in per-peer XChaCha20 stream cipher (zero size overhead, zero extra RAM)
+		if e.peerEncryptionEnabled() {
+			encReader, encErr := NewPeerCipherReader(reader, e.MasterKey, peerPubKey, job.ParentShardHash, job.Sequence, job.PieceIndex)
+			if encErr != nil {
+				f.Close()
+				log.Printf("OutboundWorker: failed to init per-peer cipher for shard %d piece %d: %v", job.ShardID, job.PieceIndex, encErr)
+				continue
 			}
+			reader = encReader
 		}
+
+		openFiles = append(openFiles, f)
 
 		hashBytes, _ := hex.DecodeString(job.HashHex)
 		streamItem := rpc.StreamItem{
@@ -479,9 +500,9 @@ func (e *Engine) prepareStreamItems(ctx context.Context, jobs []QueueJob) ([]rpc
 	return streamItems, openFiles
 }
 
-func (e *Engine) finalizeUploads(ctx context.Context, peerID int64, jobs []QueueJob) {
+func (e *Engine) finalizeUploads(ctx context.Context, peerID int64, peerPubKey string, jobs []QueueJob) {
 	for _, j := range jobs {
-		e.finalizeJobSuccess(ctx, peerID, j)
+		e.finalizeJobSuccess(ctx, peerID, peerPubKey, j)
 		if !j.IsMirrored || strings.Contains(j.FilePath, "server_queue") {
 			os.Remove(j.FilePath)
 		}
@@ -500,7 +521,7 @@ func (e *Engine) failJob(ctx context.Context, peerID int64, job QueueJob) {
 	e.DB.ExecContext(ctx, "DELETE FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND peer_id = ?", job.ShardID, job.PieceIndex, peerID)
 }
 
-func (e *Engine) finalizeJobSuccess(ctx context.Context, peerID int64, job QueueJob) {
+func (e *Engine) finalizeJobSuccess(ctx context.Context, peerID int64, peerPubKey string, job QueueJob) {
 	e.DB.ExecContext(ctx, "UPDATE outbound_pieces SET status = 'uploaded' WHERE shard_id = ? AND piece_index = ? AND peer_id = ?", job.ShardID, job.PieceIndex, peerID)
 	e.RecordChallengeResult(ctx, peerID, job.ShardID, job.PieceIndex, "ok")
 
@@ -514,20 +535,34 @@ func (e *Engine) finalizeJobSuccess(ctx context.Context, peerID int64, job Queue
 				if job.FilePath != "" {
 					f, err := os.Open(job.FilePath)
 					if err == nil {
-						_, _ = f.ReadAt(expectedData, int64(offset))
+						_, rerr := f.ReadAt(expectedData, int64(offset))
 						f.Close()
+						if rerr != nil && rerr != io.EOF {
+							continue
+						}
 					} else {
 						continue
 					}
 				} else {
 					rc, err := e.BlobStore.GetRange(ctx, job.ShardKey, int64(offset), 32)
 					if err == nil {
-						_, _ = io.ReadFull(rc, expectedData)
+						_, rerr := io.ReadFull(rc, expectedData)
 						rc.Close()
+						if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+							continue
+						}
 					} else {
 						continue
 					}
 				}
+
+				// Match the exact ciphertext bytes stored on this peer in O(1) time.
+				if e.peerEncryptionEnabled() {
+					if err := XORPeerPieceRangeAt(expectedData, uint64(offset), e.MasterKey, peerPubKey, job.ParentShardHash, job.Sequence, job.PieceIndex); err != nil {
+						continue
+					}
+				}
+
 				e.InsertPieceChallenge(ctx, job.ShardID, job.PieceIndex, peerID, job.HashHex, offset, expectedData)
 			}
 		}
@@ -569,7 +604,7 @@ func (e *Engine) checkShardCompletion(ctx context.Context, shardID int64) {
 	}
 }
 
-func (e *Engine) hashPiece(ctx context.Context, job QueueJob, targetSize int64) (string, error) {
+func (e *Engine) hashPieceForPeer(ctx context.Context, job QueueJob, targetSize int64, peerPubKey string) (string, error) {
 	var f io.ReadCloser
 	var err error
 	if job.FilePath != "" {
@@ -582,27 +617,21 @@ func (e *Engine) hashPiece(ctx context.Context, job QueueJob, targetSize int64) 
 	}
 	defer f.Close()
 
+	var reader io.Reader = &PadReader{Reader: f, TotalSize: targetSize}
+	if e.peerEncryptionEnabled() {
+		encReader, err := NewPeerCipherReader(reader, e.MasterKey, peerPubKey, job.ParentShardHash, job.Sequence, job.PieceIndex)
+		if err != nil {
+			return "", err
+		}
+		reader = encReader
+	}
+
 	hasher := blake3.New(32, nil)
 	buf := e.StreamBufferPool.Get().([]byte)
 	defer e.StreamBufferPool.Put(buf)
 
-	written, err := io.CopyBuffer(hasher, f, buf)
-	if err != nil {
+	if _, err := io.CopyBuffer(hasher, reader, buf); err != nil {
 		return "", err
-	}
-
-	// Add zero-padding to the hash calculation if wire-size is larger than disk-size
-	if written < targetSize {
-		padding := make([]byte, 32*1024) // Reusable zero block
-		remaining := targetSize - written
-		for remaining > 0 {
-			toWrite := int64(len(padding))
-			if toWrite > remaining {
-				toWrite = remaining
-			}
-			hasher.Write(padding[:toWrite])
-			remaining -= toWrite
-		}
 	}
 
 	return hex.EncodeToString(hasher.Sum(nil)), nil

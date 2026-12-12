@@ -66,6 +66,18 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		log.Printf("RESCUE: Downloaded %d bytes from peer", len(data))
 	}
 
+	// Unwrap per-peer XChaCha20 stream encryption using our MasterKey + the peer's public key
+	// and the piece metadata returned by ListSpecialItems (works with zero local DB).
+	if e.peerEncryptionEnabled() {
+		peerPubKeyHex, err := crypto.PubKeyHexFromPeerID(pid)
+		if err != nil {
+			return fmt.Errorf("extract peer public key for rescue decryption: %w", err)
+		}
+		if err := XORPeerPieceBytes(data, e.MasterKey, peerPubKeyHex, targetPiece.ParentShardHash, targetPiece.SequenceNumber, targetPiece.PieceIndex); err != nil {
+			return fmt.Errorf("per-peer rescue decryption failed: %w", err)
+		}
+	}
+
 	// Trim trailing zeros added by shard padding
 	// AEAD tags are random, so they are extremely unlikely to end in many zeros.
 	actualData := data

@@ -392,6 +392,10 @@ func (e *Engine) Hash(data []byte) []byte {
 func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 	isMirrored := e.IsShardMirrored(ctx, shardID)
 
+	var parentShardHash string
+	var shardSeq uint64
+	_ = e.DB.QueryRowContext(ctx, "SELECT COALESCE(hash, ''), COALESCE(sequence, 0) FROM shards WHERE id = ?", shardID).Scan(&parentShardHash, &shardSeq)
+
 	if isMirrored {
 		pieceKey := fmt.Sprintf("shard_%d_piece_0", shardID)
 		if _, err := e.BlobStore.Stat(ctx, pieceKey); err == nil {
@@ -402,7 +406,12 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 			log.Printf("EnsureShardLocal: Mirrored Shard %d piece 0 missing locally. Attempting swarm reconstruction.", shardID)
 		}
 
-		rows, err := e.DB.QueryContext(ctx, "SELECT peer_id FROM outbound_pieces WHERE shard_id = ? AND piece_index = 0 AND status = 'uploaded'", shardID)
+		rows, err := e.DB.QueryContext(ctx, `
+			SELECT op.peer_id, p.public_key
+			FROM outbound_pieces op
+			JOIN peers p ON op.peer_id = p.id
+			WHERE op.shard_id = ? AND op.piece_index = 0 AND op.status = 'uploaded'
+		`, shardID)
 		if err != nil {
 			return err
 		}
@@ -410,7 +419,8 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 
 		for rows.Next() {
 			var peerID int64
-			if err := rows.Scan(&peerID); err != nil {
+			var peerPubKey string
+			if err := rows.Scan(&peerID, &peerPubKey); err != nil {
 				continue
 			}
 
@@ -422,7 +432,15 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 				continue
 			}
 
-			if err := e.BlobStore.Put(ctx, pieceKey, buf, int64(buf.Len())); err != nil {
+			data := buf.Bytes()
+			if e.peerEncryptionEnabled() {
+				if err := XORPeerPieceBytes(data, e.MasterKey, peerPubKey, parentShardHash, shardSeq, 0); err != nil {
+					log.Printf("EnsureShardLocal: failed to decrypt mirrored shard %d from peer %d: %v", shardID, peerID, err)
+					continue
+				}
+			}
+
+			if err := e.BlobStore.Put(ctx, pieceKey, bytes.NewReader(data), int64(len(data))); err != nil {
 				continue
 			}
 			return nil
@@ -458,20 +476,26 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 	}
 
 	// 2. Find which peers have which pieces
-	rows, err := e.DB.QueryContext(ctx, "SELECT piece_index, peer_id FROM outbound_pieces WHERE shard_id = ? AND status = 'uploaded'", shardID)
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT op.piece_index, op.peer_id, p.public_key
+		FROM outbound_pieces op
+		JOIN peers p ON op.peer_id = p.id
+		WHERE op.shard_id = ? AND op.status = 'uploaded'
+	`, shardID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	type pieceInfo struct {
-		index  int
-		peerID int64
+		index      int
+		peerID     int64
+		peerPubKey string
 	}
 	var pieces []pieceInfo
 	for rows.Next() {
 		var p pieceInfo
-		if err := rows.Scan(&p.index, &p.peerID); err == nil {
+		if err := rows.Scan(&p.index, &p.peerID, &p.peerPubKey); err == nil {
 			pieces = append(pieces, p)
 		}
 	}
@@ -510,10 +534,18 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 		}
 		data := buf.Bytes()
 
-		// Verify hash
+		// Verify wire (peer-encrypted) hash before decrypting
 		if hex.EncodeToString(e.Hash(data)) != pieceHash {
 			log.Printf("EnsureShardLocal: hash mismatch for piece %d from peer %d", p.index, p.peerID)
 			continue
+		}
+
+		// Unwrap per-peer XChaCha20 stream encryption before Reed-Solomon reconstruction
+		if e.peerEncryptionEnabled() {
+			if err := XORPeerPieceBytes(data, e.MasterKey, p.peerPubKey, parentShardHash, shardSeq, p.index); err != nil {
+				log.Printf("EnsureShardLocal: failed to decrypt piece %d from peer %d: %v", p.index, p.peerID, err)
+				continue
+			}
 		}
 
 		shardsData[p.index] = data

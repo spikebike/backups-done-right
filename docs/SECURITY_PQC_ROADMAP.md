@@ -79,10 +79,10 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
       * *Note on Public DHT:* If keeping public IPFS DHT bootstrap nodes, standard `/tls/1.0.0` may remain needed for DHT peers while BDR-to-BDR traffic enforces `/bdr/tls/2.0.0`—or migrate to the private `/bdr/kad/1.0.0` DHT (see `TODO.md`).
     * **Option B (Track Upstream `go-libp2p`):** Rely on Go 1.26's default PQ TLS 1.3 key exchange via standard `libp2ptls` now, and upgrade `go-libp2p` as upstream adds P-384 cert / `CurvePreferences` configuration.
 
-- [ ] **2.3 Wire Up Per-Peer Piece Obfuscation (`DerivePeerKey`)**
-  * **Where:** `internal/server/crypto.go`, `internal/server/outbound_worker.go`, `internal/server/data_stream.go`, `internal/server/repair_worker.go`
-  * **Action:** Decide whether to apply a lightweight per-peer outer stream encryption (using `DerivePeerKey` + XChaCha20) or unique per-peer keyed padding for mirrored shards (such as the 256 MB Recovery Shard).
-  * **Tradeoff:** Prevents colluding peers from correlating mirrored recovery shards or identifying identical pieces; adds a small streaming crypto step on outbound/pull and requires updating challenge offset sampling to run on the peer-specific ciphertext.
+- [x] **2.3 Wire Up Per-Peer Piece Obfuscation (`DerivePeerKey`)**
+  * **Where:** `internal/server/crypto.go` (`DerivePeerKey`, `DerivePeerPieceNonce`, `NewPeerCipherReader`, `XORPeerPieceBytes`, `XORPeerPieceRangeAt`), `internal/server/outbound_worker.go`, `internal/server/engine.go`, `internal/server/rescue.go`, `internal/server/challenge_worker.go`
+  * **Action:** Wired `DerivePeerKey` into a zero-overhead streaming XChaCha20 encryption layer for every piece sent to a peer (keyed by `MasterKey` + `peerPubKey`, with deterministic 24-byte nonce derived from `parentShardHash || sequence || pieceIndex`). Uses O(1) ChaCha20 block seeking (`XORPeerPieceRangeAt`) for Proof-of-Storage challenge sampling, unwraps before Reed-Solomon reconstruction in `EnsureShardLocal`, and unwraps cleanly with zero local DB during `AttemptRescue`.
+  * **Benefit:** Keeps pieces at exact 256 MB with zero RAM spike, hides client blob boundaries/nonces/zero-padding from remote peers, and ensures colluding peers receive completely uncorrelated ciphertexts even for mirrored recovery shards.
 
 ---
 
@@ -128,7 +128,7 @@ Use this section to capture decisions as we discuss each item:
 | 1.4 `rcmgr` resource limits | **Done** (`NewServerResourceManager` + `NewClientResourceManager`, protocol + per-peer caps) | Tier 1 |
 | 2.1 Crypto-agile identities / P-384 | *Pending discussion* | |
 | 2.2 Custom TLS transport vs. upstream `go-libp2p` | *Pending discussion* | |
-| 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | *Pending discussion* | |
+| 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | **Done** (zero-overhead streaming XChaCha20 per peer + O(1) challenge sampling + zero-DB rescue unwrap; E2E verified over live TLS 1.3 libp2p) | Tier 2 |
 | 3.1 Hybrid ML-DSA-87 + P-384 app-layer auth | *Pending discussion* | |
 | 3.2 Private DHT + subnet/ASN placement diversity | *Pending discussion* | |
 | 3.3 Unpredictable adoption & graduated trust | *Pending discussion* | |
