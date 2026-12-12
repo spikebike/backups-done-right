@@ -14,12 +14,14 @@ import (
 	discoveryutil "github.com/libp2p/go-libp2p/p2p/discovery/util"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 )
 
 const (
-	DiscoveryServiceTag   = "bdr-v1.0"
-	DiscoveryFindLimit    = 1000
-	SwarmEstimateInterval = time.Hour
+	DiscoveryServiceTag      = "bdr-v1.0"
+	DiscoveryFindLimit       = 1000
+	SwarmEstimateInterval    = time.Hour
+	DHTPersistenceInterval   = 5 * time.Minute
 )
 
 // StartDiscoveryWorker initializes the DHT (public IPFS DHT by default, or an
@@ -38,6 +40,27 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 	if isPrivate {
 		dhtOpts = append(dhtOpts, dht.ProtocolPrefix(protocol.ID(privatePrefix)))
 	}
+
+	// Persist Kademlia routing table k-buckets and provider records in SQLite so
+	// restarts immediately reconnect to saved peers instead of starting cold.
+	if e.DB != nil {
+		if dhtDS, dsErr := p2p.NewSQLiteDatastore(e.DB, false); dsErr == nil {
+			dhtOpts = append(dhtOpts,
+				dht.Datastore(dhtDS),
+				dht.RoutingTablePersistence(DHTPersistenceInterval),
+			)
+		} else {
+			log.Printf("DiscoveryWorker: warning: failed to initialize persistent DHT datastore: %v", dsErr)
+		}
+	}
+
+	// Seed DHT bootstrapping with configured bootstrap peers AND recently-seen BDR
+	// peers from SQLite so nodes can still rejoin a private DHT even if bootstrap
+	// servers are temporarily unreachable.
+	dhtOpts = append(dhtOpts, dht.BootstrapPeersFunc(func() []peer.AddrInfo {
+		return e.collectBootstrapPeers(isPrivate)
+	}))
+
 	kademliaDHT, err := dht.New(e.Host, dhtOpts...)
 	if err != nil {
 		log.Printf("DiscoveryWorker: failed to create DHT: %v", err)
@@ -51,38 +74,23 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 		return
 	}
 
-	// 3. Connect to initial bootstrap peers
-	var bootstrapPeers []multiaddr.Multiaddr
-	if !isPrivate {
-		// Public IPFS DHT mode: use default libp2p bootstrap nodes plus any manual extras.
-		bootstrapPeers = append(bootstrapPeers, dht.DefaultBootstrapPeers...)
-	} else {
+	// 3. Log private mode & proactively connect to bootstrap peers
+	if isPrivate {
 		log.Printf("DiscoveryWorker: Starting in PRIVATE DHT mode (protocol_prefix=%s, bootstrap_peers=%d)", privatePrefix, len(e.BootstrapPeers))
 		if len(e.BootstrapPeers) == 0 {
-			log.Printf("DiscoveryWorker: WARNING: private DHT mode enabled with no bootstrap_peers configured")
-		}
-	}
-	for _, addrStr := range e.BootstrapPeers {
-		maddr, err := multiaddr.NewMultiaddr(addrStr)
-		if err == nil {
-			bootstrapPeers = append(bootstrapPeers, maddr)
-		} else {
-			log.Printf("DiscoveryWorker: ignoring invalid bootstrap peer %q: %v", addrStr, err)
+			log.Printf("DiscoveryWorker: WARNING: private DHT mode enabled with no bootstrap_peers configured (relying on persisted routing table / known DB peers)")
 		}
 	}
 
-	for _, addr := range bootstrapPeers {
-		pi, err := peer.AddrInfoFromP2pAddr(addr)
-		if err == nil {
-			// Connect with a short timeout to prevent blocking everything
-			dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			if err := e.Host.Connect(dialCtx, *pi); err == nil {
-				if e.Verbose {
-					log.Printf("DiscoveryWorker: Connected to bootstrap node: %s", pi.ID)
-				}
+	for _, pi := range e.collectBootstrapPeers(isPrivate) {
+		// Connect with a short timeout to prevent blocking everything
+		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := e.Host.Connect(dialCtx, pi); err == nil {
+			if e.Verbose {
+				log.Printf("DiscoveryWorker: Connected to bootstrap node: %s", pi.ID)
 			}
-			cancel()
 		}
+		cancel()
 	}
 
 	// Share DHT globally for peer tracking fallbacks
@@ -256,4 +264,76 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 		}
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET last_seen = CURRENT_TIMESTAMP WHERE id = ?", id)
 	}
+}
+
+// collectBootstrapPeers returns deduplicated AddrInfos from configured
+// bootstrap_peers (plus default IPFS bootstrappers in public mode) and recent
+// non-blocked peers from BDR's SQLite peers table.
+func (e *Engine) collectBootstrapPeers(isPrivate bool) []peer.AddrInfo {
+	byID := make(map[peer.ID]peer.AddrInfo)
+	addAddrInfo := func(pi peer.AddrInfo) {
+		if pi.ID == "" || (e.Host != nil && pi.ID == e.Host.ID()) || len(pi.Addrs) == 0 {
+			return
+		}
+		if existing, ok := byID[pi.ID]; ok {
+			existing.Addrs = append(existing.Addrs, pi.Addrs...)
+			byID[pi.ID] = existing
+		} else {
+			byID[pi.ID] = pi
+		}
+	}
+
+	if !isPrivate {
+		for _, addr := range dht.DefaultBootstrapPeers {
+			if pi, err := peer.AddrInfoFromP2pAddr(addr); err == nil {
+				addAddrInfo(*pi)
+			}
+		}
+	}
+
+	for _, addrStr := range e.BootstrapPeers {
+		maddr, err := multiaddr.NewMultiaddr(addrStr)
+		if err != nil {
+			continue
+		}
+		if pi, err := peer.AddrInfoFromP2pAddr(maddr); err == nil {
+			addAddrInfo(*pi)
+		}
+	}
+
+	// Include up to 32 most recently seen non-blocked BDR peers from SQLite as
+	// resilient fallback bootstrappers if primary bootstrap nodes are offline.
+	if e.DB != nil {
+		rows, err := e.DB.Query(`
+			SELECT ip_address, public_key
+			FROM peers
+			WHERE status != 'blocked' AND ip_address != ''
+			ORDER BY last_seen DESC
+			LIMIT 32
+		`)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var addrStr, pubKeyHex string
+				if err := rows.Scan(&addrStr, &pubKeyHex); err != nil {
+					continue
+				}
+				pid, err := crypto.PeerIDFromPubKeyHex(pubKeyHex)
+				if err != nil {
+					continue
+				}
+				maddr, err := multiaddr.NewMultiaddr(addrStr)
+				if err != nil {
+					continue
+				}
+				addAddrInfo(peer.AddrInfo{ID: pid, Addrs: []multiaddr.Multiaddr{maddr}})
+			}
+		}
+	}
+
+	result := make([]peer.AddrInfo, 0, len(byID))
+	for _, pi := range byID {
+		result = append(result, pi)
+	}
+	return result
 }

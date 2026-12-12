@@ -7,8 +7,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
@@ -337,7 +339,8 @@ func main() {
 	engine.LocalPeerNode = internalrpc.PeerNode(capnp.NewClient(peerHandler.NewServer()))
 
 	// Start background workers
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	if !cfg.Network.StandaloneMode {
 		go engine.StartOutboundWorker(ctx)
 		go engine.StartChallengeWorker(ctx)
@@ -424,8 +427,16 @@ func main() {
 		engine.HandleUnifiedStream(s)
 	})
 
-	// Keep main thread alive
-	select {}
+	// Wait for termination signal so DHT routing table flushes cleanly to SQLite before host closes.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sig := <-sigCh
+	log.Printf("Received %v, shutting down server cleanly...", sig)
+	cancel()
+	if engine.DHT != nil {
+		_ = engine.DHT.Close()
+	}
+	_ = p2pHost.Close()
 }
 
 // customCodec wraps a standard Cap'n Proto encoder/decoder pair to allow overriding MaxMessageSize.
