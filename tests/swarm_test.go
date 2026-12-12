@@ -1,0 +1,38 @@
+package tests
+
+import (
+	"bytes"
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"p2p-backup/internal/swarmtest"
+)
+
+func TestSwarmCollectiveBehavior4TrustedPlus2Untrusted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-node swarm E2E test in -short mode")
+	}
+
+	cfg, err := swarmtest.LoadScenarioConfig(filepath.Join("..", "scenarios", "fast_6peers.yaml"))
+	if err != nil {
+		t.Fatalf("LoadScenarioConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	cluster, err := swarmtest.NewCluster(ctx, cfg, t.TempDir(), &logBuf)
+	if err != nil {
+		t.Fatalf("NewCluster: %v", err)
+	}
+	defer cluster.Close()
+
+	if err := cluster.RunScenario(ctx); err != nil {
+		t.Log(logBuf.String())
+		t.Fatalf("RunScenario failed: %v", err)
+	}
+	t.Log(logBuf.String())
+}

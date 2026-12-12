@@ -1,0 +1,157 @@
+package swarmtest
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+	"p2p-backup/internal/config"
+	"p2p-backup/internal/server"
+)
+
+// ScenarioConfig defines a fully config-driven multi-node BDR swarm simulation
+// with zero hardcoded piece sizes, adoption timers, or trust-ramp schedules.
+type ScenarioConfig struct {
+	Name           string `yaml:"name"`
+	TrustedPeers   int    `yaml:"trusted_peers"`
+	UntrustedPeers int    `yaml:"untrusted_peers"`
+	FilesPerClient int    `yaml:"files_per_client"`
+	FileSizeBytes  int    `yaml:"file_size_bytes"`
+	ProtocolPrefix string `yaml:"protocol_prefix"`
+
+	ErasureCoding struct {
+		DataShardsN        int   `yaml:"data_shards_n"`
+		ParityShardsK      int   `yaml:"parity_shards_k"`
+		PieceSizeBytes     int64 `yaml:"piece_size_bytes"`
+		ChallengesPerPiece int   `yaml:"challenges_per_piece"`
+		KeepLocalCopy      bool  `yaml:"keep_local_copy"`
+	} `yaml:"erasure_coding"`
+
+	Adoption struct {
+		Enabled             bool `yaml:"enabled"`
+		TestPeriodSeconds   int  `yaml:"test_period_seconds"`
+		Stages              int  `yaml:"stages"`
+		ChallengePieces     int  `yaml:"challenge_pieces"`
+		PollIntervalSeconds int  `yaml:"poll_interval_seconds"`
+	} `yaml:"adoption"`
+
+	Workers struct {
+		OutboundIntervalSeconds  int `yaml:"outbound_interval_seconds"`
+		ChallengeIntervalSeconds int `yaml:"challenge_interval_seconds"`
+		DiscoveryIntervalSeconds int `yaml:"discovery_interval_seconds"`
+		RepairIntervalSeconds    int `yaml:"repair_interval_seconds"`
+	} `yaml:"workers"`
+
+	TrustRamp struct {
+		Tiers []config.TrustTierConfig `yaml:"tiers"`
+	} `yaml:"trust_ramp"`
+
+	Phases struct {
+		Phase1SettleTimeoutSeconds   int  `yaml:"phase1_settle_timeout_seconds"`
+		Phase2ConvergeTimeoutSeconds int  `yaml:"phase2_converge_timeout_seconds"`
+		KillPeersBeforeRestore       int  `yaml:"kill_peers_before_restore"`
+		StatusIntervalSeconds        int  `yaml:"status_interval_seconds"`
+		VerboseNodes                 bool `yaml:"verbose_nodes"`
+	} `yaml:"phases"`
+}
+
+// LoadScenarioConfig reads a YAML swarm scenario file and applies sensible defaults.
+func LoadScenarioConfig(path string) (*ScenarioConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read scenario config %q: %w", path, err)
+	}
+	var cfg ScenarioConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("parse scenario config %q: %w", path, err)
+	}
+	cfg.ApplyDefaults()
+	return &cfg, nil
+}
+
+// ApplyDefaults fills any unset fields with coherent defaults.
+func (c *ScenarioConfig) ApplyDefaults() {
+	if c.Name == "" {
+		c.Name = "bdr-swarm-scenario"
+	}
+	if c.TrustedPeers <= 0 {
+		c.TrustedPeers = 4
+	}
+	if c.UntrustedPeers < 0 {
+		c.UntrustedPeers = 0
+	}
+	if c.FilesPerClient <= 0 {
+		c.FilesPerClient = 128
+	}
+	if c.FileSizeBytes <= 0 {
+		c.FileSizeBytes = 32 * 1024
+	}
+	if c.ProtocolPrefix == "" {
+		c.ProtocolPrefix = "/bdr-swarmtest/kad/1.0.0"
+	}
+	if c.ErasureCoding.DataShardsN <= 0 {
+		c.ErasureCoding.DataShardsN = 3
+	}
+	if c.ErasureCoding.ParityShardsK < 0 {
+		c.ErasureCoding.ParityShardsK = 2
+	}
+	if c.ErasureCoding.PieceSizeBytes <= 0 {
+		c.ErasureCoding.PieceSizeBytes = 256 * 1024
+	}
+	if c.ErasureCoding.ChallengesPerPiece <= 0 {
+		c.ErasureCoding.ChallengesPerPiece = 8
+	}
+	if c.Adoption.Stages <= 0 {
+		c.Adoption.Stages = server.DefaultAdoptionStages
+	}
+	if c.Adoption.ChallengePieces <= 0 {
+		c.Adoption.ChallengePieces = 1
+	}
+	if c.Adoption.PollIntervalSeconds <= 0 {
+		c.Adoption.PollIntervalSeconds = 2
+	}
+	if c.Workers.OutboundIntervalSeconds <= 0 {
+		c.Workers.OutboundIntervalSeconds = 2
+	}
+	if c.Workers.ChallengeIntervalSeconds <= 0 {
+		c.Workers.ChallengeIntervalSeconds = 2
+	}
+	if c.Workers.DiscoveryIntervalSeconds <= 0 {
+		c.Workers.DiscoveryIntervalSeconds = 5
+	}
+	if c.Workers.RepairIntervalSeconds <= 0 {
+		c.Workers.RepairIntervalSeconds = 15
+	}
+	if c.Phases.Phase1SettleTimeoutSeconds <= 0 {
+		c.Phases.Phase1SettleTimeoutSeconds = 120
+	}
+	if c.Phases.Phase2ConvergeTimeoutSeconds <= 0 {
+		c.Phases.Phase2ConvergeTimeoutSeconds = 600
+	}
+	if c.Phases.StatusIntervalSeconds <= 0 {
+		c.Phases.StatusIntervalSeconds = 5
+	}
+}
+
+// TrustTierRules converts the YAML trust ramp schedule into server.TrustTierRule slices.
+func (c *ScenarioConfig) TrustTierRules() []server.TrustTierRule {
+	if len(c.TrustRamp.Tiers) == 0 {
+		return server.DefaultTrustTiers()
+	}
+	rules := make([]server.TrustTierRule, 0, len(c.TrustRamp.Tiers))
+	for i, tc := range c.TrustRamp.Tiers {
+		rules = append(rules, server.TrustTierRule{
+			Tier:          i,
+			MinAge:        time.Duration(tc.MinAgeSeconds) * time.Second,
+			MinPassStreak: tc.MinPassStreak,
+			MaxPieces:     tc.MaxPieces,
+		})
+	}
+	return rules
+}
+
+// TotalPiecesPerShard returns N + K.
+func (c *ScenarioConfig) TotalPiecesPerShard() int {
+	return c.ErasureCoding.DataShardsN + c.ErasureCoding.ParityShardsK
+}

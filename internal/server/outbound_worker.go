@@ -35,11 +35,15 @@ type QueueJob struct {
 // OutboundWorker periodically scans the queue directory for erasure-coded pieces
 // and uploads them to available peers.
 func (e *Engine) StartOutboundWorker(ctx context.Context) {
-	ticker := time.NewTicker(60 * time.Second)
+	interval := e.OutboundInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	// Mirror sync runs more frequently during bootstrap/testing
-	mirrorTicker := time.NewTicker(60 * time.Second)
+	// Mirror sync runs on the same configurable cadence
+	mirrorTicker := time.NewTicker(interval)
 	defer mirrorTicker.Stop()
 
 	for {
@@ -302,7 +306,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes); err == nil {
 				// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
 				if !job.IsMirrored && c.status == "trusted" {
-					effectiveQuota := EffectivePeerQuotaBytes(c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
+					effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
 					if effectiveQuota < 0 {
 						continue // Quarantined due to repeated cryptographic failures
 					}

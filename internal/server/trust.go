@@ -34,23 +34,37 @@ const (
 	sqliteTimeFormat = "2006-01-02 15:04:05"
 )
 
-// trustTierRequirement defines the sustained tenure and consecutive challenge
-// pass streak required to reach each graduated trust tier.
-type trustTierRequirement struct {
-	tier          int
-	minAge        time.Duration
-	minPassStreak int
-	maxPieces     int64 // 0 means unlimited (subject to peer max_storage_size)
+// TrustTierRule defines the sustained tenure, consecutive challenge pass
+// streak, and maximum piece quota for one tier in the graduated trust ramp.
+type TrustTierRule struct {
+	Tier          int
+	MinAge        time.Duration
+	MinPassStreak int
+	MaxPieces     int64 // 0 means unlimited (subject to peer max_storage_size)
 }
 
-// trustTierSchedule ramps DHT peers gradually from 1 GiB (4 x 256MB) up to full
+// defaultTrustTiers ramps DHT peers gradually from 1 GiB (4 x 256MB) up to full
 // quota over 14 days of sustained Proof-of-Storage honesty.
-var trustTierSchedule = []trustTierRequirement{
-	{tier: 0, minAge: 0, minPassStreak: 0, maxPieces: 4},                    // 1 GiB probationary
-	{tier: 1, minAge: 24 * time.Hour, minPassStreak: 5, maxPieces: 16},      // 4 GiB after 1 day + 5 passes
-	{tier: 2, minAge: 72 * time.Hour, minPassStreak: 20, maxPieces: 64},     // 16 GiB after 3 days + 20 passes
-	{tier: 3, minAge: 7 * 24 * time.Hour, minPassStreak: 60, maxPieces: 256}, // 64 GiB after 7 days + 60 passes
-	{tier: 4, minAge: 14 * 24 * time.Hour, minPassStreak: 150, maxPieces: 0}, // Full/unlimited after 14 days + 150 passes
+var defaultTrustTiers = []TrustTierRule{
+	{Tier: 0, MinAge: 0, MinPassStreak: 0, MaxPieces: 4},                    // 1 GiB probationary
+	{Tier: 1, MinAge: 24 * time.Hour, MinPassStreak: 5, MaxPieces: 16},      // 4 GiB after 1 day + 5 passes
+	{Tier: 2, MinAge: 72 * time.Hour, MinPassStreak: 20, MaxPieces: 64},     // 16 GiB after 3 days + 20 passes
+	{Tier: 3, MinAge: 7 * 24 * time.Hour, MinPassStreak: 60, MaxPieces: 256}, // 64 GiB after 7 days + 60 passes
+	{Tier: 4, MinAge: 14 * 24 * time.Hour, MinPassStreak: 150, MaxPieces: 0}, // Full/unlimited after 14 days + 150 passes
+}
+
+// DefaultTrustTiers returns a copy of the default production 14-day trust ramp.
+func DefaultTrustTiers() []TrustTierRule {
+	out := make([]TrustTierRule, len(defaultTrustTiers))
+	copy(out, defaultTrustTiers)
+	return out
+}
+
+func resolveTrustTiers(rules []TrustTierRule) []TrustTierRule {
+	if len(rules) == 0 {
+		return defaultTrustTiers
+	}
+	return rules
 }
 
 // cryptoRandInt64Range returns a cryptographically uniform integer in [minVal, maxVal].
@@ -93,23 +107,31 @@ func JitteredDuration(base time.Duration) time.Duration {
 }
 
 // NextAdoptionCheckDelay computes a cryptographically randomized delay before
-// the given adoption stage fires, making both intermediate Proof-of-Storage
+// the given adoption stage fires, based on a period in minutes.
+func NextAdoptionCheckDelay(basePeriodMinutes, stage, totalStages int) time.Duration {
+	if basePeriodMinutes <= 0 {
+		return 0
+	}
+	return NextAdoptionCheckDelayDuration(time.Duration(basePeriodMinutes)*time.Minute, stage, totalStages)
+}
+
+// NextAdoptionCheckDelayDuration computes a cryptographically randomized delay
+// before the given adoption stage fires, making both intermediate Proof-of-Storage
 // checks and the final full-retrieval deadline unpredictable to the remote peer.
 //
 // Across DefaultAdoptionStages (3), the total adoption duration spans a random
-// window between 1.0x and 2.2x of basePeriodMinutes:
+// window between 1.0x and 2.2x of basePeriod:
 //   - Stage 0 (first surprise challenge):  [25%, 55%] of basePeriod
 //   - Intermediate stages:                 [35%, 75%] of basePeriod
 //   - Final stage (full piece retrieval):  [40%, 90%] of basePeriod
-func NextAdoptionCheckDelay(basePeriodMinutes, stage, totalStages int) time.Duration {
-	if basePeriodMinutes <= 0 {
+func NextAdoptionCheckDelayDuration(basePeriod time.Duration, stage, totalStages int) time.Duration {
+	if basePeriod <= 0 {
 		return 0
 	}
 	if totalStages <= 0 {
 		totalStages = DefaultAdoptionStages
 	}
 
-	base := time.Duration(basePeriodMinutes) * time.Minute
 	var minPct, maxPct int64
 	switch {
 	case stage <= 0:
@@ -120,15 +142,20 @@ func NextAdoptionCheckDelay(basePeriodMinutes, stage, totalStages int) time.Dura
 		minPct, maxPct = 35, 75
 	}
 
-	minNs := int64(base) * minPct / 100
-	maxNs := int64(base) * maxPct / 100
+	minNs := int64(basePeriod) * minPct / 100
+	maxNs := int64(basePeriod) * maxPct / 100
 	return time.Duration(cryptoRandInt64Range(minNs, maxNs))
 }
 
-// EvaluateTrustTier computes the highest graduated trust tier earned by a peer
-// based on how long it has been trusted and its consecutive Proof-of-Storage
-// pass streak.
+// EvaluateTrustTier computes the highest graduated trust tier earned using the
+// default production schedule.
 func EvaluateTrustTier(trustedSince time.Time, passStreak int, now time.Time) int {
+	return EvaluateTrustTierWithRules(defaultTrustTiers, trustedSince, passStreak, now)
+}
+
+// EvaluateTrustTierWithRules computes the highest graduated trust tier earned
+// using the supplied tier schedule.
+func EvaluateTrustTierWithRules(rules []TrustTierRule, trustedSince time.Time, passStreak int, now time.Time) int {
 	if trustedSince.IsZero() || passStreak < 0 {
 		return 0
 	}
@@ -137,28 +164,39 @@ func EvaluateTrustTier(trustedSince time.Time, passStreak int, now time.Time) in
 		age = 0
 	}
 
+	tiers := resolveTrustTiers(rules)
 	earned := 0
-	for _, req := range trustTierSchedule {
-		if age >= req.minAge && passStreak >= req.minPassStreak {
-			earned = req.tier
+	for i, req := range tiers {
+		tierNum := req.Tier
+		if tierNum == 0 && i > 0 {
+			tierNum = i
+		}
+		if age >= req.MinAge && passStreak >= req.MinPassStreak {
+			earned = tierNum
 		}
 	}
 	return earned
 }
 
-// TrustTierQuotaBytes returns the byte cap for a given graduated trust tier
-// (0 means unlimited, -1 means quarantined / blocked from new outbound pieces).
+// TrustTierQuotaBytes returns the byte cap for a tier under the default schedule.
 func TrustTierQuotaBytes(tier int, pieceSize int64) int64 {
+	return TrustTierQuotaBytesWithRules(defaultTrustTiers, tier, pieceSize)
+}
+
+// TrustTierQuotaBytesWithRules returns the byte cap for a given graduated trust
+// tier under the supplied tier schedule (0 = unlimited, -1 = quarantined).
+func TrustTierQuotaBytesWithRules(rules []TrustTierRule, tier int, pieceSize int64) int64 {
 	if tier < 0 {
 		return -1
 	}
 	if pieceSize <= 0 {
 		pieceSize = 256 * 1024 * 1024
 	}
-	if tier >= len(trustTierSchedule) {
+	tiers := resolveTrustTiers(rules)
+	if tier >= len(tiers) {
 		return 0 // Veteran tier: unlimited
 	}
-	maxPieces := trustTierSchedule[tier].maxPieces
+	maxPieces := tiers[tier].MaxPieces
 	if maxPieces <= 0 {
 		return 0
 	}
@@ -166,7 +204,13 @@ func TrustTierQuotaBytes(tier int, pieceSize int64) int64 {
 }
 
 // EffectivePeerQuotaBytes computes the effective outbound byte quota for a
-// trusted peer.
+// trusted peer using the default trust schedule.
+func EffectivePeerQuotaBytes(isManual bool, source string, trustTier int, maxStorageGB int64, pieceSize int64) int64 {
+	return EffectivePeerQuotaBytesWithRules(defaultTrustTiers, isManual, source, trustTier, maxStorageGB, pieceSize)
+}
+
+// EffectivePeerQuotaBytesWithRules computes the effective outbound byte quota
+// for a trusted peer using the supplied trust tier schedule.
 //   - Manually configured peers (isManual == true or source != "dht") are
 //     governed solely by maxStorageGB (0 = unlimited).
 //   - DHT-adopted peers are subject to the graduated trust ramp, taking the
@@ -176,7 +220,7 @@ func TrustTierQuotaBytes(tier int, pieceSize int64) int64 {
 //   - > 0 : maximum outbound bytes allowed
 //   - == 0: unlimited
 //   - < 0 : quarantined (do not assign new outbound pieces)
-func EffectivePeerQuotaBytes(isManual bool, source string, trustTier int, maxStorageGB int64, pieceSize int64) int64 {
+func EffectivePeerQuotaBytesWithRules(rules []TrustTierRule, isManual bool, source string, trustTier int, maxStorageGB int64, pieceSize int64) int64 {
 	var configuredBytes int64
 	if maxStorageGB > 0 {
 		configuredBytes = maxStorageGB * 1024 * 1024 * 1024
@@ -186,7 +230,7 @@ func EffectivePeerQuotaBytes(isManual bool, source string, trustTier int, maxSto
 		return configuredBytes
 	}
 
-	tierCap := TrustTierQuotaBytes(trustTier, pieceSize)
+	tierCap := TrustTierQuotaBytesWithRules(rules, trustTier, pieceSize)
 	if tierCap < 0 {
 		return -1
 	}
@@ -247,7 +291,7 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 		passStreak++
 		newTier := trustTier
 		if isDHTPeer && trustTier >= 0 {
-			evaluated := EvaluateTrustTier(since, passStreak, now.UTC())
+			evaluated := EvaluateTrustTierWithRules(e.TrustTiers, since, passStreak, now.UTC())
 			if evaluated > newTier {
 				newTier = evaluated
 				log.Printf("TrustRamp: Peer %d promoted to trust_tier=%d (streak=%d)", peerID, newTier, passStreak)

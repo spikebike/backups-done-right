@@ -231,7 +231,7 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 
 	// Status was already set to 'testing' by MaybeStartAdoption, no need to set it again.
 
-	pieceSize := int64(256 * 1024 * 1024) // 256MB adoption test pieces
+	pieceSize := e.PieceSize()
 
 	// Clear any leftover adoption challenges from prior attempts
 	_, _ = e.DB.ExecContext(ctx, "DELETE FROM adoption_challenges WHERE peer_id = ?", peerID)
@@ -327,7 +327,11 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 		}
 	}
 
-	firstDelay := NextAdoptionCheckDelay(e.AdoptionPeriodMinutes, 0, DefaultAdoptionStages)
+	totalStages := e.AdoptionStages
+	if totalStages <= 0 {
+		totalStages = DefaultAdoptionStages
+	}
+	firstDelay := NextAdoptionCheckDelayDuration(e.EffectiveAdoptionPeriod(), 0, totalStages)
 	nextCheckAt := formatSQLiteTime(time.Now().UTC().Add(firstDelay))
 	_, _ = e.DB.ExecContext(ctx, `
 		UPDATE peers
@@ -336,10 +340,10 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 		    adoption_total_stages = ?,
 		    adoption_next_check_at = ?
 		WHERE id = ?
-	`, DefaultAdoptionStages, nextCheckAt, peerID)
+	`, totalStages, nextCheckAt, peerID)
 
 	if e.Verbose {
-		log.Printf("Adoption: Peer %d scheduled for %d-stage randomized verification (stage 0 check in %s)", peerID, DefaultAdoptionStages, firstDelay.Round(time.Second))
+		log.Printf("Adoption: Peer %d scheduled for %d-stage randomized verification (stage 0 check in %s)", peerID, totalStages, firstDelay.Round(time.Second))
 	}
 
 	return nil

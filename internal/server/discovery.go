@@ -101,12 +101,16 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 	// 4. Periodically Advertise ourselves, find others, and log hourly swarm estimates
 	go func() {
 		defer kademliaDHT.Close()
-		// Wait 30s initially to warm up the DHT routing table
-		// before we try to announce ourselves.
+		// Wait briefly to warm up the DHT routing table before announcing ourselves
+		// (30s in production, capped to DiscoveryInterval for accelerated tests).
+		warmup := 30 * time.Second
+		if e.DiscoveryInterval > 0 && e.DiscoveryInterval < warmup {
+			warmup = e.DiscoveryInterval
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(30 * time.Second):
+		case <-time.After(warmup):
 		}
 
 		var lastEstimateLog time.Time
@@ -178,10 +182,14 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 			// 5. Retry known peers from database (manually added or previous acquaintances)
 			e.retryKnownPeers(ctx)
 
+			discInterval := e.DiscoveryInterval
+			if discInterval <= 0 {
+				discInterval = 15 * time.Minute
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(15 * time.Minute):
+			case <-time.After(discInterval):
 				// Re-discovery cycle
 			}
 		}

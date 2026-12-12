@@ -329,7 +329,10 @@ func (a *peerNodeAdapter) Announce(ctx context.Context, call rpc.PeerNode_announ
 	args := call.Args()
 	addr, _ := args.ListenAddress()
 	contact, _ := args.ContactInfo()
-	peerID, err := a.engine.AnnouncePeer(ctx, a.clientPubKey, addr, contact, "manual")
+	// Incoming unsolicited peers default to source="dht" (is_manual=0) so they
+	// undergo adoption and the graduated trust ramp; ON CONFLICT preserves
+	// existing is_manual=1 / source="manual" for user-added peers.
+	peerID, err := a.engine.AnnouncePeer(ctx, a.clientPubKey, addr, contact, "dht")
 	if err == nil && peerID > 0 {
 		callback := args.Callback()
 		if callback.IsValid() {

@@ -9,8 +9,11 @@ import (
 
 // StartRepairWorker periodically checks the health of the swarm and restores redundancy.
 func (e *Engine) StartRepairWorker(ctx context.Context) {
-	// Repair check every 15 minutes
-	ticker := time.NewTicker(15 * time.Minute)
+	interval := e.RepairInterval
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {

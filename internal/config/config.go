@@ -54,6 +54,13 @@ type PeerConfig struct {
 	StorageLimitGB int    `yaml:"storage_limit_gb"`
 }
 
+// TrustTierConfig defines one configurable tier in the graduated trust ramp.
+type TrustTierConfig struct {
+	MinAgeSeconds int   `yaml:"min_age_seconds"` // Minimum seconds since trusted_since
+	MinPassStreak int   `yaml:"min_pass_streak"` // Minimum consecutive Proof-of-Storage passes
+	MaxPieces     int64 `yaml:"max_pieces"`      // Maximum outbound pieces allowed (0 = unlimited)
+}
+
 // S3Config holds configuration for the S3-compatible BlobStore.
 type S3Config struct {
 	Enabled   bool   `yaml:"enabled"`
@@ -81,10 +88,11 @@ type ServerConfig struct {
 	} `yaml:"network"`
 
 	ErasureCoding struct {
-		DataShardsN        int `yaml:"data_shards_n"`
-		ParityShardsK      int `yaml:"parity_shards_k"`
-		TargetPieceSizeMB  int `yaml:"target_piece_size_mb"`
-		ChallengesPerPiece int `yaml:"challenges_per_piece"`
+		DataShardsN          int   `yaml:"data_shards_n"`
+		ParityShardsK        int   `yaml:"parity_shards_k"`
+		TargetPieceSizeMB    int   `yaml:"target_piece_size_mb"`
+		TargetPieceSizeBytes int64 `yaml:"target_piece_size_bytes"` // Optional exact byte override (e.g. for sub-MB test pieces)
+		ChallengesPerPiece   int   `yaml:"challenges_per_piece"`
 	} `yaml:"erasure_coding"`
 
 	Storage struct {
@@ -113,10 +121,24 @@ type ServerConfig struct {
 	} `yaml:"discovery"`
 
 	Adoption struct {
-		Enabled           bool `yaml:"enabled"`
-		TestPeriodMinutes int  `yaml:"test_period_minutes"`
-		ChallengePieces   int  `yaml:"challenge_pieces"`
+		Enabled             bool `yaml:"enabled"`
+		TestPeriodMinutes   int  `yaml:"test_period_minutes"`
+		TestPeriodSeconds   int  `yaml:"test_period_seconds"`   // Optional seconds override for accelerated testing
+		Stages              int  `yaml:"stages"`                // Number of randomized verification stages (default 3)
+		ChallengePieces     int  `yaml:"challenge_pieces"`
+		PollIntervalSeconds int  `yaml:"poll_interval_seconds"` // Adoption worker poll interval (default 60s)
 	} `yaml:"adoption"`
+
+	Workers struct {
+		OutboundIntervalSeconds  int `yaml:"outbound_interval_seconds"`  // Default 60s
+		ChallengeIntervalSeconds int `yaml:"challenge_interval_seconds"` // Default 60s (jittered ±50%)
+		DiscoveryIntervalSeconds int `yaml:"discovery_interval_seconds"` // Default 900s (15m)
+		RepairIntervalSeconds    int `yaml:"repair_interval_seconds"`    // Default 900s (15m)
+	} `yaml:"workers"`
+
+	TrustRamp struct {
+		Tiers []TrustTierConfig `yaml:"tiers"` // Optional custom graduated trust ramp tiers (empty = production 14-day schedule)
+	} `yaml:"trust_ramp"`
 
 	AllowedClients []string     `yaml:"allowed_clients"`
 	Peers          []PeerConfig `yaml:"peers"`

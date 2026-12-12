@@ -60,10 +60,19 @@ type Engine struct {
 	ContactInfo                string
 	StandaloneMode             bool
 	ConfigPath                 string
-	// Automatic Adoption
+	// Automatic Adoption & Graduated Trust
 	AdoptionEnabled         bool
 	AdoptionPeriodMinutes   int
+	AdoptionPeriod          time.Duration // Overrides AdoptionPeriodMinutes when > 0
+	AdoptionStages          int
 	AdoptionChallengePieces int
+	AdoptionPollInterval    time.Duration
+	TrustTiers              []TrustTierRule
+	// Worker Intervals
+	OutboundInterval  time.Duration
+	ChallengeInterval time.Duration
+	DiscoveryInterval time.Duration
+	RepairInterval    time.Duration
 	// Bandwidth Throttling
 	UploadLimiter   *rate.Limiter
 	DownloadLimiter *rate.Limiter
@@ -125,12 +134,20 @@ type EngineConfig struct {
 	ContactInfo                string
 	MaxConcurrentStreams       int
 	StandaloneMode             bool
-	AdoptionEnabled            bool
-	AdoptionPeriodMinutes      int
-	AdoptionChallengePieces    int
-	BootstrapPeers             []string
-	DHTProtocolPrefix          string
-	RequireSubnetDiversity     bool
+	AdoptionEnabled         bool
+	AdoptionPeriodMinutes   int
+	AdoptionPeriod          time.Duration // Overrides AdoptionPeriodMinutes when > 0
+	AdoptionStages          int
+	AdoptionChallengePieces int
+	AdoptionPollInterval    time.Duration
+	TrustTiers              []TrustTierRule
+	OutboundInterval        time.Duration
+	ChallengeInterval       time.Duration
+	DiscoveryInterval       time.Duration
+	RepairInterval          time.Duration
+	BootstrapPeers          []string
+	DHTProtocolPrefix       string
+	RequireSubnetDiversity  bool
 }
 
 // NewEngine creates a new server Engine from the provided configuration.
@@ -207,6 +224,39 @@ func NewEngine(cfg EngineConfig) *Engine {
 	spoolBlobStore := NewLocalBlobStore(spoolDir)
 	blobStore := NewLayeredBlobStore(primaryBlobStore, spoolBlobStore)
 
+	adoptionPeriod := cfg.AdoptionPeriod
+	if adoptionPeriod <= 0 && cfg.AdoptionPeriodMinutes > 0 {
+		adoptionPeriod = time.Duration(cfg.AdoptionPeriodMinutes) * time.Minute
+	}
+	adoptionStages := cfg.AdoptionStages
+	if adoptionStages <= 0 {
+		adoptionStages = DefaultAdoptionStages
+	}
+	adoptionPoll := cfg.AdoptionPollInterval
+	if adoptionPoll <= 0 {
+		adoptionPoll = time.Minute
+	}
+	outboundInterval := cfg.OutboundInterval
+	if outboundInterval <= 0 {
+		outboundInterval = 60 * time.Second
+	}
+	challengeInterval := cfg.ChallengeInterval
+	if challengeInterval <= 0 {
+		challengeInterval = time.Minute
+	}
+	discoveryInterval := cfg.DiscoveryInterval
+	if discoveryInterval <= 0 {
+		discoveryInterval = 15 * time.Minute
+	}
+	repairInterval := cfg.RepairInterval
+	if repairInterval <= 0 {
+		repairInterval = 15 * time.Minute
+	}
+	trustTiers := cfg.TrustTiers
+	if len(trustTiers) == 0 {
+		trustTiers = DefaultTrustTiers()
+	}
+
 	return &Engine{
 		DB:                         cfg.DB,
 		SQLitePath:                 cfg.SQLitePath,
@@ -246,7 +296,15 @@ func NewEngine(cfg EngineConfig) *Engine {
 		ConfigPath:                 cfg.ConfigPath,
 		AdoptionEnabled:            cfg.AdoptionEnabled,
 		AdoptionPeriodMinutes:      cfg.AdoptionPeriodMinutes,
+		AdoptionPeriod:             adoptionPeriod,
+		AdoptionStages:             adoptionStages,
 		AdoptionChallengePieces:    cfg.AdoptionChallengePieces,
+		AdoptionPollInterval:       adoptionPoll,
+		TrustTiers:                 trustTiers,
+		OutboundInterval:           outboundInterval,
+		ChallengeInterval:          challengeInterval,
+		DiscoveryInterval:          discoveryInterval,
+		RepairInterval:             repairInterval,
 		BootstrapPeers:             cfg.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.DHTProtocolPrefix,
 		RequireSubnetDiversity:     cfg.RequireSubnetDiversity,
@@ -258,6 +316,26 @@ func NewEngine(cfg EngineConfig) *Engine {
 			},
 		},
 	}
+}
+
+// PieceSize returns the per-piece byte size (ShardSize / DataShards), falling
+// back to 256 MiB if unset.
+func (e *Engine) PieceSize() int64 {
+	if e.ShardSize > 0 && e.DataShards > 0 {
+		return e.ShardSize / int64(e.DataShards)
+	}
+	return 256 * 1024 * 1024
+}
+
+// EffectiveAdoptionPeriod returns the configured adoption test baseline duration.
+func (e *Engine) EffectiveAdoptionPeriod() time.Duration {
+	if e.AdoptionPeriod > 0 {
+		return e.AdoptionPeriod
+	}
+	if e.AdoptionPeriodMinutes > 0 {
+		return time.Duration(e.AdoptionPeriodMinutes) * time.Minute
+	}
+	return 0
 }
 
 // Wait blocks until all background tasks (like encoding) are finished.
@@ -877,32 +955,55 @@ func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData,
 			continue
 		}
 
-		var fullData []byte
-		foundLocations := false
+		type blobLoc struct {
+			shardID    int64
+			pieceIndex int64
+			offset     int64
+			length     int64
+		}
+		var locs []blobLoc
 		for rows.Next() {
-			var shardID, pieceIndex, offset, length int64
-			if err := rows.Scan(&shardID, &pieceIndex, &offset, &length); err != nil {
-				continue
+			var loc blobLoc
+			if err := rows.Scan(&loc.shardID, &loc.pieceIndex, &loc.offset, &loc.length); err == nil {
+				locs = append(locs, loc)
 			}
-			foundLocations = true
-
-			shardPath := fmt.Sprintf("shard_%d_piece_%d", shardID, pieceIndex)
-			f, err := e.BlobStore.GetRange(ctx, shardPath, offset, length)
-			if err != nil {
-				log.Printf("GetItems error: failed to open shard piece %d for shard %d: %v", pieceIndex, shardID, err)
-				break
-			}
-			data, err := io.ReadAll(f)
-			f.Close()
-			if err != nil {
-				log.Printf("GetItems error: failed to read from shard piece %d for shard %d: %v", pieceIndex, shardID, err)
-				break
-			}
-			fullData = append(fullData, data...)
 		}
 		rows.Close()
 
-		if !foundLocations {
+		var fullData []byte
+		readFailed := false
+		if len(locs) > 0 {
+			for _, loc := range locs {
+				shardPath := fmt.Sprintf("shard_%d_piece_%d", loc.shardID, loc.pieceIndex)
+				f, err := e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
+				if err != nil {
+					// Local shard copy may have been purged (keep_local_copy=false); reconstruct from swarm peers.
+					if reconErr := e.EnsureShardLocal(ctx, loc.shardID); reconErr != nil {
+						log.Printf("GetItems: failed to reconstruct shard %d for blob %s: %v", loc.shardID, h[:min(12, len(h))], reconErr)
+						readFailed = true
+						break
+					}
+					f, err = e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
+					if err != nil {
+						log.Printf("GetItems error: failed to open reconstructed shard piece %d for shard %d: %v", loc.pieceIndex, loc.shardID, err)
+						readFailed = true
+						break
+					}
+				}
+				data, err := io.ReadAll(f)
+				f.Close()
+				if err != nil || int64(len(data)) != loc.length {
+					log.Printf("GetItems error: short/failed read from shard piece %d for shard %d (got %d, want %d): %v", loc.pieceIndex, loc.shardID, len(data), loc.length, err)
+					readFailed = true
+					break
+				}
+				fullData = append(fullData, data...)
+			}
+			if readFailed {
+				missing = append(missing, h)
+				continue
+			}
+		} else {
 			// Fallback to direct file if no locations (legacy or standalone)
 			var err error
 			f, err := e.BlobStore.Get(ctx, h)

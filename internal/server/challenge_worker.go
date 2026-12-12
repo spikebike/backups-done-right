@@ -17,7 +17,11 @@ import (
 // the data they accepted, using a cryptographically jittered interval (30s–90s)
 // so remote nodes cannot predict challenge timing.
 func (e *Engine) StartChallengeWorker(ctx context.Context) {
-	timer := time.NewTimer(JitteredDuration(1 * time.Minute))
+	baseInterval := e.ChallengeInterval
+	if baseInterval <= 0 {
+		baseInterval = time.Minute
+	}
+	timer := time.NewTimer(JitteredDuration(baseInterval))
 	defer timer.Stop()
 
 	for {
@@ -26,7 +30,7 @@ func (e *Engine) StartChallengeWorker(ctx context.Context) {
 			return
 		case <-timer.C:
 			e.runChallengeCycle(ctx)
-			timer.Reset(JitteredDuration(1 * time.Minute))
+			timer.Reset(JitteredDuration(baseInterval))
 		}
 	}
 }
@@ -57,8 +61,11 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 	// 1. Replenish the pool if we have local copies of shards
 	e.replenishPool(ctx)
 
-	// 2. Pick exactly ONE random challenge from the entire pool of uploaded pieces.
-	query := `
+	// 2. Pick ONE random challenge from the pool of uploaded pieces.
+	// On half of cycles, prioritize DHT-adopted peers still climbing the
+	// graduated trust ramp so newcomers are verified aggressively while
+	// probationary (falling back to all peers if none are ramping).
+	baseQuery := `
 		SELECT pc.id, pc.shard_id, pc.piece_index, pc.peer_id, pc.offset, pc.expected_data, pc.piece_hash,
 		       p.ip_address, p.public_key
 		FROM piece_challenges pc
@@ -66,13 +73,25 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 		JOIN peers p ON pc.peer_id = p.id
 		WHERE op.status = 'uploaded'
 		  AND p.status != 'blocked'
-		ORDER BY RANDOM()
-		LIMIT 1
 	`
 
 	var ch pendingChallenge
-	err := e.DB.QueryRowContext(ctx, query).Scan(&ch.challengeID, &ch.shardID, &ch.pieceIndex, &ch.peerID,
-		&ch.offset, &ch.expectedData, &ch.hashHex, &ch.peerAddr, &ch.peerPubKeyHex)
+	var err error = sql.ErrNoRows
+	if cryptoRandIntn(2) == 0 {
+		probQuery := baseQuery + `
+		  AND p.source = 'dht' AND p.is_manual = 0 AND p.trust_tier >= 0 AND p.trust_tier < ?
+		ORDER BY RANDOM()
+		LIMIT 1
+		`
+		err = e.DB.QueryRowContext(ctx, probQuery, TrustTierMax).Scan(
+			&ch.challengeID, &ch.shardID, &ch.pieceIndex, &ch.peerID,
+			&ch.offset, &ch.expectedData, &ch.hashHex, &ch.peerAddr, &ch.peerPubKeyHex)
+	}
+	if err == sql.ErrNoRows {
+		err = e.DB.QueryRowContext(ctx, baseQuery+" ORDER BY RANDOM() LIMIT 1").Scan(
+			&ch.challengeID, &ch.shardID, &ch.pieceIndex, &ch.peerID,
+			&ch.offset, &ch.expectedData, &ch.hashHex, &ch.peerAddr, &ch.peerPubKeyHex)
+	}
 
 	if err == sql.ErrNoRows {
 		if e.Verbose {

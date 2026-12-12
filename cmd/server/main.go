@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
@@ -178,12 +179,14 @@ func main() {
 		parityShards = 4
 	}
 
-	pieceSizeMB := cfg.ErasureCoding.TargetPieceSizeMB
-	if pieceSizeMB <= 0 {
-		pieceSizeMB = 256
+	pieceSize := cfg.ErasureCoding.TargetPieceSizeBytes
+	if pieceSize <= 0 {
+		pieceSizeMB := cfg.ErasureCoding.TargetPieceSizeMB
+		if pieceSizeMB <= 0 {
+			pieceSizeMB = 256
+		}
+		pieceSize = int64(pieceSizeMB) * 1024 * 1024 // e.g., 256MB per distributed piece
 	}
-
-	pieceSize := int64(pieceSizeMB) * 1024 * 1024 // e.g., 256MB per distributed piece
 	shardSize := int64(dataShards) * pieceSize
 
 	challengesPerPiece := cfg.ErasureCoding.ChallengesPerPiece
@@ -277,6 +280,22 @@ func main() {
 	// 2. Identity: Canonical public key hex for the RPC handler
 	myPubKeyHex := id.PubKeyHex
 
+	var adoptionPeriod time.Duration
+	if cfg.Adoption.TestPeriodSeconds > 0 {
+		adoptionPeriod = time.Duration(cfg.Adoption.TestPeriodSeconds) * time.Second
+	} else if cfg.Adoption.TestPeriodMinutes > 0 {
+		adoptionPeriod = time.Duration(cfg.Adoption.TestPeriodMinutes) * time.Minute
+	}
+	var customTrustTiers []server.TrustTierRule
+	for i, tc := range cfg.TrustRamp.Tiers {
+		customTrustTiers = append(customTrustTiers, server.TrustTierRule{
+			Tier:          i,
+			MinAge:        time.Duration(tc.MinAgeSeconds) * time.Second,
+			MinPassStreak: tc.MinPassStreak,
+			MaxPieces:     tc.MaxPieces,
+		})
+	}
+
 	engine := server.NewEngine(server.EngineConfig{
 		DB:                         db,
 		ConfigPath:                 *configPath,
@@ -315,7 +334,15 @@ func main() {
 		StandaloneMode:             cfg.Network.StandaloneMode,
 		AdoptionEnabled:            cfg.Adoption.Enabled,
 		AdoptionPeriodMinutes:      cfg.Adoption.TestPeriodMinutes,
+		AdoptionPeriod:             adoptionPeriod,
+		AdoptionStages:             cfg.Adoption.Stages,
 		AdoptionChallengePieces:    cfg.Adoption.ChallengePieces,
+		AdoptionPollInterval:       time.Duration(cfg.Adoption.PollIntervalSeconds) * time.Second,
+		TrustTiers:                 customTrustTiers,
+		OutboundInterval:           time.Duration(cfg.Workers.OutboundIntervalSeconds) * time.Second,
+		ChallengeInterval:          time.Duration(cfg.Workers.ChallengeIntervalSeconds) * time.Second,
+		DiscoveryInterval:          time.Duration(cfg.Workers.DiscoveryIntervalSeconds) * time.Second,
+		RepairInterval:             time.Duration(cfg.Workers.RepairIntervalSeconds) * time.Second,
 		BootstrapPeers:             cfg.Discovery.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.Discovery.ProtocolPrefix,
 		RequireSubnetDiversity:     cfg.Network.RequireSubnetDiversity,

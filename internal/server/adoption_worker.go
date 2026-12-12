@@ -21,7 +21,11 @@ func (e *Engine) StartAdoptionWorker(ctx context.Context) {
 		log.Println("AdoptionWorker: Starting...")
 	}
 
-	ticker := time.NewTicker(time.Minute)
+	pollInterval := e.AdoptionPollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Minute
+	}
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -89,7 +93,7 @@ func (e *Engine) runAdoptionCycle(ctx context.Context) {
 
 			if hasChallenge {
 				nextStage := t.stage + 1
-				nextDelay := NextAdoptionCheckDelay(e.AdoptionPeriodMinutes, nextStage, t.totalStages)
+				nextDelay := NextAdoptionCheckDelayDuration(e.EffectiveAdoptionPeriod(), nextStage, t.totalStages)
 				nextCheckAt := formatSQLiteTime(time.Now().UTC().Add(nextDelay))
 				_, _ = e.DB.ExecContext(ctx,
 					"UPDATE peers SET adoption_stage = ?, adoption_next_check_at = ? WHERE id = ?",
