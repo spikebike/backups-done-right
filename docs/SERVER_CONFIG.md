@@ -4,8 +4,9 @@
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `mnemonic` | string | Mandatory. The 24-word recovery phrase that deterministically derives the server's ECDSA P-384 + ML-DSA-87 hybrid identity and 256-bit `MasterKey`. |
-| `admin_public_key` | string | Optional. The Hex ECDSA P-384 public key of the client authorized to manage the server. |
+| `admin_public_key` | string | Recommended. Hex ECDSA P-384 public key of the client authorized to run management RPCs (`addpeer`, `updatepeer`, `listpeers`, `addclient`, `updateclient`, `listclients`, `status`). Fails closed: if omitted, all management RPCs are rejected. |
 | `admin_pq_public_key` | string | Optional. The 64-char hex ML-DSA-87 fingerprint pinned for the admin client (get it via `client identity`). |
+| `allowed_clients` | []string | Optional. List of client ECDSA P-384 public keys (hex) automatically pre-authorized as `trusted` on server startup with unlimited quota (`0`, bounded only by `storage.max_storage_gb`). |
 | `contact_info` | string | Optional. Contact details for the server operator (email, social, etc.) |
 
 ## network
@@ -39,7 +40,7 @@
 | `keep_deleted_minutes` | int | 43200 | Minutes to retain blobs after client deletes them before garbage collection (default 30 days) |
 | `waste_threshold` | float64 | 0.5 | Percentage (0.0 to 1.0) of deleted bytes in a shard required to trigger GC repacking |
 | `gc_interval_minutes` | int | 720 | How often to run the background GC worker (default 12 hours) |
-| `self_backup_interval_minutes` | int | 1440 | How often to backup the server's own database to the swarm (default 24 hours) |
+| `self_backup_interval_minutes` | int | 60 | How often to backup the server's own database to the swarm (default 60 minutes / 1 hour) |
 | `peer_grace_period_hours` | int | 12 | Hours an offline peer is spared trust-tier demotion during reboots or hardware repair (`peer_grace_period_seconds` overrides in seconds for testing) |
 | `peer_eviction_hours` | int | 24 | Hours an unreachable peer stays offline before `RepairWorker` marks its pieces `'lost'` and re-replicates them (`peer_eviction_seconds` overrides in seconds for testing) |
 | `untrusted_peer_upload_limit_mb` | int | 1024 | Max MB an untrusted peer may store. Set to 0 to reject all untrusted peers |
@@ -145,7 +146,7 @@ storage:
   keep_deleted_minutes: 60
   waste_threshold: 0.3
   gc_interval_minutes: 360
-  self_backup_interval_minutes: 1440
+  self_backup_interval_minutes: 60
   untrusted_peer_upload_limit_mb: 1024
   
   s3:

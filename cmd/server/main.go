@@ -375,6 +375,11 @@ func main() {
 	// Reconcile hosted_shards against local BlobStore (cleans up wiped peer pieces after DB recovery).
 	engine.ReconcileHostedShards(context.Background())
 
+	// Sync pre-authorized allowed_clients from server.yaml into SQLite.
+	if err := engine.SyncAllowedClients(context.Background(), cfg.AllowedClients); err != nil {
+		log.Printf("Warning: Failed to sync allowed_clients: %v", err)
+	}
+
 	peerHandler := server.NewRPCHandler(engine, myPubKeyHex)
 	// Create a bootstrap client from the handler that satisfies both interfaces
 	engine.LocalPeerNode = internalrpc.PeerNode(capnp.NewClient(peerHandler.NewServer()))

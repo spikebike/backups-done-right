@@ -329,3 +329,86 @@ func GetFileVersionHistory(db *sql.DB, ctx context.Context, fileID int64) ([]Ver
 	}
 	return history, nil
 }
+
+// BackedUpFileEntry represents one file snapshot returned by `client ls`.
+type BackedUpFileEntry struct {
+	FullPath     string
+	BackupID     int64
+	Size         int64
+	Mtime        int64
+	Deleted      bool
+	VersionCount int
+}
+
+// ListBackedUpFiles lists files present in the client SQLite manifest, filtered
+// optionally by pathPrefix and point-in-time targetBackupID (0 = latest).
+func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targetBackupID int64, includeDeleted bool) ([]BackedUpFileEntry, error) {
+	var query string
+	var args []any
+
+	if targetBackupID > 0 {
+		query = `
+			SELECT d.full_path, f.filename, v.backup_id, v.size, v.mtime, f.deleted,
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.backup_id <= ?) AS ver_cnt
+			FROM files f
+			JOIN directories d ON f.dir_id = d.id
+			JOIN file_versions v ON v.id = (
+				SELECT v2.id FROM file_versions v2
+				WHERE v2.file_id = f.id AND v2.backup_id <= ?
+				ORDER BY v2.id DESC
+				LIMIT 1
+			)
+			WHERE 1=1
+		`
+		args = append(args, targetBackupID, targetBackupID)
+	} else {
+		query = `
+			SELECT d.full_path, f.filename, v.backup_id, v.size, v.mtime, f.deleted,
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id) AS ver_cnt
+			FROM files f
+			JOIN directories d ON f.dir_id = d.id
+			JOIN file_versions v ON v.id = (
+				SELECT v2.id FROM file_versions v2
+				WHERE v2.file_id = f.id
+				ORDER BY v2.id DESC
+				LIMIT 1
+			)
+			WHERE 1=1
+		`
+		if !includeDeleted {
+			query += " AND f.deleted = 0"
+		}
+	}
+
+	if pathPrefix != "" {
+		query += " AND (d.full_path LIKE ? OR (d.full_path || '/' || f.filename) LIKE ?)"
+		likePat := "%" + pathPrefix + "%"
+		args = append(args, likePat, likePat)
+	}
+
+	query += " ORDER BY d.full_path ASC, f.filename ASC"
+
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var entries []BackedUpFileEntry
+	for rows.Next() {
+		var dPath, fName string
+		var e BackedUpFileEntry
+		var delInt int
+		if err := rows.Scan(&dPath, &fName, &e.BackupID, &e.Size, &e.Mtime, &delInt, &e.VersionCount); err != nil {
+			return nil, err
+		}
+		e.Deleted = delInt != 0
+		if dPath == "/" {
+			e.FullPath = "/" + fName
+		} else {
+			e.FullPath = dPath + "/" + fName
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}

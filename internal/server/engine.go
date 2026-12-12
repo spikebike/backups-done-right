@@ -184,7 +184,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.GCIntervalMinutes = 720 // 12 hours
 	}
 	if cfg.SelfBackupIntervalMinutes <= 0 {
-		cfg.SelfBackupIntervalMinutes = 1440 // 24 hours
+		cfg.SelfBackupIntervalMinutes = 60 // 1 hour
 	}
 	if cfg.PeerEvictionHours <= 0 {
 		cfg.PeerEvictionHours = 24 // 24 hours default
@@ -566,10 +566,12 @@ func (e *Engine) AuthorizeAndCheckQuota(ctx context.Context, pubKeyHex string, i
 	}
 
 	if status != "trusted" {
-		return fmt.Errorf("client %s is not trusted (status: %s)", pubKeyHex[:16], status)
+		return fmt.Errorf("client %s is not trusted (status: %s)", pubKeyHex[:min(16, len(pubKeyHex))], status)
 	}
 
-	if current+incomingBytes > quota {
+	// quota == 0 means unlimited (consistent with peers.max_storage_size);
+	// global server storage limits are still enforced separately.
+	if quota > 0 && current+incomingBytes > quota {
 		return fmt.Errorf("client quota exceeded: %d/%d MB", (current+incomingBytes)/(1024*1024), quota/(1024*1024))
 	}
 

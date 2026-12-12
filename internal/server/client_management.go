@@ -4,16 +4,50 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 )
+
+// RequireAdmin enforces fail-closed admin authorization. If admin_public_key is
+// not configured on the server, all admin RPCs are rejected.
+func (e *Engine) RequireAdmin(callerPubKey string) error {
+	if e.AdminPublicKey == "" {
+		return fmt.Errorf("unauthorized: admin_public_key is not configured on server")
+	}
+	if callerPubKey != e.AdminPublicKey {
+		return fmt.Errorf("unauthorized: admin privileges required")
+	}
+	return nil
+}
+
+// SyncAllowedClients registers every public key listed under allowed_clients in
+// server.yaml as a trusted client (defaulting to unlimited quota 0, while
+// preserving any explicitly configured max_storage_size).
+func (e *Engine) SyncAllowedClients(ctx context.Context, allowedKeys []string) error {
+	for _, raw := range allowedKeys {
+		pk := strings.TrimSpace(raw)
+		if pk == "" {
+			continue
+		}
+		_, err := e.DB.ExecContext(ctx, `
+			INSERT INTO clients (public_key, status, max_storage_size)
+			VALUES (?, 'trusted', 0)
+			ON CONFLICT(public_key) DO UPDATE SET
+				status = 'trusted'
+		`, pk)
+		if err != nil {
+			return fmt.Errorf("failed to sync allowed client %s: %w", pk[:min(16, len(pk))], err)
+		}
+	}
+	return nil
+}
 
 // AuthorizeClient registers a client connection and returns its status and quota.
 func (e *Engine) AuthorizeClient(ctx context.Context, pubKeyHex string) (status string, quotaBytes int64, currentSize int64, err error) {
-	// Auto-register if new. If it's the admin, trust it immediately.
+	// Auto-register if new. If it's the admin, trust it immediately with unlimited quota (0).
 	defaultStatus := "pending"
 	defaultQuota := int64(0)
 	if e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey {
 		defaultStatus = "trusted"
-		defaultQuota = 100 * 1024 * 1024 * 1024 // 100GB default for admin
 	}
 
 	pqKey := e.GetPinnedPQKey(ctx, pubKeyHex)
@@ -35,10 +69,10 @@ func (e *Engine) AuthorizeClient(ctx context.Context, pubKeyHex string) (status 
 	return status, quotaBytes, currentSize, nil
 }
 
-// UpdateClient changes a client's status and quota. Only the Admin can do this.
+// UpdateClient changes a client's status and quota. Only the configured Admin can do this.
 func (e *Engine) UpdateClient(ctx context.Context, callerPubKey string, id uint64, status string, maxStorageBytes uint64) error {
-	if e.AdminPublicKey != "" && callerPubKey != e.AdminPublicKey {
-		return fmt.Errorf("unauthorized: only admin can update clients")
+	if err := e.RequireAdmin(callerPubKey); err != nil {
+		return err
 	}
 
 	if id == 0 {
@@ -49,10 +83,10 @@ func (e *Engine) UpdateClient(ctx context.Context, callerPubKey string, id uint6
 	return err
 }
 
-// AddClient manually adds a client by their public key.
+// AddClient manually adds a client by their public key. Only the configured Admin can do this.
 func (e *Engine) AddClient(ctx context.Context, callerPubKey string, clientPubKey string, status string, maxStorageBytes uint64) error {
-	if e.AdminPublicKey != "" && callerPubKey != e.AdminPublicKey {
-		return fmt.Errorf("unauthorized: only admin can add clients")
+	if err := e.RequireAdmin(callerPubKey); err != nil {
+		return err
 	}
 
 	_, err := e.DB.ExecContext(ctx, `

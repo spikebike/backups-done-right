@@ -2,18 +2,20 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/libp2p/go-libp2p"
@@ -54,11 +56,21 @@ func main() {
 	// Parse command-line flags
 	configPath := flag.String("config", "client.yaml", "Path to the client configuration file")
 	fakeUpload := flag.Bool("fake-upload", false, "Simulate upload process without connecting to server")
-	mnemonicFlag := flag.String("mnemonic", "", "Override mnemonic for recovery mode")
+	mnemonicFlag := flag.String("mnemonic", "", "Override 24-word recovery mnemonic (useful for bare-metal recover)")
+	serverFlag := flag.String("server", "", "Override server address (host:port or multiaddr, useful for bare-metal recover)")
+	serverKeyFlag := flag.String("server-key", "", "Override expected server ECDSA P-384 public key hex")
+	serverPQKeyFlag := flag.String("server-pq-key", "", "Override expected server ML-DSA-87 fingerprint hex")
 	var v verbosity
 	flag.Var(&v, "v", "Enable verbose logging (use -v -v for extra verbosity)")
 	dbPath := flag.String("db", "backup.db", "Path to the local SQLite database")
 	flag.Parse()
+
+	dbFlagExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "db" {
+			dbFlagExplicit = true
+		}
+	})
 
 	verbose := v > 0
 	extraVerbose := v > 1
@@ -75,10 +87,19 @@ func main() {
 	if *mnemonicFlag != "" {
 		cfg.Mnemonic = *mnemonicFlag
 	}
+	if *serverFlag != "" {
+		cfg.Server.Address = *serverFlag
+	}
+	if *serverKeyFlag != "" {
+		cfg.Server.ExpectedServerKey = *serverKeyFlag
+	}
+	if *serverPQKeyFlag != "" {
+		cfg.Server.ExpectedServerPQKey = *serverPQKeyFlag
+	}
 
-	// Override flag with config if provided
+	// Explicit -db CLI flag takes precedence over sqlite_path in client.yaml.
 	actualDBPath := *dbPath
-	if cfg.Storage.SQLitePath != "" {
+	if !dbFlagExplicit && cfg.Storage.SQLitePath != "" {
 		actualDBPath = cfg.Storage.SQLitePath
 	}
 
@@ -87,9 +108,11 @@ func main() {
 	if len(args) == 0 {
 		fmt.Println("Usage: client [options] <command> [args...]")
 		fmt.Println("Commands:")
-		fmt.Println("  backup <dir1> [dir2] ...   Backup specified directories")
+		fmt.Println("  init [options]             Interactive setup/recovery: enter mnemonic & server address/handle to pin server keys, register or auto-recover")
+		fmt.Println("  backup <dir1> [dir2] ...   Backup specified directories (or 'backup --list' to list snapshots)")
+		fmt.Println("  ls [-b backup_id] [-a] [path] List backed-up files in local backup.db (offline)")
 		fmt.Println("  restore [-b backup_id] <file or dir> [destination_dir] Restore specified file/directory to a destination (default: newest backup, to 'restored_files' dir)")
-		fmt.Println("  history <file>             List all backed-up versions of a file")
+		fmt.Println("  history <file>             List all backed-up versions of a file (offline)")
 		fmt.Println("  status                     Show server status")
 		fmt.Println("  prune                      Find and delete orphaned blobs on the server")
 		fmt.Println("  reset                      Force a full re-scan and re-offer of all files")
@@ -108,7 +131,9 @@ func main() {
 	}
 
 	command := args[0]
+	isInitCmd := (command == "init")
 	isStatusCmd := (command == "status")
+	isLsCmd := (command == "ls")
 	isRestoreCmd := (command == "restore")
 	isHistoryCmd := (command == "history")
 	isBackupCmd := (command == "backup")
@@ -124,6 +149,11 @@ func main() {
 	isGenSharedKeyCmd := (command == "gen-shared-key")
 	isIdentityCmd := (command == "identity")
 	isRecoverCmd := (command == "recover")
+
+	if isInitCmd {
+		runInit(args[1:], *configPath, actualDBPath, *mnemonicFlag, *serverFlag, *serverPQKeyFlag, verbose)
+		return
+	}
 
 	if isGenSharedKeyCmd {
 		sharedHex, err := crypto.GenerateSharedKeyHex()
@@ -170,8 +200,8 @@ func main() {
 		return
 	}
 
-	if !isStatusCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected keygen, gen-shared-key, identity, recover, status, backup, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isInitCmd && !isStatusCmd && !isLsCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, keygen, gen-shared-key, identity, recover, status, backup, ls, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -312,6 +342,73 @@ func main() {
 		}
 
 		log.Println("Reset complete. The next 'backup' command will perform a full rescan and re-offer of all active files to the server.")
+		if database != nil {
+			database.Close()
+		}
+		return
+	}
+
+	// Offline manifest inspection commands (no server connection required).
+	if isLsCmd {
+		lsCmd := flag.NewFlagSet("ls", flag.ExitOnError)
+		backupIDPtr := lsCmd.Int64("b", 0, "List files as of a specific backup ID (0 = latest)")
+		includeDeleted := lsCmd.Bool("a", false, "Include deleted files when listing latest backup")
+		lsCmd.Parse(args[1:])
+
+		pathPrefix := ""
+		if lsArgs := lsCmd.Args(); len(lsArgs) > 0 {
+			pathPrefix = lsArgs[0]
+		}
+
+		entries, err := client.ListBackedUpFiles(database, context.Background(), pathPrefix, *backupIDPtr, *includeDeleted)
+		if err != nil {
+			log.Fatalf("Failed to list backed-up files: %v", err)
+		}
+
+		if *backupIDPtr > 0 {
+			fmt.Printf("=== Backed-Up Files (as of Backup #%d) ===\n", *backupIDPtr)
+		} else {
+			fmt.Println("=== Backed-Up Files (Latest) ===")
+		}
+		fmt.Printf("%-8s | %-6s | %-12s | %-19s | %-7s | %s\n", "BackupID", "Vers", "Size (bytes)", "Modified", "Status", "Path")
+		fmt.Println(strings.Repeat("-", 105))
+		for _, e := range entries {
+			statusStr := "active"
+			if e.Deleted {
+				statusStr = "deleted"
+			}
+			modStr := time.Unix(e.Mtime, 0).Format("2006-01-02 15:04:05")
+			fmt.Printf("#%-7d | %-6d | %-12d | %-19s | %-7s | %s\n", e.BackupID, e.VersionCount, e.Size, modStr, statusStr, e.FullPath)
+		}
+		if len(entries) == 0 {
+			fmt.Println("No matching files found in local backup database.")
+		}
+		fmt.Printf("Total: %d file(s)\n", len(entries))
+		if database != nil {
+			database.Close()
+		}
+		return
+	}
+
+	if isHistoryCmd {
+		if len(args) < 2 {
+			log.Fatalf("Usage: client history <file>")
+		}
+
+		restorer := client.NewRestorer(database, nil, nil, "", verbose)
+		ctx := context.Background()
+		for _, target := range args[1:] {
+			lookupTarget := target
+			if !filepath.IsAbs(lookupTarget) {
+				if absTarget, err := filepath.Abs(lookupTarget); err == nil {
+					lookupTarget = absTarget
+				}
+			}
+			if err := restorer.PrintHistory(ctx, lookupTarget); err != nil {
+				log.Printf("History lookup failed for %s: %v", target, err)
+			}
+		}
+
 		if database != nil {
 			database.Close()
 		}
@@ -637,30 +734,6 @@ func main() {
 		return
 	}
 
-	if isHistoryCmd {
-		if len(args) < 2 {
-			log.Fatalf("Usage: client history <file>")
-		}
-
-		restorer := client.NewRestorer(database, rpcClient, dataKey, "", verbose)
-
-		ctx := context.Background()
-		for _, target := range args[1:] {
-			absTarget, err := filepath.Abs(target)
-			if err != nil {
-				log.Printf("Failed to resolve absolute path for %s: %v", target, err)
-				continue
-			}
-			err = restorer.PrintHistory(ctx, absTarget)
-			if err != nil {
-				log.Printf("History lookup failed for %s: %v", target, err)
-			}
-		}
-
-		database.Close()
-		return
-	}
-
 	if isPruneCmd {
 		ctx := context.Background()
 		runPrune(ctx, database, rpcClient)
@@ -810,6 +883,117 @@ func main() {
 	}
 }
 
+func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, topServer, topServerPQKey string, verbose bool) {
+	initFS := flag.NewFlagSet("init", flag.ExitOnError)
+	srvFlag := initFS.String("server", topServer, "Server address (host:port, libp2p multiaddr, or bare PeerID)")
+	mnemFlag := initFS.String("mnemonic", topMnemonic, "24-word recovery phrase (leave empty to prompt or generate a new one)")
+	pqKeyFlag := initFS.String("server-pq-key", topServerPQKey, "Optional expected server ML-DSA-87 fingerprint hex (skips prompt when matched)")
+	bootFlag := initFS.String("bootstrap", "", "Comma-separated bootstrap multiaddrs (used when resolving a bare server PeerID via DHT)")
+	prefixFlag := initFS.String("protocol-prefix", "", "Optional private DHT protocol prefix (used with -bootstrap)")
+	cfgOutFlag := initFS.String("config", defaultConfigPath, "Output path for client.yaml")
+	dbOutFlag := initFS.String("db", defaultDBPath, "Output path for recovered backup.db")
+	autoYes := initFS.Bool("yes", false, "Automatically accept and pin the server's cryptographic keys without prompting")
+	_ = initFS.Parse(subArgs)
+
+	// Allow positional server argument: `client init <server>`
+	if *srvFlag == "" && len(initFS.Args()) > 0 {
+		*srvFlag = initFS.Args()[0]
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	prompt := func(label string) string {
+		fmt.Print(label)
+		line, _ := reader.ReadString('\n')
+		return strings.TrimSpace(line)
+	}
+
+	mnemonic := strings.TrimSpace(*mnemFlag)
+	if mnemonic == "" && !*autoYes {
+		mnemonic = prompt("Enter your 24-word recovery phrase (or press Enter to generate a new one): ")
+	}
+
+	serverTarget := strings.TrimSpace(*srvFlag)
+	if serverTarget == "" {
+		serverTarget = prompt("Enter server address (host:port, libp2p multiaddr, or PeerID): ")
+	}
+	if serverTarget == "" {
+		log.Fatal("Server address or PeerID is required.")
+	}
+
+	var bootstrapPeers []string
+	for _, b := range strings.Split(*bootFlag, ",") {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			bootstrapPeers = append(bootstrapPeers, trimmed)
+		}
+	}
+
+	var confirmFn func(probe *client.ServerProbeResult) bool
+	if !*autoYes {
+		confirmFn = func(probe *client.ServerProbeResult) bool {
+			fmt.Println("\n=== Server Identity Discovered ===")
+			fmt.Printf("  Address:               %s\n", probe.DialAddress)
+			fmt.Printf("  Server Peer ID:        %s\n", probe.PeerID.String())
+			fmt.Printf("  Server P-384 Key:      %s\n", probe.PubKeyHex)
+			fmt.Printf("  Server ML-DSA-87 Key:  %s\n", probe.PQKeyFingerprint)
+			fmt.Println("==================================")
+			fmt.Println("Tip: verify these keys by running 'server identity' on the server.")
+			ans := strings.ToLower(prompt(fmt.Sprintf("Trust and pin this server in %s? [y/N]: ", *cfgOutFlag)))
+			return ans == "y" || ans == "yes"
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := client.InitClient(ctx, client.InitOptions{
+		Mnemonic:          mnemonic,
+		ServerTarget:      serverTarget,
+		ExpectedPQKey:     *pqKeyFlag,
+		BootstrapPeers:    bootstrapPeers,
+		DHTProtocolPrefix: *prefixFlag,
+		ConfigPath:        *cfgOutFlag,
+		DBPath:            *dbOutFlag,
+		Verbose:           verbose,
+		ConfirmTrust:      confirmFn,
+	})
+	if err != nil {
+		log.Fatalf("Client init failed: %v", err)
+	}
+
+	if res.GeneratedMnemonic {
+		fmt.Println("\n=== NEW 24-WORD RECOVERY PHRASE GENERATED ===")
+		fmt.Printf("Mnemonic: %s\n", res.Mnemonic)
+		fmt.Println("=============================================")
+		fmt.Println("IMPORTANT: Write this phrase down safely. It is the ONLY way to recover your backups.")
+	}
+
+	fmt.Printf("\nConfiguration pinned and saved to: %s (mode 0600)\n", res.ConfigPath)
+	fmt.Printf("  Client P-384 Public Key: %s\n", res.ClientIdentity.PubKeyHex)
+	fmt.Printf("  Client ML-DSA-87 PQ Key: %s\n", res.ClientIdentity.PQKeyFingerprint)
+
+	switch res.Status {
+	case client.InitStatusRecovered:
+		fmt.Printf("\nSUCCESS: Server recognized your key and automatically recovered your backup manifest to: %s\n", res.DBPath)
+		fmt.Println("Next steps:")
+		fmt.Printf("  1. Inspect snapshots:  client -db %s backup --list\n", res.DBPath)
+		fmt.Printf("  2. Browse files:       client -db %s ls [-b <id>] [path_prefix]\n", res.DBPath)
+		fmt.Printf("  3. File versions:      client -db %s history <file_path>\n", res.DBPath)
+		fmt.Printf("  4. Restore files:      client -config %s -db %s restore [-b <id>] <file_or_dir> [dest]\n", res.ConfigPath, res.DBPath)
+		fmt.Printf("  5. Continue backups:   client -config %s backup <dir>\n", res.ConfigPath)
+
+	case client.InitStatusAuthorized:
+		fmt.Println("\nSUCCESS: Server recognized your key! You are authorized to run backups.")
+		fmt.Printf("Next step: client -config %s backup <dir1> [dir2] ...\n", res.ConfigPath)
+
+	case client.InitStatusPendingApproval:
+		fmt.Println("\nREGISTERED AS PENDING APPROVAL:")
+		fmt.Println("  The server recorded your client key in its database with status 'pending'.")
+		fmt.Println("  Ask the server admin to approve this client and set a storage quota:")
+		fmt.Println("    client listclients")
+		fmt.Println("    client updateclient <id> trusted [--max=GB]")
+	}
+}
+
 func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, args []string, verbose bool) error {
 	destDir := ""
 	if len(args) > 0 {
@@ -823,102 +1007,23 @@ func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, arg
 		log.Printf("Starting recovery into %s...", destDir)
 	}
 
-	specials, err := rpcClient.ListSpecialItems(ctx)
+	_, _, recovered, err := client.RecoverClientBundle(ctx, rpcClient, key, destDir, verbose)
 	if err != nil {
-		return fmt.Errorf("failed to list special items: %w", err)
+		if errors.Is(err, client.ErrClientPendingApproval) {
+			return fmt.Errorf("client is not yet approved on server (status: pending)")
+		}
+		return err
 	}
-
-	if len(specials) == 0 {
+	if !recovered {
 		return fmt.Errorf("no special recovery blobs found for this identity")
 	}
 
-	var target rpc.Metadata
-	var highestSeq uint64
-	for _, s := range specials {
-		if s.SequenceNumber >= highestSeq {
-			target = s
-			highestSeq = s.SequenceNumber
-		}
-	}
-
-	if verbose {
-		log.Printf("Found special blob: %s (size %d), downloading...", target.Hash, target.Size)
-	}
-
-	blobs, missing, err := rpcClient.DownloadItems(ctx, []string{target.Hash})
-	if err != nil {
-		return fmt.Errorf("DownloadItems failed: %w", err)
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("server reported missing chunk for recovery blob")
-	}
-	if len(blobs) == 0 {
-		return fmt.Errorf("no data returned from server")
-	}
-
-	actualData := blobs[0].Data
-	if len(actualData) < crypto.RecoveryMACSize {
-		return fmt.Errorf("recovery shard is too small to contain authentication tag")
-	}
-
-	mac := actualData[:crypto.RecoveryMACSize]
-	ciphertext := actualData[crypto.RecoveryMACSize:]
-
-	if !crypto.VerifyRecoveryShard(key, mac, ciphertext) {
-		if verbose {
-			log.Println("MAC verification failed! Data may be corrupted or malicious.")
-		}
-		return fmt.Errorf("recovery shard MAC verification failed")
-	}
-
-	if verbose {
-		log.Println("MAC verified successfully. Unbundling...")
-	}
-
-	dec, err := crypto.Decrypt(key, ciphertext)
-	if err != nil {
-		return fmt.Errorf("decrypt failed: %w", err)
-	}
-
-	decoder, err := zstd.NewReader(bytes.NewReader(dec))
-	if err != nil {
-		return fmt.Errorf("zstd init failed: %w", err)
-	}
-	defer decoder.Close()
-
-	tr := tar.NewReader(decoder)
-
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		return fmt.Errorf("failed to create destination dir: %w", err)
-	}
-
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("tar read error: %w", err)
-		}
-
-		outPath := filepath.Join(destDir, hdr.Name)
-		outFile, err := os.Create(outPath)
-		if err != nil {
-			return fmt.Errorf("failed to create recovered file %s: %w", outPath, err)
-		}
-		
-		if _, err := io.Copy(outFile, tr); err != nil {
-			outFile.Close()
-			return fmt.Errorf("failed to write data to %s: %w", outPath, err)
-		}
-		outFile.Close()
-		
-		if verbose {
-			log.Printf("Recovered file: %s", outPath)
-		}
-	}
-
 	fmt.Printf("\nRecovery complete. Files extracted to: %s\n", destDir)
+	fmt.Println("Next steps:")
+	fmt.Printf("  1. Inspect snapshots:  client -db %s/backup.db backup --list\n", destDir)
+	fmt.Printf("  2. Browse files:       client -db %s/backup.db ls [-b <id>] [path_prefix]\n", destDir)
+	fmt.Printf("  3. File versions:      client -db %s/backup.db history <file_path>\n", destDir)
+	fmt.Printf("  4. Restore files:      client -config %s/client.yaml -db %s/backup.db restore [-b <id>] <file_or_dir> [dest]\n", destDir, destDir)
 	return nil
 }
 

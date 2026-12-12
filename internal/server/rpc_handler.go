@@ -114,6 +114,9 @@ func (a *backupServerAdapter) UploadItems(ctx context.Context, call rpc.BackupSe
 }
 
 func (a *backupServerAdapter) ListSpecialItems(ctx context.Context, call rpc.BackupServer_listSpecialItems) error {
+	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
+		return err
+	}
 	items, err := a.engine.ListSpecialItems(ctx, a.clientPubKey)
 	if err != nil {
 		return err
@@ -127,6 +130,9 @@ func (a *backupServerAdapter) ListSpecialItems(ctx context.Context, call rpc.Bac
 }
 
 func (a *backupServerAdapter) DownloadItems(ctx context.Context, call rpc.BackupServer_downloadItems) error {
+	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
+		return err
+	}
 	list, _ := call.Args().Checksums()
 	hashes := a.decodeChecksumList(list)
 	found, missing, err := a.engine.GetItems(ctx, hashes)
@@ -147,6 +153,9 @@ func (a *backupServerAdapter) DownloadItems(ctx context.Context, call rpc.Backup
 }
 
 func (a *backupServerAdapter) GetStatus(ctx context.Context, call rpc.BackupServer_getStatus) error {
+	if err := a.engine.RequireAdmin(a.clientPubKey); err != nil {
+		return err
+	}
 	status, err := a.engine.GetStatus(ctx)
 	if err != nil {
 		return err
@@ -163,6 +172,9 @@ func (a *backupServerAdapter) GetStatus(ctx context.Context, call rpc.BackupServ
 }
 
 func (a *backupServerAdapter) DeleteItems(ctx context.Context, call rpc.BackupServer_deleteItems) error {
+	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
+		return err
+	}
 	list, _ := call.Args().Checksums()
 	hashes := a.decodeChecksumList(list)
 	err := a.engine.DeleteItems(ctx, hashes)
@@ -172,6 +184,9 @@ func (a *backupServerAdapter) DeleteItems(ctx context.Context, call rpc.BackupSe
 }
 
 func (a *backupServerAdapter) ListAllItems(ctx context.Context, call rpc.BackupServer_listAllItems) error {
+	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
+		return err
+	}
 	hashes, err := a.engine.ListAllItems(ctx)
 	if err != nil {
 		return err
@@ -185,23 +200,42 @@ func (a *backupServerAdapter) ListAllItems(ctx context.Context, call rpc.BackupS
 }
 
 func (a *backupServerAdapter) AddPeer(ctx context.Context, call rpc.BackupServer_addPeer) error {
+	res, _ := call.AllocResults()
+	if err := a.engine.RequireAdmin(a.clientPubKey); err != nil {
+		res.SetSuccess(false)
+		_ = res.SetError(err.Error())
+		return nil
+	}
 	addr, _ := call.Args().Address()
 	err := a.engine.AddPeer(ctx, addr)
-	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
+	if err != nil {
+		_ = res.SetError(err.Error())
+	}
 	return nil
 }
 
 func (a *backupServerAdapter) UpdatePeer(ctx context.Context, call rpc.BackupServer_updatePeer) error {
+	res, _ := call.AllocResults()
+	if err := a.engine.RequireAdmin(a.clientPubKey); err != nil {
+		res.SetSuccess(false)
+		_ = res.SetError(err.Error())
+		return nil
+	}
 	args := call.Args()
 	status, _ := args.Status()
 	err := a.engine.UpdatePeer(ctx, int64(args.Id()), status, int64(args.MaxStorageSize()))
-	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
+	if err != nil {
+		_ = res.SetError(err.Error())
+	}
 	return nil
 }
 
 func (a *backupServerAdapter) ListPeers(ctx context.Context, call rpc.BackupServer_listPeers) error {
+	if err := a.engine.RequireAdmin(a.clientPubKey); err != nil {
+		return err
+	}
 	peers, err := a.engine.ListPeers(ctx)
 	if err != nil {
 		return err
@@ -234,6 +268,9 @@ func (a *backupServerAdapter) ListPeers(ctx context.Context, call rpc.BackupServ
 }
 
 func (a *backupServerAdapter) ListClients(ctx context.Context, call rpc.BackupServer_listClients) error {
+	if err := a.engine.RequireAdmin(a.clientPubKey); err != nil {
+		return err
+	}
 	clients, err := a.engine.ListClients(ctx)
 	if err != nil {
 		return err
@@ -257,6 +294,9 @@ func (a *backupServerAdapter) UpdateClient(ctx context.Context, call rpc.BackupS
 	err := a.engine.UpdateClient(ctx, a.clientPubKey, call.Args().Id(), status, call.Args().MaxStorageSize())
 	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
+	if err != nil {
+		_ = res.SetError(err.Error())
+	}
 	return nil
 }
 
@@ -266,6 +306,9 @@ func (a *backupServerAdapter) AddClient(ctx context.Context, call rpc.BackupServ
 	err := a.engine.AddClient(ctx, a.clientPubKey, pk, status, call.Args().MaxStorageSize())
 	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
+	if err != nil {
+		_ = res.SetError(err.Error())
+	}
 	return nil
 }
 

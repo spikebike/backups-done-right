@@ -119,7 +119,7 @@ func main() {
 		KeepMetadataMinutes:        60 * 24 * 30,
 		WasteThreshold:             0.5,
 		GCIntervalMinutes:          720,
-		SelfBackupIntervalMinutes:  1440,
+		SelfBackupIntervalMinutes:  60,
 		PeerEvictionHours:          24,
 		BasePieceBuffer:            4,
 	})

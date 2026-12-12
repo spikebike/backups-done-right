@@ -4,26 +4,107 @@
 Usage: client [options] <command> [args...]
 
 Options:
-  -config string    Path to the client configuration file (default "client.yaml")
-  -db string        Path to the local SQLite database (default "backup.db")
-  -v                Enable verbose logging (use -v -v to display Public Keys)
-  -fake-upload      Simulate upload without connecting to server
+  -config string         Path to the client configuration file (default "client.yaml")
+  -db string             Path to the local SQLite database (default "backup.db"; overrides sqlite_path in client.yaml when passed explicitly)
+  -mnemonic string       Override 24-word recovery mnemonic (useful for bare-metal recover)
+  -server string         Override server address (host:port or multiaddr, useful for bare-metal recover)
+  -server-key string     Override expected server ECDSA P-384 public key hex
+  -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
+  -v                     Enable verbose logging (use -v -v to display Public Keys)
+  -fake-upload           Simulate upload without connecting to server
 ```
 
+---
+
+## Bare-Metal Recovery & First-Time Setup (`client init`)
+
+Because the BDR server is zero-knowledge (it never sees filenames, directory names, or plaintext data), onboarding a new machine **or** recovering a lost laptop requires **only** the `client` binary, your **24-word recovery phrase**, and your server's address (`host:port`, `libp2p` multiaddr, or bare `PeerID` handle):
+
+```bash
+# 1. Interactive setup or bare-metal recovery (prompts for mnemonic & server address,
+#    displays server P-384 + ML-DSA-87 keys for SSH-style confirmation & pinning):
+./client init
+
+# Or non-interactive (plain host:port):
+./client init -server "backup.example.com:8080" -mnemonic "word1 word2 ... word24"
+
+# Or resolve a bare server PeerID via DHT:
+./client init -server "QmServerPeerID..." \
+  -bootstrap "/dns4/boot.example.org/udp/4001/quic-v1/p2p/QmBootID..." \
+  -protocol-prefix "/bdr/kad/1.0.0" \
+  -mnemonic "word1 word2 ... word24"
+```
+
+What `client init` does automatically:
+- **Pins the server's P-384 and ML-DSA-87 keys** into `client.yaml` (mode `0600`) after you confirm them, enforcing strict zero-downgrade verification on all future commands.
+- **If the server recognizes your key and has a previous backup:** automatically downloads, MAC-verifies, and extracts your `backup.db` (and merges `backup_directories` / `shared_key` from your recovered `client.yaml`).
+- **If the server recognizes your key with no prior backups:** confirms you are authorized and ready to run `client backup`.
+- **If the server does not recognize your key yet:** registers your client in the server's SQLite database as **`pending`** so the server admin can approve it via `client listclients` and `client updateclient <id> trusted [--max=GB]`.
+
+Once `backup.db` is recovered, browse and restore files:
+
+```bash
+# 2. List available backup snapshots (offline, reads backup.db):
+./client backup --list
+
+# 3. Browse directories and files in the latest backup (or a specific snapshot with -b):
+./client ls
+./client ls -b 3 /home/alice/docs
+./client ls -a   # include deleted files
+
+# 4. Inspect all historical versions of a specific file (offline):
+./client history /home/alice/docs/report.pdf
+
+# 5. Restore a file or directory (latest or from a specific backup ID -b):
+./client restore /home/alice/docs ./restored_docs
+./client restore -b 3 /home/alice/docs/report.pdf ./restored_v3
+```
+
+---
+
 ## Commands
+
+### init
+```
+client init [-server <addr_or_peerID>] [-mnemonic "<24 words>"] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
+```
+Interactive first-time setup and bare-metal recovery wizard. Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT). Discovers and pins the server's ECDSA P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown clients as `pending` for admin approval), and automatically restores `backup.db` if a prior special recovery blob exists on the server.
 
 ### backup
 ```
 client backup <dir1> [dir2] ...
 client backup --list
 ```
-Scan the specified directories, encrypt new/changed files, and upload them to the server. Use `--list` to show all previous backups with their IDs, timestamps, and file counts.
+Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/bdr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
+
+Use `--list` (offline) to show all previous backups with their IDs, timestamps, and file counts.
+
+### recover
+```
+client [options] recover [destination_dir]
+```
+Download the newest special recovery blob for this client's identity from the server, verify its 64-byte keyed BLAKE3 MAC, decrypt it with the `MasterKey` derived from your 24-word mnemonic, and extract `backup.db` and `client.yaml` into `destination_dir` (default `~/recovered`). Can be run without an existing `client.yaml` by passing `-server`, `-server-key`, `-server-pq-key`, and `-mnemonic`.
+
+### ls
+```
+client ls [-b backup_id] [-a] [path_prefix]
+```
+List backed-up files recorded in local `backup.db` (**offline** — no server connection required), showing each file's latest Backup ID, version count, size, modification time, active/deleted status, and full path.
+- `-b <id>`: list files as they existed at backup `#id`.
+- `-a`: include deleted files when listing the latest state.
+- `path_prefix`: optional substring/directory filter (e.g., `/home/alice/docs`).
+
+### history
+```
+client history <file> [file2 ...]
+```
+List all backed-up versions of a specific file from local `backup.db` (**offline** — no server connection required), showing Version ID, Backup ID, date, size, and plaintext hash.
 
 ### restore
 ```
 client restore [-b backup_id] <file_or_dir> [destination_dir]
 ```
-Restore files from the server. Defaults to the newest backup. Downloads encrypted chunks in batches, decrypts, and writes to `destination_dir` (default `restored_files`).
+Restore a file or directory prefix from the server over PQ-TLS `/bdr/stream/2.0.0`. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal.
 
 ### status
 ```
@@ -31,44 +112,48 @@ client status
 ```
 Display server runtime metrics: uptime, total local full shards, replication progress (fully/partially replicated), hosted peer shard count, and queued data (with partial shard indication).
 
-### history
-```
-client history <file>
-```
-List all backed-up versions of a specific file, showing backup ID, modification time, size, and hash.
-
 ### prune
 ```
 client prune
 ```
-Find blobs stored on the server that are no longer referenced by any backup and request their deletion. Identifies orphans by comparing server-side blob list against the client's local database.
+Find blobs stored on the server that are no longer referenced by any backup and request their deletion. Identifies orphans by comparing the server-side blob list against the client's local database.
 
 ### reset
 ```
 client reset
 ```
-Clear local modification timestamps to force a full re-scan and re-offer of all files on the next backup. Does not delete any data.
+Clear local modification timestamps and dedup cache to force a full re-scan and re-offer of all files on the next backup. Does not delete any data.
 
-### addpeer
+### keygen
 ```
-client addpeer <address:port>
+client keygen
 ```
-Instruct the server to dial a remote peer via TLS. The peer's public key is extracted from the handshake and registered in the server's database with `untrusted` status.
+Generate a new 24-word BIP-39 recovery mnemonic and display the derived ECDSA P-384 public key and ML-DSA-87 PQ fingerprint.
 
-### updatepeer
+### identity
 ```
-client updatepeer <id> <status>
+client identity
 ```
-Change a peer's trust status. Valid statuses: `trusted`, `untrusted`, `blocked`. The peer ID can be found via `listpeers`.
-
-### listpeers
-```
-client listpeers
-```
-Display all peers tracked in the server's database, showing their ID, address, public key, trust status, last seen time, and storage usage.
+Display the ECDSA P-384 public key and ML-DSA-87 PQ fingerprint derived from the mnemonic configured in `client.yaml` (or `-mnemonic`).
 
 ### gen-shared-key
 ```
 client gen-shared-key
 ```
 Generate a random 256-bit hex key for `crypto.shared_key` in `client.yaml`. Placing the same `shared_key` on multiple machines enables cross-client deduplication within that trust group while each machine retains its own unique `mnemonic` identity and private metadata backups.
+
+### addpeer / updatepeer / listpeers
+```
+client addpeer <multiaddr_or_address:port>
+client updatepeer <id> <status> [--max=GB]
+client listpeers
+```
+Manage remote P2P storage peers on the server. Valid peer statuses: `trusted`, `untrusted`, `blocked`.
+
+### addclient / updateclient / listclients
+```
+client addclient <public_key_hex> <status> [--max=GB]
+client updateclient <id> <status> [--max=GB]
+client listclients
+```
+Manage authorized backup clients on the server (requires the client's key to match `admin_public_key` in `server.yaml`).
