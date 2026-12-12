@@ -1329,3 +1329,123 @@ func TestDuplicateHashReferenceCounting(t *testing.T) {
 		t.Error("File NOT deleted after last reference released!")
 	}
 }
+
+func TestSharedKeyDeduplicationAndIsolation(t *testing.T) {
+	baseDir := t.TempDir()
+	srcA := filepath.Join(baseDir, "srcA")
+	srcB := filepath.Join(baseDir, "srcB")
+	serverBlobDir := filepath.Join(baseDir, "server_blobs")
+	serverQueueDir := filepath.Join(baseDir, "server_queue")
+	serverDBPath := filepath.Join(baseDir, "server.db")
+	for _, d := range []string{srcA, srcB, serverBlobDir, serverQueueDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	payload := []byte("Departmental shared dataset identical across machines A and B")
+	if err := os.WriteFile(filepath.Join(srcA, "shared.bin"), payload, 0644); err != nil {
+		t.Fatalf("write srcA: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcB, "shared.bin"), payload, 0644); err != nil {
+		t.Fatalf("write srcB: %v", err)
+	}
+
+	serverDB, err := server.InitDB(serverDBPath)
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer serverDB.Close()
+
+	engine := server.NewEngine(server.EngineConfig{
+		DB:                   serverDB,
+		SQLitePath:           serverDBPath,
+		BlobStoreDir:         serverBlobDir,
+		QueueDir:             serverQueueDir,
+		DataShards:           2,
+		ParityShards:         1,
+		ShardSize:            10 * 1024 * 1024,
+		KeepLocalCopy:        true,
+		ChallengesPerPiece:   2,
+		KeepDeletedMinutes:   60,
+		KeepMetadataMinutes:  60,
+		WasteThreshold:       0.5,
+		GCIntervalMinutes:    60,
+		BasePieceBuffer:      4,
+		MaxConcurrentStreams: 4,
+	})
+	defer engine.Wait()
+	rpcClient := client.NewMockRPCClient(engine)
+
+	// 1. Per-client private keys (distinct keys) -> NO cross-client dedup (2 distinct blobs)
+	keyA := []byte("client-a-private-32-byte-key-001")
+	keyB := []byte("client-b-private-32-byte-key-002")
+
+	dbA, _ := db.InitClientDB(filepath.Join(baseDir, "clientA.db"))
+	defer dbA.Close()
+	chanA := make(chan db.DBJob, 100)
+	go db.StartDBWriter(dbA, chanA)
+	_ = runBackupCycle(t, dbA, chanA, rpcClient, []string{srcA}, keyA)
+
+	dbB, _ := db.InitClientDB(filepath.Join(baseDir, "clientB.db"))
+	defer dbB.Close()
+	chanB := make(chan db.DBJob, 100)
+	go db.StartDBWriter(dbB, chanB)
+	_ = runBackupCycle(t, dbB, chanB, rpcClient, []string{srcB}, keyB)
+
+	var blobCount int
+	if err := serverDB.QueryRow("SELECT COUNT(*) FROM blobs").Scan(&blobCount); err != nil {
+		t.Fatalf("count blobs: %v", err)
+	}
+	if blobCount != 2 {
+		t.Fatalf("expected 2 isolated blobs for distinct client keys, got %d", blobCount)
+	}
+
+	// 2. Shared group key -> cross-client dedup (adds only 1 new shared blob for BOTH machines)
+	sharedHex, err := crypto.GenerateSharedKeyHex()
+	if err != nil {
+		t.Fatalf("GenerateSharedKeyHex: %v", err)
+	}
+	sharedKey, err := crypto.DeriveSharedKey(sharedHex)
+	if err != nil {
+		t.Fatalf("DeriveSharedKey: %v", err)
+	}
+
+	dbGroupA, _ := db.InitClientDB(filepath.Join(baseDir, "groupA.db"))
+	defer dbGroupA.Close()
+	chanGA := make(chan db.DBJob, 100)
+	go db.StartDBWriter(dbGroupA, chanGA)
+	_ = runBackupCycle(t, dbGroupA, chanGA, rpcClient, []string{srcA}, sharedKey)
+
+	dbGroupB, _ := db.InitClientDB(filepath.Join(baseDir, "groupB.db"))
+	defer dbGroupB.Close()
+	chanGB := make(chan db.DBJob, 100)
+	go db.StartDBWriter(dbGroupB, chanGB)
+	_ = runBackupCycle(t, dbGroupB, chanGB, rpcClient, []string{srcB}, sharedKey)
+
+	if err := serverDB.QueryRow("SELECT COUNT(*) FROM blobs").Scan(&blobCount); err != nil {
+		t.Fatalf("count blobs after shared backup: %v", err)
+	}
+	if blobCount != 3 {
+		t.Fatalf("expected 3 total blobs (2 isolated + 1 deduplicated shared blob), got %d", blobCount)
+	}
+
+	// Verify both group clients can restore cleanly using sharedKey
+	restoreDir := filepath.Join(baseDir, "restored_groupB")
+	restorer := client.NewRestorer(dbGroupB, rpcClient, sharedKey, restoreDir, false)
+	if err := restorer.Restore(context.Background(), srcB, 0); err != nil {
+		t.Fatalf("Restore for group client B failed: %v", err)
+	}
+	restoredBytes, err := os.ReadFile(filepath.Join(restoreDir, "shared.bin"))
+	if err != nil {
+		t.Fatalf("read restored shared.bin: %v", err)
+	}
+	if !bytes.Equal(restoredBytes, payload) {
+		t.Fatalf("restored content mismatch: got %q, want %q", restoredBytes, payload)
+	}
+
+	close(chanA)
+	close(chanB)
+	close(chanGA)
+	close(chanGB)
+}

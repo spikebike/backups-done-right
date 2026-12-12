@@ -14,7 +14,8 @@
 ## crypto
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `password` | string | — | Password used to derive the AEAD encryption key (XChaCha20-Poly1305) |
+| `shared_key` | string | — | Optional. A 64-character hex 256-bit key (generate via `client gen-shared-key`) or a 24-word BIP-39 mnemonic. When set, file chunks and convergent nonces are keyed by `shared_key` so multiple machines in the same trust group deduplicate against each other while keeping unique `mnemonic` identities and private metadata backups. When omitted (default), file chunks use this client's own `mnemonic` for strict per-client isolation. |
+| `password` | string | — | **Legacy (unused).** Encryption keys are derived from `mnemonic` (or `shared_key` when set). |
 | `block_size_bytes` | int | 4194304 | Chunk size in bytes for file splitting (default 4MB) |
 | `enable_compression` | bool | true | Enable zstd compression before encryption. Set to false for pre-compressed data (videos, images, archives) |
 
@@ -58,7 +59,9 @@ backup_directories:
   - path: "/etc"
 
 crypto:
-  password: "my_encryption_password"
+  # Optional: uncomment and share across machines in a trusted group (e.g. a department)
+  # to enable cross-client deduplication while keeping per-machine identities/metadata private.
+  # shared_key: "0123...cdef"
   enable_compression: true
 
 pipeline:

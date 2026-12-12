@@ -66,3 +66,9 @@ Change a peer's trust status. Valid statuses: `trusted`, `untrusted`, `blocked`.
 client listpeers
 ```
 Display all peers tracked in the server's database, showing their ID, address, public key, trust status, last seen time, and storage usage.
+
+### gen-shared-key
+```
+client gen-shared-key
+```
+Generate a random 256-bit hex key for `crypto.shared_key` in `client.yaml`. Placing the same `shared_key` on multiple machines enables cross-client deduplication within that trust group while each machine retains its own unique `mnemonic` identity and private metadata backups.

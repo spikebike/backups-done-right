@@ -102,6 +102,7 @@ func main() {
 		fmt.Println("  updateclient <id> <status> [--max=GB] Update an existing client's status/quota")
 		fmt.Println("  listclients                Show all known clients and their storage usage")
 		fmt.Println("  keygen                     Generate a new 24-word recovery mnemonic and public key")
+		fmt.Println("  gen-shared-key             Generate a random 256-bit hex key for crypto.shared_key (cross-client dedup)")
 		fmt.Println("  identity                   Show public key derived from mnemonic in config")
 		fmt.Println("  recover [destination]      Recover client database and config from server special blob")
 		flag.PrintDefaults()
@@ -122,8 +123,22 @@ func main() {
 	isUpdateClientCmd := (command == "updateclient")
 	isListClientsCmd := (command == "listclients")
 	isKeygenCmd := (command == "keygen")
+	isGenSharedKeyCmd := (command == "gen-shared-key")
 	isIdentityCmd := (command == "identity")
 	isRecoverCmd := (command == "recover")
+
+	if isGenSharedKeyCmd {
+		sharedHex, err := crypto.GenerateSharedKeyHex()
+		if err != nil {
+			log.Fatalf("Failed to generate shared key: %v", err)
+		}
+		fmt.Println("=== NEW SHARED DEDUPLICATION KEY GENERATED ===")
+		fmt.Printf("shared_key: \"%s\"\n", sharedHex)
+		fmt.Println("==============================================")
+		fmt.Println("Place this under 'crypto:' in client.yaml on all machines that should share deduplication.")
+		fmt.Println("Each machine should keep its own unique 'mnemonic' for its identity and private metadata backups.")
+		return
+	}
 
 	if isIdentityCmd {
 		if cfg.Mnemonic == "" {
@@ -164,8 +179,8 @@ func main() {
 		return
 	}
 
-	if !isStatusCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected keygen, identity, recover, status, backup, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isStatusCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected keygen, gen-shared-key, identity, recover, status, backup, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -322,7 +337,23 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
 	}
-	key := id.MasterKey
+	// masterKey protects this client's private metadata backups (client.yaml + backup.db).
+	masterKey := id.MasterKey
+
+	// dataKey encrypts file chunks and keys convergent nonces. By default it is
+	// this client's masterKey (strict per-client isolation). When crypto.shared_key
+	// is configured, all clients sharing that key deduplicate against each other
+	// while keeping distinct libp2p identities and private metadata backups.
+	dataKey := masterKey
+	if cfg.Crypto.SharedKey != "" {
+		dataKey, err = crypto.DeriveSharedKey(cfg.Crypto.SharedKey)
+		if err != nil {
+			log.Fatalf("Failed to load crypto.shared_key: %v", err)
+		}
+		if verbose {
+			log.Println("Using configured crypto.shared_key for cross-client deduplication (identities and metadata backups remain per-client).")
+		}
+	}
 
 	// Convert to libp2p key
 	edPrivKey := id.TLSCert.PrivateKey.(ed25519.PrivateKey)
@@ -370,7 +401,7 @@ func main() {
 
 	if isRecoverCmd {
 		ctx := context.Background()
-		err := runRecover(ctx, rpcClient, key, args[1:], verbose)
+		err := runRecover(ctx, rpcClient, masterKey, args[1:], verbose)
 		if err != nil {
 			log.Fatalf("Recover failed: %v", err)
 		}
@@ -600,7 +631,7 @@ func main() {
 			log.Fatalf("Failed to create restore directory: %v", err)
 		}
 
-		restorer := client.NewRestorer(database, rpcClient, key, restoreDir, verbose)
+		restorer := client.NewRestorer(database, rpcClient, dataKey, restoreDir, verbose)
 
 		ctx := context.Background()
 		absTarget, err := filepath.Abs(target)
@@ -622,7 +653,7 @@ func main() {
 			log.Fatalf("Usage: client history <file>")
 		}
 
-		restorer := client.NewRestorer(database, rpcClient, key, "", verbose)
+		restorer := client.NewRestorer(database, rpcClient, dataKey, "", verbose)
 
 		ctx := context.Background()
 		for _, target := range args[1:] {
@@ -727,7 +758,7 @@ func main() {
 		uploader := client.NewUploader(dbJobChan, uploadChan, rpcClient, uploaderThreads, batchSize, *fakeUpload, verbose, backupID, stats)
 		stateManager := client.NewStateManager(database, dbJobChan, archiveChan, verbose)
 
-		cryptoPool := client.NewCryptoPool(key, cryptoThreads, uploadChan, archiveChan, verbose, enableCompression, stats, batchSize, uploaderThreads)
+		cryptoPool := client.NewCryptoPool(dataKey, cryptoThreads, uploadChan, archiveChan, verbose, enableCompression, stats, batchSize, uploaderThreads)
 
 		if verbose {
 			log.Println("Pipeline components initialized. Starting threads...")
@@ -776,7 +807,7 @@ func main() {
 		if !*fakeUpload {
 			// Backup both the SQLite database and the configuration file as "Special" blobs
 			metadataFiles := []string{actualDBPath, *configPath}
-			err = uploadMetadata(context.Background(), metadataFiles, key, rpcClient, verbose)
+			err = uploadMetadata(context.Background(), metadataFiles, masterKey, rpcClient, verbose)
 			if err != nil {
 				log.Printf("Warning: Failed to upload metadata backup: %v", err)
 			}

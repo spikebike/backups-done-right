@@ -42,11 +42,10 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
   * **Benefit:** Guarantees Go hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768` / `SecP384r1MLKEM1024`) on *all* QUIC and TCP connections.
   * **Compatibility note:** Verify all BDR nodes (and any public IPFS DHT bootstrap peers, if public DHT stays enabled) speak `/tls/1.0.0` (standard in modern `go-libp2p`).
 
-- [ ] **1.2 Switch Convergent Nonces from Unkeyed to Keyed BLAKE3**
-  * **Where:** `internal/crypto/crypto.go` (`Encrypt`, `EncryptTo`), `internal/crypto/identity.go`
-  * **Action:** Derive a dedicated 32-byte `NonceKey` from `MasterKey` via HKDF-BLAKE3 (e.g., info `"p2p-backup-convergent-nonce"`). Compute the 24-byte nonce using keyed BLAKE3 (`blake3.New(32, nonceKey)`) instead of unkeyed `blake3.Sum256(plaintext)`.
-  * **Benefit:** Preserves 100% of single-user convergent deduplication while completely eliminating offline file-confirmation attacks against shards held by untrusted peers.
-  * **Migration note:** Existing backups encrypted with unkeyed nonces still decrypt seamlessly (since the nonce is stored in the first 24 bytes of the ciphertext); only newly uploaded chunks change their encrypted hash (causing one-time re-upload for identical files unless versioned/migrated).
+- [x] **1.2 Switch Convergent Nonces from Unkeyed to Keyed BLAKE3 (+ Optional Shared Dedup Key)**
+  * **Where:** `internal/crypto/crypto.go` (`DeriveNonceKey`, `KeyedNonce`, `GenerateSharedKeyHex`, `DeriveSharedKey`, `Encrypt`, `EncryptTo`), `internal/config/config.go`, `cmd/client/main.go`, `docs/CLIENT_CONFIG.md`, `docs/CLIENT_COMMANDS.md`
+  * **Action:** Derived a domain-separated 32-byte `NonceKey` from the active encryption key via HKDF-BLAKE3 (`"p2p-backup-convergent-nonce"`) and switched convergent nonces to keyed BLAKE3. Added optional `crypto.shared_key` (64-char hex or BIP-39 mnemonic, with `client gen-shared-key`) for opt-in cross-client deduplication within a trust group while keeping per-machine `mnemonic` identities and machine-private metadata backups (`backup.db` + `client.yaml`).
+  * **Benefit:** Eliminates offline file-confirmation attacks outside the key holder(s) while letting users choose between strict per-client isolation (default) and shared-group deduplication (e.g., sysadmin/department). Existing backups with unkeyed nonces remain backwards-compatible for `Decrypt`.
 
 - [x] **1.3 Replace Ed25519 Recovery Shard Signatures with a Symmetric MAC**
   * **Where:** `internal/crypto/identity.go` (`DeriveRecoveryMACKey`, `SignRecoveryShard`, `VerifyRecoveryShard`, `RecoveryMACSize`), `cmd/client/main.go`, `internal/server/self_backup.go`, `internal/server/rescue.go`, `tests/integration_test.go`
@@ -124,7 +123,7 @@ Use this section to capture decisions as we discuss each item:
 | Item | Decision / Notes | Target Milestone |
 | :--- | :--- | :--- |
 | 1.1 TLS-only (disable Noise) | **Done** (`internal/p2p/security.go`, applied to server, recover, client, dht-scanner) | Tier 1 |
-| 1.2 Keyed BLAKE3 convergent nonces | *Next up for discussion* | Tier 1 |
+| 1.2 Keyed BLAKE3 convergent nonces | **Done** (HKDF-derived keyed BLAKE3 nonces + optional `crypto.shared_key` + `client gen-shared-key`; metadata backups stay per-machine) | Tier 1 |
 | 1.3 Symmetric MAC for recovery shards | **Done** (64-byte keyed BLAKE3 MAC via HKDF-BLAKE3, constant-time verify) | Tier 1 |
 | 1.4 `rcmgr` resource limits | **Done** (`NewServerResourceManager` + `NewClientResourceManager`, protocol + per-peer caps) | Tier 1 |
 | 2.1 Crypto-agile identities / P-384 | *Pending discussion* | |

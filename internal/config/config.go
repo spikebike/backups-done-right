@@ -21,7 +21,8 @@ type ClientConfig struct {
 	} `yaml:"server"`
 
 	Crypto struct {
-		Password          string `yaml:"password"`
+		Password          string `yaml:"password"`            // Legacy (unused); encryption derives from mnemonic or shared_key
+		SharedKey         string `yaml:"shared_key"`          // Optional 64-char hex 256-bit key or BIP-39 mnemonic for cross-client dedup within a trust group
 		BlockSizeBytes    int    `yaml:"block_size_bytes"`
 		EnableCompression *bool  `yaml:"enable_compression"` // Defaults to true if omitted
 	} `yaml:"crypto"`
