@@ -19,39 +19,17 @@ go build -o client ./cmd/client
 
 ## 2. Create and Start the Server
 
-Keep the server's state in its own dedicated directory outside any folder you plan to back up:
+Keep the server's state in its own dedicated directory outside any folder you plan to back up, and run `server init`:
 
 ```bash
 mkdir -p ~/bdr-server
 cd ~/bdr-server
-/path/to/repo/server keygen
+/path/to/repo/server init
 ```
 
-Write down the printed 24-word **Mnemonic** somewhere safe (it is the only way to recover your server after hardware failure).
+Press **Enter** at the recovery phrase prompt to generate a new 24-word mnemonic, and accept the default listen address (`0.0.0.0:8080`). `server init` writes a starter `server.yaml` (mode `0600`) with DHT discovery, automatic peer adoption, and hourly self-backups enabled.
 
-Create a minimal `server.yaml` inside `~/bdr-server`:
-
-```yaml
-mnemonic: "word1 word2 ... word24"
-
-network:
-  listen_address: "0.0.0.0:8080"
-  enable_upnp: true
-
-storage:
-  sqlite_path: "server_state.db"
-  blob_store_dir: "server_blobs"
-  spool_dir: "server_spool"
-  queue_dir: "server_queue"
-
-discovery:
-  enabled: true        # Join the DHT and search for BDR peers
-
-adoption:
-  enabled: true        # Automatically test and adopt discovered untrusted peers
-  test_period_minutes: 60
-  challenge_pieces: 1
-```
+Write down the printed 24-word **Mnemonic** somewhere safe (it is the only way to recover your server after hardware failure — see [SERVER_DISASTER_RECOVERY.md](SERVER_DISASTER_RECOVERY.md)).
 
 Start the server:
 
@@ -140,4 +118,5 @@ From `~/bdr-client`:
 - [Client Commands & Bare-Metal Recovery](CLIENT_COMMANDS.md)
 - [Client Configuration Reference](CLIENT_CONFIG.md)
 - [Server Configuration & Machine-Class Tuning](SERVER_CONFIG.md)
+- [Server Disaster Recovery Guide](SERVER_DISASTER_RECOVERY.md)
 - [Multi-Node Swarm Testing (`swarmtest`)](SWARM_TESTING.md)

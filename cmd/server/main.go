@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
 	"capnproto.org/go/capnp/v3/rpc/transport"
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
@@ -90,27 +92,21 @@ func main() {
 			fmt.Printf("Server PQ Key Fingerprint (ML-DSA-87, Hex): %s\n", id.PQKeyFingerprint)
 			return
 
-		case "recover":
-			recoverFlags := flag.NewFlagSet("recover", flag.ExitOnError)
-			mnemonicStr := recoverFlags.String("mnemonic", "", "The 24-word recovery mnemonic")
-			recoverFlags.Parse(flag.Args()[1:])
+		case "init":
+			runServerInit(flag.Args()[1:], *configPath, v > 0)
+			return
 
-			if *mnemonicStr == "" {
-				log.Fatal("recover command requires --mnemonic")
-			}
-			destDir := ""
-			if recoverFlags.NArg() > 0 {
-				destDir = recoverFlags.Arg(0)
-			}
-			runRecover(*mnemonicStr, destDir, v > 0)
+		case "recover":
+			runServerRecover(flag.Args()[1:], *configPath, v > 0)
 			return
 
 		case "help":
 			fmt.Println("Usage: server [options] [command]")
 			fmt.Println("\nCommands:")
+			fmt.Println("  init        Interactive setup (press Enter for new server, or paste 24-word mnemonic to recover server.yaml + server_state.db from peers)")
+			fmt.Println("  recover     Recover server.yaml and server.db from surviving P2P peers (via DHT or -peer)")
 			fmt.Println("  keygen      Generate a new 24-word recovery mnemonic and public key")
 			fmt.Println("  identity    Show public key derived from mnemonic in config")
-			fmt.Println("  recover     Recover server state from P2P peers")
 			fmt.Println("  help        Show this help message")
 			fmt.Println("\nOptions:")
 			flag.PrintDefaults()
@@ -507,92 +503,241 @@ func (c *customCodec) Close() error {
 	return c.closer()
 }
 
-func runRecover(mnemonic, destDir string, verbose bool) {
-	if destDir == "" {
-		homeDir, _ := os.UserHomeDir()
-		destDir = filepath.Join(homeDir, "recovered")
-	}
+func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	cfgFlag := fs.String("config", defaultConfigPath, "Output path for server.yaml")
+	listenFlag := fs.String("listen", "0.0.0.0:8080", "Listen address (host:port)")
+	mnemFlag := fs.String("mnemonic", "", "24-word server recovery phrase (omit to prompt; leave blank to create a new server)")
+	bootFlag := fs.String("bootstrap", "", "Comma-separated DHT bootstrap multiaddrs (optional)")
+	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /bdr)")
+	peerFlag := fs.String("peer", "", "Optional comma-separated surviving peer multiaddrs to dial immediately during recovery")
+	noDHTFlag := fs.Bool("no-dht", false, "Disable DHT join during recovery")
+	freshFlag := fs.Bool("fresh", false, "Write a fresh server.yaml even when an existing mnemonic is provided (skip peer recovery)")
+	forceFlag := fs.Bool("force", false, "Overwrite an existing server.yaml")
+	verboseFlag := fs.Bool("v", topVerbose, "Enable verbose logging")
+	_, _ = parseSubcommandFlags(fs, subArgs)
 
-	id, err := crypto.DeriveIdentity(mnemonic, true)
-	if err != nil {
-		log.Fatalf("Failed to derive identity: %v", err)
-	}
-
-	p2pPrivKey := id.Libp2pPrivKey
-
-	rm, rmErr := p2p.NewServerResourceManager(4)
-	if rmErr != nil {
-		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
-	}
-
-	var recoverHostRef p2p.HostRef
-	p2pOpts := []libp2p.Option{
-		libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/8080", "/ip4/0.0.0.0/udp/8080/quic-v1"),
-		libp2p.Identity(p2pPrivKey),
-		p2p.TLSOnlySecurity(),
-		libp2p.ResourceManager(rm),
-	}
-	p2pOpts = append(p2pOpts, p2p.ServerNATOptions(&recoverHostRef, nil, true)...)
-
-	p2pHost, err := libp2p.New(p2pOpts...)
-	if err != nil {
-		log.Fatalf("Failed to start libp2p host: %v", err)
-	}
-	recoverHostRef.Set(p2pHost)
-
-	fmt.Printf("Started recover mode. P2P Host listening on:\n")
-	for _, addr := range p2pHost.Addrs() {
-		fmt.Printf("  - %s/p2p/%s\n", addr.String(), p2pHost.ID().String())
-	}
-	fmt.Println("Waiting for a peer to connect to provide the rescue shard...")
-
-	db, _ := server.InitDB(":memory:")
-	defer db.Close()
-	engine := server.NewEngine(server.EngineConfig{
-		DB:               db,
-		P2PHost:          p2pHost,
-		Verbose:          verbose,
-		MasterKey:        id.MasterKey,
-		PQTLSCert:        id.PQTLSCert,
-		PQKeyFingerprint: id.PQKeyFingerprint,
+	listenExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "listen" {
+			listenExplicit = true
+		}
 	})
 
-	done := make(chan struct{})
-	p2pHost.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
-		defer s.Close()
-		log.Printf("Peer %s connected!", s.Conn().RemotePeer())
+	reader := bufio.NewReader(os.Stdin)
+	prompt := func(label string) string {
+		fmt.Print(label)
+		line, _ := reader.ReadString('\n')
+		return strings.TrimSpace(line)
+	}
 
-		ctx := context.Background()
-		pubKeyHex, err := crypto.PubKeyHexForStream(p2pHost, s)
-		if err != nil {
-			log.Printf("Rejected non-P-384 peer %s during rescue: %v", s.Conn().RemotePeer(), err)
-			return
-		}
-		pqConn, remotePQFP, err := p2p.WrapServerStream(ctx, s, id.PQTLSCert, "")
-		if err != nil {
-			log.Printf("PQ-TLS handshake failed during rescue from %s: %v", s.Conn().RemotePeer(), err)
-			return
-		}
-		defer pqConn.Close()
-		_ = engine.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP)
+	mnemonic := strings.TrimSpace(*mnemFlag)
+	if mnemonic == "" {
+		mnemonic = prompt("Enter your 24-word server recovery phrase (or press Enter to create a new server): ")
+	}
 
-		decoder := capnp.NewDecoder(pqConn)
-		decoder.MaxMessageSize = p2p.MaxRPCMessageSize
-		encoder := capnp.NewEncoder(pqConn)
-		codec := &customCodec{decoder: decoder, encoder: encoder, closer: pqConn.Close}
-		rpcConn := capnprpc.NewConn(transport.New(codec), nil)
-		peerNode := internalrpc.PeerNode(rpcConn.Bootstrap(ctx))
+	bootstrapPeers := splitCSV(*bootFlag)
+	directPeers := splitCSV(*peerFlag)
 
-		err = engine.AttemptRescue(ctx, peerNode, s.Conn().RemotePeer(), destDir)
-		if err != nil {
-			log.Printf("Rescue from peer failed: %v", err)
-			return
+	// Path A: Fresh server setup (no mnemonic entered, or -fresh explicitly set).
+	if mnemonic == "" || *freshFlag {
+		listenAddr := *listenFlag
+		if !listenExplicit && mnemonic == "" {
+			if ans := prompt(fmt.Sprintf("Listen address [%s]: ", listenAddr)); ans != "" {
+				listenAddr = ans
+			}
 		}
 
-		log.Printf("Successfully recovered server state! See %s for details.", destDir)
-		close(done)
+		res, err := server.InitNewServer(server.NewServerInitOptions{
+			Mnemonic:          mnemonic,
+			ConfigPath:        *cfgFlag,
+			ListenAddress:     listenAddr,
+			EnableUPnP:        true,
+			DiscoveryEnabled:  !*noDHTFlag,
+			BootstrapPeers:    bootstrapPeers,
+			DHTProtocolPrefix: *prefixFlag,
+			AdoptionEnabled:   true,
+			Overwrite:         *forceFlag,
+		})
+		if err != nil {
+			log.Fatalf("Server init failed: %v", err)
+		}
+
+		if res.GeneratedMnemonic {
+			fmt.Println("\n=== NEW 24-WORD SERVER RECOVERY PHRASE GENERATED ===")
+			fmt.Printf("Mnemonic: %s\n", res.Mnemonic)
+			fmt.Println("====================================================")
+			fmt.Println("IMPORTANT: Write this phrase down safely. It is the ONLY way to recover your server after hardware failure.")
+		}
+
+		fmt.Printf("\nServer configuration written to: %s (mode 0600)\n", res.ConfigPath)
+		fmt.Printf("  Server P-384 Public Key: %s\n", res.Identity.PubKeyHex)
+		fmt.Printf("  Server ML-DSA-87 PQ Key: %s\n", res.Identity.PQKeyFingerprint)
+		fmt.Println("\nNext steps:")
+		fmt.Printf("  1. Start the server:       server -config %s\n", res.ConfigPath)
+		fmt.Println("  2. Initialize your client: client init")
+		fmt.Printf("  3. Add the client's keys to %s as admin_public_key / admin_pq_public_key and restart.\n", res.ConfigPath)
+		return
+	}
+
+	// Path B: Disaster recovery using an existing 24-word mnemonic.
+	if !*forceFlag {
+		if _, err := os.Stat(*cfgFlag); err == nil {
+			log.Fatalf("Refusing to overwrite existing %q (pass -force to overwrite during recovery)", *cfgFlag)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := server.RecoverServer(ctx, server.RecoverServerOptions{
+		Mnemonic:          mnemonic,
+		ListenAddress:     *listenFlag,
+		ConfigPath:        *cfgFlag,
+		InstallInPlace:    true,
+		EnableDHT:         !*noDHTFlag,
+		BootstrapPeers:    bootstrapPeers,
+		DHTProtocolPrefix: *prefixFlag,
+		DirectPeers:       directPeers,
+		EnableUPnP:        true,
+		Verbose:           *verboseFlag,
+		OnListening:       printRecoveryListeningBanner,
 	})
+	if err != nil {
+		log.Fatalf("Server recovery failed: %v", err)
+	}
 
-	<-done
-	os.Exit(0)
+	fmt.Println("\n=== SERVER RECOVERY COMPLETE ===")
+	fmt.Printf("  Recovered From Peer:     %s\n", res.RecoveredFrom.String())
+	fmt.Printf("  Server Peer ID:          %s\n", res.PeerID.String())
+	fmt.Printf("  Server P-384 Public Key: %s\n", res.Identity.PubKeyHex)
+	fmt.Printf("  Server ML-DSA-87 PQ Key: %s\n", res.Identity.PQKeyFingerprint)
+	if res.RecoveredConfig {
+		fmt.Printf("  Recovered Config:        %s (mode 0600)\n", res.ConfigPath)
+	} else {
+		fmt.Printf("  Generated Config:        %s (mode 0600; bundle had no server.yaml)\n", res.ConfigPath)
+	}
+	fmt.Printf("  Recovered Database:      %s (mode 0600)\n", res.DBPath)
+	fmt.Println("================================")
+	fmt.Println("\nNext step:")
+	fmt.Printf("  Start your recovered server: server -config %s\n", res.ConfigPath)
+}
+
+func runServerRecover(subArgs []string, defaultConfigPath string, topVerbose bool) {
+	fs := flag.NewFlagSet("recover", flag.ExitOnError)
+	mnemFlag := fs.String("mnemonic", "", "24-word server recovery phrase (omit to prompt interactively)")
+	listenFlag := fs.String("listen", "0.0.0.0:8080", "Listen address (host:port)")
+	cfgFlag := fs.String("config", defaultConfigPath, "Target server.yaml path when -in-place is set")
+	inPlaceFlag := fs.Bool("in-place", false, "Install recovered server.yaml and server.db directly into their configured paths")
+	bootFlag := fs.String("bootstrap", "", "Comma-separated DHT bootstrap multiaddrs (optional)")
+	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /bdr)")
+	peerFlag := fs.String("peer", "", "Optional comma-separated surviving peer multiaddrs to dial immediately")
+	noDHTFlag := fs.Bool("no-dht", false, "Disable DHT join during recovery")
+	verboseFlag := fs.Bool("v", topVerbose, "Enable verbose logging")
+	posArgs, _ := parseSubcommandFlags(fs, subArgs)
+
+	mnemonic := strings.TrimSpace(*mnemFlag)
+	if mnemonic == "" {
+		reader := bufio.NewReader(os.Stdin)
+		fmt.Print("Enter your 24-word server recovery phrase: ")
+		line, _ := reader.ReadString('\n')
+		mnemonic = strings.TrimSpace(line)
+	}
+	if mnemonic == "" {
+		log.Fatal("Recovery phrase is required.")
+	}
+
+	destDir := ""
+	if len(posArgs) > 0 {
+		destDir = posArgs[0]
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := server.RecoverServer(ctx, server.RecoverServerOptions{
+		Mnemonic:          mnemonic,
+		ListenAddress:     *listenFlag,
+		ConfigPath:        *cfgFlag,
+		DestDir:           destDir,
+		InstallInPlace:    *inPlaceFlag,
+		EnableDHT:         !*noDHTFlag,
+		BootstrapPeers:    splitCSV(*bootFlag),
+		DHTProtocolPrefix: *prefixFlag,
+		DirectPeers:       splitCSV(*peerFlag),
+		EnableUPnP:        true,
+		Verbose:           *verboseFlag,
+		OnListening:       printRecoveryListeningBanner,
+	})
+	if err != nil {
+		log.Fatalf("Server recovery failed: %v", err)
+	}
+
+	fmt.Println("\n=== SERVER RECOVERY COMPLETE ===")
+	fmt.Printf("  Recovered From Peer: %s\n", res.RecoveredFrom.String())
+	if *inPlaceFlag {
+		fmt.Printf("  Config Installed:    %s (mode 0600)\n", res.ConfigPath)
+		fmt.Printf("  Database Installed:  %s (mode 0600)\n", res.DBPath)
+		fmt.Printf("\nStart your recovered server with:\n  server -config %s\n", res.ConfigPath)
+	} else {
+		fmt.Printf("  Extracted To:        %s\n", res.DestDir)
+		if res.ConfigPath != "" {
+			fmt.Printf("  Recovered Config:    %s (mode 0600)\n", res.ConfigPath)
+		}
+		fmt.Printf("  Recovered Database:  %s (mode 0600)\n", res.DBPath)
+	}
+	fmt.Println("================================")
+}
+
+func printRecoveryListeningBanner(h host.Host) {
+	fmt.Println("\n=== Server Recovery Mode Active ===")
+	fmt.Printf("Peer ID: %s\n", h.ID().String())
+	fmt.Println("Listening on:")
+	for _, addr := range h.Addrs() {
+		fmt.Printf("  - %s/p2p/%s\n", addr.String(), h.ID().String())
+	}
+	fmt.Println("Joining DHT and waiting for a surviving peer to deliver the rescue shard (Ctrl+C to cancel)...")
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flagArgs = append(flagArgs, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+				if f := fs.Lookup(name); f != nil {
+					isBool := false
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+						isBool = true
+					}
+					if !isBool && i+1 < len(args) {
+						i++
+						flagArgs = append(flagArgs, args[i])
+					}
+				}
+			}
+			continue
+		}
+		posArgs = append(posArgs, arg)
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, err
+	}
+	return append(posArgs, fs.Args()...), nil
 }

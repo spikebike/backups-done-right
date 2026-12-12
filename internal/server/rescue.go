@@ -138,7 +138,11 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 			continue
 		}
 		outPath := filepath.Join(destDir, cleanName)
-		outFile, err := os.Create(outPath)
+		perm := os.FileMode(0644)
+		if cleanName == "server.yaml" || cleanName == "server.db" {
+			perm = 0600
+		}
+		outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
 			return fmt.Errorf("failed to create recovered file %s: %w", outPath, err)
 		}
