@@ -37,17 +37,25 @@ func (e *Engine) runRepairCycle(ctx context.Context) {
 	}
 
 	// 1. Identify "Dead" Peers and mark their pieces as lost.
-	// A peer is dead if it hasn't been seen for PeerEvictionHours.
+	// A peer is dead if it hasn't been seen for PeerEvictionDuration (default 24h).
+	evictionSecs := int64(e.PeerEvictionDuration.Seconds())
+	if evictionSecs <= 0 {
+		if e.PeerEvictionHours > 0 {
+			evictionSecs = int64(e.PeerEvictionHours) * 3600
+		} else {
+			evictionSecs = 24 * 3600
+		}
+	}
 	_, err := e.DB.ExecContext(ctx, `
 		UPDATE outbound_pieces 
 		SET status = 'lost' 
 		WHERE status = 'uploaded' 
 		AND peer_id IN (
 			SELECT id FROM peers 
-			WHERE last_seen < datetime('now', '-' || ? || ' hours')
+			WHERE last_seen < datetime('now', '-' || ? || ' seconds')
 			AND status != 'blocked'
 		)
-	`, e.PeerEvictionHours)
+	`, evictionSecs)
 	if err != nil {
 		log.Printf("RepairWorker: failed to evict dead peers: %v", err)
 	}

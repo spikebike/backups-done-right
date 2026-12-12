@@ -1,0 +1,67 @@
+# Interactive Hardware-Failure Disaster Recovery Scenario (~4-6 minutes)
+# Run with:
+#   go build -o swarmtest ./cmd/swarmtest && ./swarmtest -config scenarios/disaster_recovery.yaml
+#
+# What this scenario proves end-to-end:
+#   1. 4 trusted pairs upload 128 files each; 2 untrusted peers adopt and ramp tiers
+#      until all shards reach 5/5 (100% P2P replication, local shards purged).
+#   2. Peer p1 snapshots its server_state.db into a mirrored special recovery shard.
+#   3. HARDWARE FAILURE: p1 is killed and its ENTIRE server directory (server_state.db,
+#      blobs/, queue/, spool/) is deleted from disk!
+#   4. p1 stays offline briefly within its grace period (grace_period_seconds: 120) so
+#      surviving peers detect the outage without unfairly demoting p1's trust tier.
+#   5. REINSTALL: a bare server starts on a brand-new port with ONLY p1's 24-word mnemonic,
+#      joins the private DHT, waits for a surviving peer to connect, and runs AttemptRescue
+#      to recover MAC-verified server.db.
+#   6. Reborn p1 boots from recovered server.db with an EMPTY blobs/ directory, reconciles
+#      stale hosted_shards, restores all 128 client files byte-for-byte via Reed-Solomon
+#      reconstruction from surviving peers, and resumes hosting pieces in the swarm.
+
+name: "disaster-recovery-hardware-failure"
+trusted_peers: 4
+untrusted_peers: 2
+files_per_client: 128
+file_size_bytes: 49152
+protocol_prefix: "/bdr-recovery/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 3
+  parity_shards_k: 2
+  piece_size_bytes: 262144
+  challenges_per_piece: 8
+  keep_local_copy: false
+
+adoption:
+  enabled: true
+  test_period_seconds: 20
+  stages: 3
+  challenge_pieces: 1
+  poll_interval_seconds: 4
+
+workers:
+  outbound_interval_seconds: 4
+  challenge_interval_seconds: 4
+  discovery_interval_seconds: 8
+  repair_interval_seconds: 20
+
+trust_ramp:
+  tiers:
+    - { min_age_seconds: 0,   min_pass_streak: 0, max_pieces: 4 }
+    - { min_age_seconds: 45,  min_pass_streak: 2, max_pieces: 16 }
+    - { min_age_seconds: 90,  min_pass_streak: 4, max_pieces: 64 }
+    - { min_age_seconds: 135, min_pass_streak: 6, max_pieces: 0 }
+
+phases:
+  phase1_settle_timeout_seconds: 120
+  phase2_converge_timeout_seconds: 480
+  kill_peers_before_restore: 0
+  status_interval_seconds: 10
+  verbose_nodes: false
+
+disaster_recovery:
+  enabled: true
+  target_peer: "p1"
+  offline_seconds: 15
+  grace_period_seconds: 120
+  eviction_seconds: 300
+  recovery_timeout_seconds: 90

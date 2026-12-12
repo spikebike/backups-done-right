@@ -54,6 +54,15 @@ type ScenarioConfig struct {
 		StatusIntervalSeconds        int  `yaml:"status_interval_seconds"`
 		VerboseNodes                 bool `yaml:"verbose_nodes"`
 	} `yaml:"phases"`
+
+	DisasterRecovery struct {
+		Enabled                bool   `yaml:"enabled"`
+		TargetPeer             string `yaml:"target_peer"`              // Peer to completely wipe & recover (default "p1")
+		OfflineSeconds         int    `yaml:"offline_seconds"`          // Duration target stays offline before reinstall (within grace period)
+		GracePeriodSeconds     int    `yaml:"grace_period_seconds"`     // Offline grace period before trust-tier demotion
+		EvictionSeconds        int    `yaml:"eviction_seconds"`         // Eviction window before RepairWorker marks pieces lost
+		RecoveryTimeoutSeconds int    `yaml:"recovery_timeout_seconds"` // Max wait for a surviving peer to connect and deliver the recovery shard
+	} `yaml:"disaster_recovery"`
 }
 
 // LoadScenarioConfig reads a YAML swarm scenario file and applies sensible defaults.
@@ -131,6 +140,23 @@ func (c *ScenarioConfig) ApplyDefaults() {
 	}
 	if c.Phases.StatusIntervalSeconds <= 0 {
 		c.Phases.StatusIntervalSeconds = 5
+	}
+	if c.DisasterRecovery.Enabled {
+		if c.DisasterRecovery.TargetPeer == "" {
+			c.DisasterRecovery.TargetPeer = "p1"
+		}
+		if c.DisasterRecovery.OfflineSeconds <= 0 {
+			c.DisasterRecovery.OfflineSeconds = 4
+		}
+		if c.DisasterRecovery.GracePeriodSeconds <= 0 {
+			c.DisasterRecovery.GracePeriodSeconds = 60
+		}
+		if c.DisasterRecovery.EvictionSeconds <= 0 {
+			c.DisasterRecovery.EvictionSeconds = 120
+		}
+		if c.DisasterRecovery.RecoveryTimeoutSeconds <= 0 {
+			c.DisasterRecovery.RecoveryTimeoutSeconds = 60
+		}
 	}
 }
 

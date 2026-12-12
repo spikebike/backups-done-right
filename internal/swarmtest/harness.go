@@ -52,6 +52,7 @@ type PeerNode struct {
 	Name           string
 	Role           string // "trusted" or "untrusted"
 	Dir            string
+	Mnemonic       string
 	Identity       *crypto.DerivedIdentity
 	Host           host.Host
 	ListenAddr     string // /ip4/127.0.0.1/tcp/<port>/p2p/<peerID>
@@ -226,6 +227,8 @@ func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, with
 
 	nodeCtx, nodeCancel := context.WithCancel(parentCtx)
 
+	graceDur := time.Duration(c.Cfg.DisasterRecovery.GracePeriodSeconds) * time.Second
+	evictDur := time.Duration(c.Cfg.DisasterRecovery.EvictionSeconds) * time.Second
 	engine := server.NewEngine(server.EngineConfig{
 		DB:                        db,
 		SQLitePath:                dbPath,
@@ -246,6 +249,8 @@ func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, with
 		GCIntervalMinutes:         60,
 		SelfBackupIntervalMinutes: 60,
 		PeerEvictionHours:         24,
+		PeerEvictionDuration:      evictDur,
+		PeerGracePeriod:           graceDur,
 		MaxConcurrentStreams:      16,
 		MasterKey:                 idSrv.MasterKey,
 		PQTLSCert:                 idSrv.PQTLSCert,
@@ -304,6 +309,7 @@ func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, with
 		Name:          name,
 		Role:          role,
 		Dir:           nodeDir,
+		Mnemonic:      mSrv,
 		Identity:      idSrv,
 		Host:          h,
 		ListenAddr:    listenAddr,
@@ -635,6 +641,13 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 			return true
 		}); err != nil {
 			return fmt.Errorf("Phase 2 did not converge: %w", err)
+		}
+	}
+
+	// --- PHASE 2.5 (Optional): Catastrophic Hardware Failure & Bare-Metal Mnemonic Recovery ---
+	if cfg.DisasterRecovery.Enabled {
+		if err := c.runDisasterRecoveryPhase(ctx, trustedNodes, untrustedNodes); err != nil {
+			return fmt.Errorf("Disaster Recovery phase failed: %w", err)
 		}
 	}
 

@@ -108,7 +108,10 @@ type ServerConfig struct {
 		MaxStorageGB               int     `yaml:"max_storage_gb"`               // Maximum total disk space to use for all shards
 		GCIntervalMinutes          int     `yaml:"gc_interval_minutes"`          // How often to run the GC worker
 		SelfBackupIntervalMinutes  int     `yaml:"self_backup_interval_minutes"` // How often to backup the server's own database
-		PeerEvictionHours          int     `yaml:"peer_eviction_hours"`          // Hours before a peer is considered dead and its data migrated
+		PeerEvictionHours          int      `yaml:"peer_eviction_hours"`          // Hours before a peer is considered dead and its data migrated (default 24h)
+		PeerEvictionSeconds        int      `yaml:"peer_eviction_seconds"`        // Optional seconds override for accelerated testing
+		PeerGracePeriodHours       int      `yaml:"peer_grace_period_hours"`      // Hours an offline peer is spared trust-tier demotion during hardware repair (default 12h)
+		PeerGracePeriodSeconds     int      `yaml:"peer_grace_period_seconds"`    // Optional seconds override for accelerated testing
 		UntrustedPeerUploadLimitMB int      `yaml:"untrusted_peer_upload_limit_mb"`
 		BasePieceBuffer            int      `yaml:"base_piece_buffer"`
 		S3                         S3Config `yaml:"s3"`

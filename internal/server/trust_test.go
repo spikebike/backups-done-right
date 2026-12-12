@@ -302,3 +302,58 @@ func TestOutboundWorkerEnforcesGraduatedTrustQuota(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified tier ramp")
 }
+
+func TestOfflineGracePeriodPreservesTrustTierThenDemotesAfterExpiry(t *testing.T) {
+	ctx := context.Background()
+	db, err := InitDB(filepath.Join(t.TempDir(), "grace.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	e := &Engine{
+		DB:              db,
+		PeerGracePeriod: 12 * time.Hour,
+	}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	trustedSince := formatSQLiteTime(now.Add(-96 * time.Hour))
+
+	res, err := db.ExecContext(ctx, `
+		INSERT INTO peers (public_key, ip_address, status, is_manual, source, trust_tier, trusted_since, challenge_pass_streak)
+		VALUES ('dht-grace-peer', '/ip4/93.184.216.34/udp/4001/quic-v1', 'trusted', 0, 'dht', 2, ?, 25)
+	`, trustedSince)
+	if err != nil {
+		t.Fatalf("insert peer: %v", err)
+	}
+	peerID, _ := res.LastInsertId()
+
+	readState := func() (tier, streak int) {
+		_ = db.QueryRowContext(ctx, "SELECT trust_tier, challenge_pass_streak FROM peers WHERE id = ?", peerID).Scan(&tier, &streak)
+		return
+	}
+
+	// Outage begins at T=0; repeated unavailable checks within 12h grace period MUST preserve tier=2 & streak=25!
+	e.updatePeerTrustOnChallenge(ctx, peerID, "unavailable", now)
+	e.updatePeerTrustOnChallenge(ctx, peerID, "unavailable", now.Add(6*time.Hour))
+	e.updatePeerTrustOnChallenge(ctx, peerID, "unavailable", now.Add(11*time.Hour))
+	tier, streak := readState()
+	if tier != 2 || streak != 25 {
+		t.Fatalf("within 12h grace period: expected tier=2 streak=25, got tier=%d streak=%d", tier, streak)
+	}
+
+	// Peer recovers before grace period ends -> passing a challenge clears offline_since without any penalty!
+	e.updatePeerTrustOnChallenge(ctx, peerID, "pass", now.Add(11*time.Hour+30*time.Minute))
+	tier, streak = readState()
+	if tier != 2 || streak != 26 {
+		t.Fatalf("after recovery within grace period: expected tier=2 streak=26, got tier=%d streak=%d", tier, streak)
+	}
+
+	// Now simulate a prolonged outage EXCEEDING the 12h grace period -> demotes tier 2 -> 1 and resets streak!
+	t2 := now.Add(24 * time.Hour)
+	e.updatePeerTrustOnChallenge(ctx, peerID, "unavailable", t2)
+	e.updatePeerTrustOnChallenge(ctx, peerID, "unavailable", t2.Add(13*time.Hour))
+	tier, streak = readState()
+	if tier != 1 || streak != 0 {
+		t.Fatalf("after 13h outage past 12h grace period: expected tier=1 streak=0, got tier=%d streak=%d", tier, streak)
+	}
+}

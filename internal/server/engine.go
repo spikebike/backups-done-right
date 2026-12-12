@@ -48,6 +48,8 @@ type Engine struct {
 	GCIntervalMinutes          int
 	SelfBackupIntervalMinutes  int
 	PeerEvictionHours          int
+	PeerEvictionDuration       time.Duration
+	PeerGracePeriod            time.Duration
 	MaxStorageBytes            int64
 	UntrustedPeerUploadLimitMB int64
 	BasePieceBuffer            int
@@ -122,6 +124,8 @@ type EngineConfig struct {
 	GCIntervalMinutes          int
 	SelfBackupIntervalMinutes  int
 	PeerEvictionHours          int
+	PeerEvictionDuration       time.Duration // Overrides PeerEvictionHours when > 0 (default 24h)
+	PeerGracePeriod            time.Duration // Offline grace period before trust-tier demotion (default 12h)
 	BasePieceBuffer            int
 	MaxStorageGB               int
 	MaxUploadKBPS              int
@@ -252,6 +256,22 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if repairInterval <= 0 {
 		repairInterval = 15 * time.Minute
 	}
+	evictionDur := cfg.PeerEvictionDuration
+	if evictionDur <= 0 {
+		if cfg.PeerEvictionHours > 0 {
+			evictionDur = time.Duration(cfg.PeerEvictionHours) * time.Hour
+		} else {
+			evictionDur = 24 * time.Hour
+		}
+	}
+	gracePeriod := cfg.PeerGracePeriod
+	if gracePeriod < 0 {
+		gracePeriod = 0
+	} else if gracePeriod == 0 && cfg.PeerEvictionDuration == 0 && cfg.PeerEvictionHours == 0 {
+		gracePeriod = 12 * time.Hour
+	} else if gracePeriod == 0 && evictionDur > 0 {
+		gracePeriod = evictionDur / 2
+	}
 	trustTiers := cfg.TrustTiers
 	if len(trustTiers) == 0 {
 		trustTiers = DefaultTrustTiers()
@@ -278,6 +298,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		GCIntervalMinutes:          cfg.GCIntervalMinutes,
 		SelfBackupIntervalMinutes:  cfg.SelfBackupIntervalMinutes,
 		PeerEvictionHours:          cfg.PeerEvictionHours,
+		PeerEvictionDuration:       evictionDur,
+		PeerGracePeriod:            gracePeriod,
 		MaxStorageBytes:            maxBytes,
 		BasePieceBuffer:            cfg.BasePieceBuffer,
 		ChallengesPerPiece:         cfg.ChallengesPerPiece,
@@ -336,6 +358,75 @@ func (e *Engine) EffectiveAdoptionPeriod() time.Duration {
 		return time.Duration(e.AdoptionPeriodMinutes) * time.Minute
 	}
 	return 0
+}
+
+// SealActiveShard seals the currently open shard (if it has buffered bytes)
+// and triggers erasure coding + distribution to peers so tail data does not
+// remain local-only until a full ShardSize boundary is reached.
+func (e *Engine) SealActiveShard(ctx context.Context) (int64, error) {
+	e.mu.Lock()
+	if e.activeShardID == 0 || e.activeShardSize == 0 {
+		e.mu.Unlock()
+		return 0, nil
+	}
+	shardID := e.activeShardID
+	totalPieces := e.DataShards + e.ParityShards
+	if _, err := e.DB.ExecContext(ctx, "UPDATE shards SET size = ?, status = 'sealed', total_pieces = ? WHERE id = ?", e.activeShardSize, totalPieces, shardID); err != nil {
+		e.mu.Unlock()
+		return 0, err
+	}
+	res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
+	if err != nil {
+		e.mu.Unlock()
+		return 0, err
+	}
+	e.activeShardID, _ = res.LastInsertId()
+	e.activeShardSize = 0
+	e.mu.Unlock()
+
+	e.wg.Add(1)
+	go e.sealShard(shardID)
+	return shardID, nil
+}
+
+// ReconcileHostedShards verifies that every hosted_shards row still exists in
+// the local BlobStore. After a hardware failure + DB recovery onto a blank disk,
+// this purges stale metadata for wiped peer pieces and updates per-peer storage
+// accounting so the reborn server does not report missing pieces as hosted.
+func (e *Engine) ReconcileHostedShards(ctx context.Context) int {
+	if e.DB == nil || e.BlobStore == nil {
+		return 0
+	}
+	rows, err := e.DB.QueryContext(ctx, "SELECT hash, peer_id, size FROM hosted_shards")
+	if err != nil {
+		return 0
+	}
+	type hostedRow struct {
+		hash   string
+		peerID int64
+		size   int64
+	}
+	var stale []hostedRow
+	for rows.Next() {
+		var r hostedRow
+		if err := rows.Scan(&r.hash, &r.peerID, &r.size); err == nil {
+			if _, statErr := e.BlobStore.Stat(ctx, "peer_"+r.hash); statErr != nil {
+				stale = append(stale, r)
+			}
+		}
+	}
+	rows.Close()
+
+	for _, r := range stale {
+		_, _ = e.DB.ExecContext(ctx, "DELETE FROM hosted_shards WHERE hash = ? AND peer_id = ?", r.hash, r.peerID)
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET current_storage_size = MAX(0, current_storage_size - ?), current_shards = MAX(0, current_shards - 1) WHERE id = ?",
+			r.size, r.peerID)
+	}
+	if len(stale) > 0 {
+		log.Printf("ReconcileHostedShards: removed %d missing hosted shard records from recovered DB", len(stale))
+	}
+	return len(stale)
 }
 
 // Wait blocks until all background tasks (like encoding) are finished.

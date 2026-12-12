@@ -1,0 +1,49 @@
+# Fast automated Hardware-Failure Disaster Recovery Scenario (~30 seconds)
+name: "fast-disaster-recovery"
+trusted_peers: 4
+untrusted_peers: 2
+files_per_client: 128
+file_size_bytes: 32768
+protocol_prefix: "/bdr-fast-recovery/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 3
+  parity_shards_k: 2
+  piece_size_bytes: 262144
+  challenges_per_piece: 8
+  keep_local_copy: false
+
+adoption:
+  enabled: true
+  test_period_seconds: 2
+  stages: 3
+  challenge_pieces: 1
+  poll_interval_seconds: 1
+
+workers:
+  outbound_interval_seconds: 1
+  challenge_interval_seconds: 1
+  discovery_interval_seconds: 2
+  repair_interval_seconds: 5
+
+trust_ramp:
+  tiers:
+    - { min_age_seconds: 0, min_pass_streak: 0, max_pieces: 4 }
+    - { min_age_seconds: 2, min_pass_streak: 1, max_pieces: 16 }
+    - { min_age_seconds: 4, min_pass_streak: 2, max_pieces: 64 }
+    - { min_age_seconds: 6, min_pass_streak: 3, max_pieces: 0 }
+
+phases:
+  phase1_settle_timeout_seconds: 60
+  phase2_converge_timeout_seconds: 120
+  kill_peers_before_restore: 0
+  status_interval_seconds: 3
+  verbose_nodes: false
+
+disaster_recovery:
+  enabled: true
+  target_peer: "p1"
+  offline_seconds: 4
+  grace_period_seconds: 30
+  eviction_seconds: 120
+  recovery_timeout_seconds: 45

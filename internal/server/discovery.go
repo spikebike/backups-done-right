@@ -8,6 +8,7 @@ import (
 
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/discovery"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
@@ -197,26 +198,41 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 }
 
 func (e *Engine) retryKnownPeers(ctx context.Context) {
-	// Query peers that haven't been seen in 15 minutes or never
-	// We prioritize those manually added or storing our shards
-	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, first_seen, is_manual, current_shards FROM peers WHERE last_seen IS NULL OR last_seen < datetime('now', '-15 minutes')")
+	// Query peers that haven't been seen recently or are not currently connected,
+	// prioritizing manually added or data-bearing peers (and enabling reborn
+	// peers in recovery mode to be discovered and dialed via the DHT).
+	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, first_seen, is_manual, current_shards FROM peers WHERE status != 'blocked'")
 	if err != nil {
 		log.Printf("DiscoveryWorker: failed to query known peers for retry: %v", err)
 		return
 	}
 	defer rows.Close()
 
+	type retryPeer struct {
+		id            int64
+		addrStr       string
+		pubKeyHex     string
+		firstSeenStr  string
+		isManual      int
+		currentShards int
+	}
+	var candidates []retryPeer
 	for rows.Next() {
-		var id int64
-		var addrStr, pubKeyHex, firstSeenStr string
-		var isManual int
-		var currentShards int
-		if err := rows.Scan(&id, &addrStr, &pubKeyHex, &firstSeenStr, &isManual, &currentShards); err != nil {
-			continue
+		var c retryPeer
+		if err := rows.Scan(&c.id, &c.addrStr, &c.pubKeyHex, &c.firstSeenStr, &c.isManual, &c.currentShards); err == nil {
+			candidates = append(candidates, c)
 		}
+	}
+	rows.Close()
+
+	for _, c := range candidates {
+		id, addrStr, pubKeyHex, firstSeenStr, isManual, currentShards := c.id, c.addrStr, c.pubKeyHex, c.firstSeenStr, c.isManual, c.currentShards
 
 		pid, err := crypto.PeerIDFromPubKeyHex(pubKeyHex)
 		if err != nil {
+			continue
+		}
+		if e.Host.Network().Connectedness(pid) == network.Connected {
 			continue
 		}
 
@@ -250,12 +266,16 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 					}
 					_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET ip_address = ? WHERE id = ?", newAddr, id)
 
-					// Re-dial with full info from DHT
+					// Re-dial with full info from DHT and open /bdr/rpc/2.0.0 so a
+					// recovering peer receives our PeerNode capability for AttemptRescue.
 					if err := e.Host.Connect(ctx, newInfo); err == nil {
 						if e.Verbose {
 							log.Printf("DiscoveryWorker: Successfully connected to moved peer %s via DHT", pubKeyHex)
 						}
-						_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET last_seen = CURRENT_TIMESTAMP WHERE id = ?", id)
+						_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET last_seen = CURRENT_TIMESTAMP, offline_since = NULL WHERE id = ?", id)
+						if cli, dialErr := e.GetOrDialPeer(ctx, id); dialErr == nil {
+							cli.Close()
+						}
 						continue
 					}
 				}
@@ -270,11 +290,14 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 			continue
 		}
 
-		// Success! Mark as seen 
+		// Success! Mark as seen and open RPC channel if needed.
 		if e.Verbose {
 			log.Printf("DiscoveryWorker: Successfully reconnected to known peer %s", pubKeyHex)
 		}
-		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET last_seen = CURRENT_TIMESTAMP WHERE id = ?", id)
+		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET last_seen = CURRENT_TIMESTAMP, offline_since = NULL WHERE id = ?", id)
+		if cli, dialErr := e.GetOrDialPeer(ctx, id); dialErr == nil {
+			cli.Close()
+		}
 	}
 }
 

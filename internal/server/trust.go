@@ -271,11 +271,12 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 	var trustTier, passStreak, failCount int
 	var trustedSince sql.NullString
 	var firstSeen sql.NullString
+	var offlineSince sql.NullString
 
 	err := e.DB.QueryRowContext(ctx, `
-		SELECT is_manual, source, trust_tier, challenge_pass_streak, challenge_fail_count, trusted_since, first_seen
+		SELECT is_manual, source, trust_tier, challenge_pass_streak, challenge_fail_count, trusted_since, first_seen, offline_since
 		FROM peers WHERE id = ?
-	`, peerID).Scan(&isManual, &source, &trustTier, &passStreak, &failCount, &trustedSince, &firstSeen)
+	`, peerID).Scan(&isManual, &source, &trustTier, &passStreak, &failCount, &trustedSince, &firstSeen, &offlineSince)
 	if err != nil {
 		return
 	}
@@ -298,11 +299,17 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			}
 		}
 		_, _ = e.DB.ExecContext(ctx,
-			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",
+			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ?, offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
 			passStreak, newTier, peerID)
 
+	case "ok":
+		// Successful upload/contact clears any offline grace-period tracking.
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+			peerID)
+
 	case "fail":
-		// Cryptographic proof that the peer returned wrong/corrupted bytes.
+		// Cryptographic proof that the peer returned wrong/corrupted bytes (no grace period).
 		passStreak = 0
 		failCount++
 		newTier := trustTier
@@ -316,17 +323,33 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			}
 		}
 		_, _ = e.DB.ExecContext(ctx,
-			"UPDATE peers SET challenge_pass_streak = ?, challenge_fail_count = ?, trust_tier = ? WHERE id = ?",
+			"UPDATE peers SET challenge_pass_streak = ?, challenge_fail_count = ?, trust_tier = ?, offline_since = NULL WHERE id = ?",
 			passStreak, failCount, newTier, peerID)
 
 	case "unavailable":
-		// Peer was temporarily unreachable: reset streak and step down one tier
-		// (floored at 0) so unreliable peers cannot accumulate trust.
+		// Track when this outage started so brief hardware repairs / reboots
+		// within PeerGracePeriod do not unfairly wipe a peer's trust tier.
+		offAt := parseSQLiteTime(offlineSince.String)
+		if offAt.IsZero() {
+			offAt = now.UTC()
+			_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET offline_since = ? WHERE id = ?", formatSQLiteTime(offAt), peerID)
+		}
+
+		if e.PeerGracePeriod > 0 && now.UTC().Sub(offAt) < e.PeerGracePeriod {
+			if e.Verbose {
+				log.Printf("TrustRamp: Peer %d unavailable (%s / %s grace period) — preserving trust_tier=%d",
+					peerID, now.UTC().Sub(offAt).Round(time.Second), e.PeerGracePeriod, trustTier)
+			}
+			return
+		}
+
+		// Grace period elapsed: reset streak and step down one tier (floored at 0)
+		// so prolonged outages gradually reduce a peer's trust allocation.
 		passStreak = 0
 		newTier := trustTier
 		if isDHTPeer && newTier > 0 {
 			newTier--
-			log.Printf("TrustRamp: Peer %d stepped down to trust_tier=%d after unavailability", peerID, newTier)
+			log.Printf("TrustRamp: Peer %d stepped down to trust_tier=%d after unavailability past grace period", peerID, newTier)
 		}
 		_, _ = e.DB.ExecContext(ctx,
 			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",

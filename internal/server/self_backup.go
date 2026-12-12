@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -53,11 +52,19 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 		log.Println("SelfBackupWorker: Starting backup of server database...")
 	}
 
-	// 1. Create a consistent snapshot using VACUUM INTO
-	tempSnapshot := filepath.Join(os.TempDir(), fmt.Sprintf("server_backup_%d.db", time.Now().Unix()))
+	// 1. Create a consistent snapshot using VACUUM INTO with a unique temp path
+	// (avoids filename collisions when multiple peers run self-backup in the same second).
+	tmpFile, err := os.CreateTemp("", "server_backup_*.db")
+	if err != nil {
+		log.Printf("SelfBackupWorker: failed to allocate snapshot path: %v", err)
+		return
+	}
+	tempSnapshot := tmpFile.Name()
+	tmpFile.Close()
+	_ = os.Remove(tempSnapshot)
 	defer os.Remove(tempSnapshot)
 
-	_, err := e.DB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", tempSnapshot))
+	_, err = e.DB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", tempSnapshot))
 	if err != nil {
 		log.Printf("SelfBackupWorker: failed to create snapshot: %v", err)
 		return

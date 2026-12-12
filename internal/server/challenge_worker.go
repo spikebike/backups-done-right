@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -118,6 +119,21 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 	status := "fail"
 	if err != nil {
 		log.Printf("ChallengeWorker: ChallengePiece RPC to peer %d failed: %v", ch.peerID, err)
+		if isRemotePieceMissingErr(err) {
+			// The remote peer is online but no longer has this piece (e.g. after a
+			// hardware failure + bare-metal DB recovery onto an empty disk). Mark
+			// the piece 'lost' so RepairWorker + OutboundWorker automatically
+			// re-replicate it back onto the peer (or another healthy peer).
+			_, _ = e.DB.ExecContext(ctx,
+				"UPDATE outbound_pieces SET status = 'lost' WHERE shard_id = ? AND piece_index = ? AND peer_id = ? AND status = 'uploaded'",
+				ch.shardID, ch.pieceIndex, ch.peerID)
+			_, _ = e.DB.ExecContext(ctx,
+				"DELETE FROM piece_challenges WHERE shard_id = ? AND piece_index = ? AND peer_id = ?",
+				ch.shardID, ch.pieceIndex, ch.peerID)
+			_, _ = e.DB.ExecContext(ctx,
+				"UPDATE peers SET outbound_storage_size = MAX(0, outbound_storage_size - ?) WHERE id = ?",
+				e.PieceSize(), ch.peerID)
+		}
 		status = "unavailable"
 	} else if bytes.Equal(receivedData, ch.expectedData) {
 		status = "pass"
@@ -231,6 +247,19 @@ func (e *Engine) replenishPool(ctx context.Context) {
 			log.Printf("ChallengeWorker: Replenished %d challenges for Peer %d Piece %d", e.ChallengesPerPiece, t.peerID, t.pieceIndex)
 		}
 	}
+}
+
+// isRemotePieceMissingErr reports whether a ChallengePiece RPC error indicates
+// that the remote peer is reachable and explicitly does not have the piece on disk.
+func isRemotePieceMissingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not actively tracked") ||
+		strings.Contains(msg, "no such file") ||
+		strings.Contains(msg, "failed to stat shard file") ||
+		strings.Contains(msg, "not found")
 }
 
 // padToTargetPieceSize pads data with zeros to reach targetSize if it's smaller.

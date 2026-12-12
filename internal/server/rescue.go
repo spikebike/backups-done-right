@@ -78,25 +78,30 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 		}
 	}
 
-	// Trim trailing zeros added by shard padding
-	// AEAD tags are random, so they are extremely unlikely to end in many zeros.
-	actualData := data
-	for len(actualData) > 0 && actualData[len(actualData)-1] == 0 {
-		actualData = actualData[:len(actualData)-1]
+	// 3.5 Verify keyed BLAKE3 MAC (first 64 bytes).
+	// Check untrimmed data first (self_backup pads before encryption so no trailing
+	// zeros exist); only fall back to trimming trailing zeros for legacy zero-padded shards.
+	verifyMAC := func(candidate []byte) ([]byte, bool) {
+		if len(candidate) < crypto.RecoveryMACSize {
+			return nil, false
+		}
+		mac := candidate[:crypto.RecoveryMACSize]
+		ct := candidate[crypto.RecoveryMACSize:]
+		if crypto.VerifyRecoveryShard(e.MasterKey, mac, ct) {
+			return ct, true
+		}
+		return nil, false
 	}
 
-	if e.Verbose {
-		log.Printf("RESCUE: Trimmed data length: %d", len(actualData))
+	ciphertext, ok := verifyMAC(data)
+	if !ok {
+		trimmed := data
+		for len(trimmed) > 0 && trimmed[len(trimmed)-1] == 0 {
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		ciphertext, ok = verifyMAC(trimmed)
 	}
-
-	// 3.5 Verify keyed BLAKE3 MAC (first 64 bytes)
-	if len(actualData) < crypto.RecoveryMACSize {
-		return fmt.Errorf("recovery shard is too small to contain authentication tag")
-	}
-	mac := actualData[:crypto.RecoveryMACSize]
-	ciphertext := actualData[crypto.RecoveryMACSize:]
-
-	if !crypto.VerifyRecoveryShard(e.MasterKey, mac, ciphertext) {
+	if !ok {
 		return fmt.Errorf("recovery shard MAC verification failed (corruption or malicious peer)")
 	}
 
@@ -128,7 +133,11 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 			return fmt.Errorf("tar read error: %w", err)
 		}
 
-		outPath := filepath.Join(destDir, hdr.Name)
+		cleanName := filepath.Base(hdr.Name)
+		if cleanName == "" || cleanName == "." || cleanName == ".." {
+			continue
+		}
+		outPath := filepath.Join(destDir, cleanName)
 		outFile, err := os.Create(outPath)
 		if err != nil {
 			return fmt.Errorf("failed to create recovered file %s: %w", outPath, err)

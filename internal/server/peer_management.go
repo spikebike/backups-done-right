@@ -501,6 +501,7 @@ func (e *Engine) AnnouncePeer(ctx context.Context, pubKeyHex, listenAddress, con
 			ip_address=excluded.ip_address,
 			contact_info=excluded.contact_info,
 			pq_public_key=CASE WHEN peers.pq_public_key = '' THEN excluded.pq_public_key ELSE peers.pq_public_key END,
+			offline_since=NULL,
 			last_seen=CURRENT_TIMESTAMP
 	`, listenAddress, pubKeyHex, pqKey, status, contactInfo, source, isManual)
 
@@ -608,8 +609,12 @@ func (e *Engine) GetOrDialPeer(ctx context.Context, peerID int64) (*CapnpPeerCli
 		return nil, fmt.Errorf("peer %d not found in database: %w", peerID, err)
 	}
 
-	// Dial using libp2p
-	client, err := NewCapnpPeerClient(ctx, e, address, pubKeyHex, e.LocalPeerNode)
+	// Dial using libp2p, exposing a PeerNode handler scoped to this remote peer's
+	// verified public key (so if the remote peer is in recovery mode and calls
+	// ListSpecialItems on our bootstrap capability, it receives its own recovery shards).
+	peerScopedNode := rpc.PeerNode(capnp.NewClient(NewRPCHandler(e, pubKeyHex).NewServer()))
+	client, err := NewCapnpPeerClient(ctx, e, address, pubKeyHex, peerScopedNode)
+	peerScopedNode.Release()
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial peer %d at %s: %w", peerID, address, err)
 	}

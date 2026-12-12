@@ -36,3 +36,30 @@ func TestSwarmCollectiveBehavior4TrustedPlus2Untrusted(t *testing.T) {
 	}
 	t.Log(logBuf.String())
 }
+
+func TestSwarmHardwareFailureDisasterRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-node disaster recovery swarm test in -short mode")
+	}
+
+	cfg, err := swarmtest.LoadScenarioConfig(filepath.Join("..", "scenarios", "fast_disaster_recovery.yaml"))
+	if err != nil {
+		t.Fatalf("LoadScenarioConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	cluster, err := swarmtest.NewCluster(ctx, cfg, t.TempDir(), &logBuf)
+	if err != nil {
+		t.Fatalf("NewCluster: %v", err)
+	}
+	defer cluster.Close()
+
+	if err := cluster.RunScenario(ctx); err != nil {
+		t.Log(logBuf.String())
+		t.Fatalf("Disaster recovery RunScenario failed: %v", err)
+	}
+	t.Log(logBuf.String())
+}

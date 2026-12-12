@@ -296,6 +296,19 @@ func main() {
 		})
 	}
 
+	var peerEvictionDur time.Duration
+	if cfg.Storage.PeerEvictionSeconds > 0 {
+		peerEvictionDur = time.Duration(cfg.Storage.PeerEvictionSeconds) * time.Second
+	} else if cfg.Storage.PeerEvictionHours > 0 {
+		peerEvictionDur = time.Duration(cfg.Storage.PeerEvictionHours) * time.Hour
+	}
+	var peerGraceDur time.Duration
+	if cfg.Storage.PeerGracePeriodSeconds > 0 {
+		peerGraceDur = time.Duration(cfg.Storage.PeerGracePeriodSeconds) * time.Second
+	} else if cfg.Storage.PeerGracePeriodHours > 0 {
+		peerGraceDur = time.Duration(cfg.Storage.PeerGracePeriodHours) * time.Hour
+	}
+
 	engine := server.NewEngine(server.EngineConfig{
 		DB:                         db,
 		ConfigPath:                 *configPath,
@@ -320,6 +333,8 @@ func main() {
 		GCIntervalMinutes:          gcIntervalMinutes,
 		SelfBackupIntervalMinutes:  cfg.Storage.SelfBackupIntervalMinutes,
 		PeerEvictionHours:          cfg.Storage.PeerEvictionHours,
+		PeerEvictionDuration:       peerEvictionDur,
+		PeerGracePeriod:            peerGraceDur,
 		BasePieceBuffer:            cfg.Storage.BasePieceBuffer,
 		MaxStorageGB:               cfg.Storage.MaxStorageGB,
 		MaxUploadKBPS:              cfg.Network.MaxUploadKBPS,
@@ -356,6 +371,9 @@ func main() {
 			log.Println("Running in STANDALONE MODE — no peers, no erasure coding, no challenges")
 		}
 	}
+
+	// Reconcile hosted_shards against local BlobStore (cleans up wiped peer pieces after DB recovery).
+	engine.ReconcileHostedShards(context.Background())
 
 	peerHandler := server.NewRPCHandler(engine, myPubKeyHex)
 	// Create a bootstrap client from the handler that satisfies both interfaces
