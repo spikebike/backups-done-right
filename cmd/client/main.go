@@ -4,8 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"flag"
@@ -144,13 +142,11 @@ func main() {
 		if cfg.Mnemonic == "" {
 			log.Fatal("Identity command requires a mnemonic in the config file")
 		}
-		id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
+		id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, false, cfg.IdentityKeyType)
 		if err != nil {
 			log.Fatalf("Failed to derive identity: %v", err)
 		}
-		leaf, _ := x509.ParseCertificate(id.TLSCert.Certificate[0])
-		pubKeyBytes, _ := x509.MarshalPKIXPublicKey(leaf.PublicKey)
-		fmt.Printf("Client Public Key (Hex): %x\n", pubKeyBytes)
+		fmt.Printf("Client Public Key (%s, Hex): %s\n", id.KeyType, id.PubKeyHex)
 		return
 	}
 
@@ -164,16 +160,10 @@ func main() {
 			log.Fatalf("Failed to derive identity: %v", err)
 		}
 
-		// Extract Public Key Hex for sharing
-		leaf, err := x509.ParseCertificate(id.TLSCert.Certificate[0])
-		if err != nil {
-			log.Fatalf("Failed to parse generated cert: %v", err)
-		}
-		pubKeyBytes, _ := x509.MarshalPKIXPublicKey(leaf.PublicKey)
-
 		fmt.Println("=== NEW CLIENT IDENTITY GENERATED ===")
+		fmt.Printf("Key Type: %s\n", id.KeyType)
 		fmt.Printf("Mnemonic: %s\n\n", m)
-		fmt.Printf("Public Key (Hex): %x\n", pubKeyBytes)
+		fmt.Printf("Public Key (Hex): %s\n", id.PubKeyHex)
 		fmt.Println("======================================")
 		fmt.Println("IMPORTANT: Write down the mnemonic. It is the ONLY way to recover your client.")
 		return
@@ -333,7 +323,7 @@ func main() {
 		log.Fatal("Mnemonic is mandatory. Provide it via client.yaml or --mnemonic flag. Run 'client keygen' to generate one.")
 	}
 
-	id, err := crypto.DeriveIdentity(cfg.Mnemonic, false)
+	id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, false, cfg.IdentityKeyType)
 	if err != nil {
 		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
 	}
@@ -355,12 +345,7 @@ func main() {
 		}
 	}
 
-	// Convert to libp2p key
-	edPrivKey := id.TLSCert.PrivateKey.(ed25519.PrivateKey)
-	p2pPrivKey, err := crypto.Libp2pKeyFromEd25519(edPrivKey)
-	if err != nil {
-		log.Fatalf("Failed to convert client identity to libp2p key: %v", err)
-	}
+	p2pPrivKey := id.Libp2pPrivKey
 
 	var rpcClient client.RPCClient
 	if *fakeUpload {

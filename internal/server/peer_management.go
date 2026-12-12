@@ -89,9 +89,17 @@ func (e *Engine) AddPeer(ctx context.Context, address string) error {
 		return fmt.Errorf("multiaddress must include /p2p/ PeerID component: %w", err)
 	}
 
-	pubKeyHex, err := crypto.PubKeyHexFromPeerID(addrInfo.ID)
+	// Resolve the peer's public key. For non-inline keys (e.g., ECDSA P-384),
+	// we establish the TLS 1.3 connection first so libp2p populates Peerstore.
+	pubKeyHex, err := crypto.PubKeyHexForPeer(e.Host, addrInfo.ID)
+	if err != nil && e.Host != nil {
+		if connErr := e.Host.Connect(ctx, *addrInfo); connErr != nil {
+			return fmt.Errorf("failed to connect to peer %s to obtain public key: %w", addrInfo.ID, connErr)
+		}
+		pubKeyHex, err = crypto.PubKeyHexForPeer(e.Host, addrInfo.ID)
+	}
 	if err != nil {
-		return fmt.Errorf("failed to extract public key from peer ID: %w", err)
+		return fmt.Errorf("failed to resolve public key for peer %s: %w", addrInfo.ID, err)
 	}
 
 	// 1. Validate and register in database first (Resilient Registration)
@@ -139,7 +147,14 @@ func (e *Engine) AddPeer(ctx context.Context, address string) error {
 // RegisterAndHandshakeDHT is called by the DiscoveryWorker when a new peer is found on the DHT.
 // It registers the peer with 'source=dht' and triggers a handshake to get their metadata.
 func (e *Engine) RegisterAndHandshakeDHT(ctx context.Context, info peer.AddrInfo) error {
-	pubKeyHex, err := crypto.PubKeyHexFromPeerID(info.ID)
+	// Resolve the peer's public key (connecting first if the key isn't inlined in PeerID, e.g. P-384).
+	pubKeyHex, err := crypto.PubKeyHexForPeer(e.Host, info.ID)
+	if err != nil && e.Host != nil {
+		if connErr := e.Host.Connect(ctx, info); connErr != nil {
+			return connErr
+		}
+		pubKeyHex, err = crypto.PubKeyHexForPeer(e.Host, info.ID)
+	}
 	if err != nil {
 		return err
 	}

@@ -34,7 +34,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	peerID := s.Conn().RemotePeer()
 	defer s.Close()
 
-	pubKeyHex, err := crypto.PubKeyHexFromPeerID(peerID)
+	pubKeyHex, err := crypto.PubKeyHexForStream(e.Host, s)
 	if err != nil {
 		log.Printf("UnifiedStream: failed to extract pubkey from peer %s: %v", peerID, err)
 		return
@@ -451,7 +451,7 @@ func (e *Engine) PullPieceRaw(ctx context.Context, pid peer.ID, checksumHex stri
 	}
 
 	if totalInboundBytes > 0 {
-		pubKeyHex, _ := crypto.PubKeyHexFromPeerID(pid)
+		pubKeyHex, _ := crypto.PubKeyHexForPeer(e.Host, pid)
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET inbound_bytes = inbound_bytes + ? WHERE public_key = ?", totalInboundBytes, pubKeyHex)
 	}
 

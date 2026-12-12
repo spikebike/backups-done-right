@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -42,11 +41,7 @@ func startTestP2PServer(t *testing.T, baseDir string, name string, dataShards, p
 	if err != nil {
 		t.Fatalf("DeriveIdentity: %v", err)
 	}
-	edPriv := id.TLSCert.PrivateKey.(ed25519.PrivateKey)
-	p2pPriv, err := crypto.Libp2pKeyFromEd25519(edPriv)
-	if err != nil {
-		t.Fatalf("Libp2pKeyFromEd25519: %v", err)
-	}
+	p2pPriv := id.Libp2pPrivKey
 
 	rm, err := p2p.NewServerResourceManager(8)
 	if err != nil {
@@ -63,10 +58,7 @@ func startTestP2PServer(t *testing.T, baseDir string, name string, dataShards, p
 	}
 	t.Cleanup(func() { h.Close() })
 
-	pubKeyHex, err := crypto.PubKeyHexFromPeerID(h.ID())
-	if err != nil {
-		t.Fatalf("PubKeyHexFromPeerID: %v", err)
-	}
+	pubKeyHex := id.PubKeyHex
 
 	nodeDir := filepath.Join(baseDir, name)
 	blobDir := filepath.Join(nodeDir, "blobs")
@@ -111,7 +103,7 @@ func startTestP2PServer(t *testing.T, baseDir string, name string, dataShards, p
 
 	// Register RPC and unified data stream handlers
 	h.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
-		remotePubKey, err := crypto.PubKeyHexFromPeerID(s.Conn().RemotePeer())
+		remotePubKey, err := crypto.PubKeyHexForStream(h, s)
 		if err != nil {
 			s.Close()
 			return
@@ -295,5 +287,86 @@ func TestPerPeerEncryptionEndToEnd(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(rescueDest, "server.db")); err != nil {
 		t.Fatalf("expected rescued server.db at %s: %v", rescueDest, err)
+	}
+}
+
+func TestAddPeerP384AndEd25519Interop(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	baseDir := t.TempDir()
+
+	// Node A (default P-384) adds both Node B (P-384) and Node C (legacy Ed25519) via AddPeer
+	nodeA := startTestP2PServer(t, baseDir, "p384A", 2, 1, 64*1024)
+	nodeB := startTestP2PServer(t, baseDir, "p384B", 2, 1, 64*1024)
+
+	// Build a legacy Ed25519 peer node C
+	mnemonicC, err := crypto.GenerateMnemonic()
+	if err != nil {
+		t.Fatalf("GenerateMnemonic: %v", err)
+	}
+	idC, err := crypto.DeriveIdentityWithType(mnemonicC, true, crypto.IdentityKeyTypeEd25519)
+	if err != nil {
+		t.Fatalf("DeriveIdentityWithType(ed25519): %v", err)
+	}
+	rmC, err := p2p.NewServerResourceManager(4)
+	if err != nil {
+		t.Fatalf("NewServerResourceManager: %v", err)
+	}
+	hostC, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.Identity(idC.Libp2pPrivKey),
+		p2p.TLSOnlySecurity(),
+		libp2p.ResourceManager(rmC),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(ed25519): %v", err)
+	}
+	defer hostC.Close()
+
+	dbC, _ := InitDB(filepath.Join(baseDir, "edC.db"))
+	defer dbC.Close()
+	engC := NewEngine(EngineConfig{
+		DB:           dbC,
+		BlobStoreDir: filepath.Join(baseDir, "edC_blobs"),
+		QueueDir:     filepath.Join(baseDir, "edC_queue"),
+		P2PHost:      hostC,
+		MasterKey:    idC.MasterKey,
+	})
+	defer engC.Wait()
+	hostC.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+		remotePubKey, err := crypto.PubKeyHexForStream(hostC, s)
+		if err != nil {
+			s.Close()
+			return
+		}
+		hnd := NewRPCHandler(engC, remotePubKey)
+		dec := capnp.NewDecoder(s)
+		enc := capnp.NewEncoder(s)
+		codec := &customCodec{decoder: dec, encoder: enc, closer: s.Close}
+		conn := capnprpc.NewConn(transport.New(codec), &capnprpc.Options{
+			BootstrapClient: capnp.NewClient(hnd.NewServer()),
+		})
+		<-conn.Done()
+	})
+
+	// 1. AddPeer for P-384 Node B (non-inline PeerID -> must connect & resolve via Peerstore)
+	maddrB := fmt.Sprintf("%s/p2p/%s", nodeB.listenAddr, nodeB.host.ID().String())
+	if err := nodeA.engine.AddPeer(ctx, maddrB); err != nil {
+		t.Fatalf("AddPeer(P-384) failed: %v", err)
+	}
+	var storedPubB string
+	if err := nodeA.engine.DB.QueryRow("SELECT public_key FROM peers WHERE public_key = ?", nodeB.pubKeyHex).Scan(&storedPubB); err != nil {
+		t.Fatalf("P-384 peer public key not found in DB after AddPeer: %v", err)
+	}
+
+	// 2. AddPeer for legacy Ed25519 Node C
+	maddrC := fmt.Sprintf("%s/p2p/%s", hostC.Addrs()[0].String(), hostC.ID().String())
+	if err := nodeA.engine.AddPeer(ctx, maddrC); err != nil {
+		t.Fatalf("AddPeer(Ed25519) failed: %v", err)
+	}
+	var storedPubC string
+	if err := nodeA.engine.DB.QueryRow("SELECT public_key FROM peers WHERE public_key = ?", idC.PubKeyHex).Scan(&storedPubC); err != nil {
+		t.Fatalf("Ed25519 peer public key not found in DB after AddPeer: %v", err)
 	}
 }

@@ -4,6 +4,7 @@
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `mnemonic` | string | Mandatory. The 24-word recovery phrase for the server's identity. |
+| `identity_key_type` | string | Optional. Network identity key curve: `"p384"` (default, deterministic ECDSA P-384) or `"ed25519"` (legacy). Changing this does not affect `MasterKey` or encrypted backups. |
 | `admin_public_key` | string | Optional. The Hex public key of the client authorized to manage the server. |
 | `contact_info` | string | Optional. Contact details for the server operator (email, social, etc.) |
 

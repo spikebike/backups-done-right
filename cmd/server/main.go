@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/x509"
 	"flag"
 	"fmt"
 	"log"
@@ -66,16 +64,10 @@ func main() {
 				log.Fatalf("Failed to derive identity: %v", err)
 			}
 
-			// Extract Public Key Hex for sharing
-			leaf, err := x509.ParseCertificate(id.TLSCert.Certificate[0])
-			if err != nil {
-				log.Fatalf("Failed to parse generated cert: %v", err)
-			}
-			pubKeyBytes, _ := x509.MarshalPKIXPublicKey(leaf.PublicKey)
-
 			fmt.Println("=== NEW SERVER IDENTITY GENERATED ===")
+			fmt.Printf("Key Type: %s\n", id.KeyType)
 			fmt.Printf("Mnemonic: %s\n\n", m)
-			fmt.Printf("Public Key (Hex): %x\n", pubKeyBytes)
+			fmt.Printf("Public Key (Hex): %s\n", id.PubKeyHex)
 			fmt.Println("======================================")
 			fmt.Println("IMPORTANT: Write down the mnemonic. It is the ONLY way to recover your server.")
 			return
@@ -88,18 +80,17 @@ func main() {
 			if cfg.Mnemonic == "" {
 				log.Fatal("Identity command requires a mnemonic in the config file")
 			}
-			id, err := crypto.DeriveIdentity(cfg.Mnemonic, true)
+			id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, true, cfg.IdentityKeyType)
 			if err != nil {
 				log.Fatalf("Failed to derive identity: %v", err)
 			}
-			leaf, _ := x509.ParseCertificate(id.TLSCert.Certificate[0])
-			pubKeyBytes, _ := x509.MarshalPKIXPublicKey(leaf.PublicKey)
-			fmt.Printf("Server Public Key (Hex): %x\n", pubKeyBytes)
+			fmt.Printf("Server Public Key (%s, Hex): %s\n", id.KeyType, id.PubKeyHex)
 			return
 
 		case "recover":
 			recoverFlags := flag.NewFlagSet("recover", flag.ExitOnError)
 			mnemonicStr := recoverFlags.String("mnemonic", "", "The 24-word recovery mnemonic")
+			keyType := recoverFlags.String("key-type", crypto.IdentityKeyTypeP384, "Identity key type (p384 or ed25519)")
 			recoverFlags.Parse(flag.Args()[1:])
 
 			if *mnemonicStr == "" {
@@ -109,7 +100,7 @@ func main() {
 			if recoverFlags.NArg() > 0 {
 				destDir = recoverFlags.Arg(0)
 			}
-			runRecover(*mnemonicStr, destDir, v > 0)
+			runRecover(*mnemonicStr, *keyType, destDir, v > 0)
 			return
 
 		case "help":
@@ -144,7 +135,7 @@ func main() {
 	if verbose {
 		log.Println("Deriving identity and master key from mnemonic...")
 	}
-	id, err := crypto.DeriveIdentity(cfg.Mnemonic, true)
+	id, err := crypto.DeriveIdentityWithType(cfg.Mnemonic, true, cfg.IdentityKeyType)
 	if err != nil {
 		log.Fatalf("Failed to derive identity from mnemonic: %v", err)
 	}
@@ -219,12 +210,6 @@ func main() {
 		gcIntervalMinutes = 720 // 12 hours default
 	}
 
-	// Convert Ed25519 identity to Libp2p Key
-	_, err = crypto.Libp2pKeyFromEd25519(id.MasterKey)
-	// Assuming MasterKey holds the ed25519.PrivateKey.
-	// I'll leave the initialization to use standard libp2p.New().
-	// I'll leave the initialization to use standard libp2p.New().
-
 	// Parse listen port
 	listenAddr := cfg.Network.ListenAddress
 	if listenAddr == "" {
@@ -258,12 +243,7 @@ func main() {
 			fmt.Sprintf("/ip4/%s/udp/%s/quic-v1", hostAddr, portStr),
 		)
 	}
-	// Since we need to pass a private key to libp2p, let's extract it from the id.TLSCert
-	edPrivKey := id.TLSCert.PrivateKey.(ed25519.PrivateKey)
-	p2pPrivKey, err := crypto.Libp2pKeyFromEd25519(edPrivKey)
-	if err != nil {
-		log.Fatalf("Failed to convert identity to libp2p key: %v", err)
-	}
+	p2pPrivKey := id.Libp2pPrivKey
 
 	rm, rmErr := p2p.NewServerResourceManager(cfg.Network.MaxConcurrentStreams)
 	if rmErr != nil {
@@ -296,11 +276,8 @@ func main() {
 		fmt.Printf("  - %s/p2p/%s\n", addr.String(), p2pHost.ID().String())
 	}
 
-	// 2. Identity: Extract our own public key for the RPC handler
-	myPubKeyHex, err := crypto.PubKeyHexFromPeerID(p2pHost.ID())
-	if err != nil {
-		log.Fatalf("Failed to extract own public key: %v", err)
-	}
+	// 2. Identity: Canonical public key hex for the RPC handler
+	myPubKeyHex := id.PubKeyHex
 
 	engine := server.NewEngine(server.EngineConfig{
 		DB:                         db,
@@ -378,7 +355,7 @@ func main() {
 		defer throttledStream.Close()
 
 		peerID := s.Conn().RemotePeer()
-		pubKeyHex, err := crypto.PubKeyHexFromPeerID(peerID)
+		pubKeyHex, err := crypto.PubKeyHexForStream(p2pHost, s)
 		if err != nil {
 			log.Printf("Failed to extract pubkey from peer %s: %v", peerID, err)
 			return
@@ -452,22 +429,18 @@ func (c *customCodec) Close() error {
 	return c.closer()
 }
 
-func runRecover(mnemonic, destDir string, verbose bool) {
+func runRecover(mnemonic, keyType, destDir string, verbose bool) {
 	if destDir == "" {
 		homeDir, _ := os.UserHomeDir()
 		destDir = filepath.Join(homeDir, "recovered")
 	}
 
-	id, err := crypto.DeriveIdentity(mnemonic, true)
+	id, err := crypto.DeriveIdentityWithType(mnemonic, true, keyType)
 	if err != nil {
 		log.Fatalf("Failed to derive identity: %v", err)
 	}
 
-	edPrivKey := id.TLSCert.PrivateKey.(ed25519.PrivateKey)
-	p2pPrivKey, err := crypto.Libp2pKeyFromEd25519(edPrivKey)
-	if err != nil {
-		log.Fatalf("Failed to convert identity to libp2p key: %v", err)
-	}
+	p2pPrivKey := id.Libp2pPrivKey
 
 	rm, rmErr := p2p.NewServerResourceManager(4)
 	if rmErr != nil {

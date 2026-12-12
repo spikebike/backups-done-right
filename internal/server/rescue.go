@@ -69,7 +69,7 @@ func (e *Engine) AttemptRescue(ctx context.Context, peer rpc.PeerNode, pid peer.
 	// Unwrap per-peer XChaCha20 stream encryption using our MasterKey + the peer's public key
 	// and the piece metadata returned by ListSpecialItems (works with zero local DB).
 	if e.peerEncryptionEnabled() {
-		peerPubKeyHex, err := crypto.PubKeyHexFromPeerID(pid)
+		peerPubKeyHex, err := crypto.PubKeyHexForPeer(e.Host, pid)
 		if err != nil {
 			return fmt.Errorf("extract peer public key for rescue decryption: %w", err)
 		}
