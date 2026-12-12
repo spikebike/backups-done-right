@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // --- Shard Queries ---
@@ -49,9 +50,11 @@ func (e *Engine) CountUploadedPiecesForPeer(ctx context.Context, peerID int64) i
 
 // --- Challenge Queries ---
 
-// RecordChallengeResult inserts a challenge result for a peer's piece.
+// RecordChallengeResult inserts a challenge result for a peer's piece and
+// updates the peer's graduated trust tier / challenge pass streak.
 func (e *Engine) RecordChallengeResult(ctx context.Context, peerID, shardID int64, pieceIndex int, status string) {
 	e.DB.ExecContext(ctx, "INSERT INTO challenge_results (peer_id, shard_id, piece_index, status) VALUES (?, ?, ?, ?)", peerID, shardID, pieceIndex, status)
+	e.updatePeerTrustOnChallenge(ctx, peerID, status, time.Now().UTC())
 }
 
 // InsertPieceChallenge stores a new proof-of-storage challenge for a peer's piece.

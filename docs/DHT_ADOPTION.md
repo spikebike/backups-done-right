@@ -24,13 +24,23 @@ Because the node is now in the database, it becomes eligible to receive the serv
 - **Testing Mechanism:** During the upload, the server generates 8 random 32-byte cryptographic fingerprints (Proof of Storage). Throughout the node's lifecycle, a background `ChallengeWorker` will randomly wake up and demand these specific 32 bytes back.
 - **Purpose:** This tests latency, baseline honesty, and active disk persistence (random I/O reads). Note: Mirrored shards only require 2 trusted/testing peers to be considered fully replicated.
 
-### B. The Dedicated Test Shard (Full Retrieval)
+### B. The Dedicated Test Shard (Unpredictable Multi-Stage Verification)
 The `StartAdoptionTest` routine generates a dedicated, mathematically random 256MB test piece specifically for the new node.
-- **Action:** This shard is uploaded and recorded in the local database with a special flag (`is_special = 2`) so it isn't confused with real client data.
-- **Testing Mechanism:** Once the configured testing period elapses (default 60 minutes), the `AdoptionWorker` wakes up and demands a **100% full retrieval** of this piece via the `PullPieceRaw` mechanism.
-- **Purpose:** By downloading the entire 256MB and streaming it through a BLAKE3 hasher, the server tests sustained network bandwidth and absolute data integrity.
+- **Action:** While streaming the test piece to compute its BLAKE3 hash, the server captures 4 cryptographically random 32-byte Proof-of-Storage samples (`adoption_challenges`) and uploads the piece to the peer.
+- **Testing Mechanism:** Instead of a single predictable timer, adoption runs across **3 cryptographically randomized stages** spanning **1.0x–2.2x** of `test_period_minutes`:
+  1. **Stage 0 (random 25%–55% of `test_period_minutes`):** Surprise 32-byte `ChallengePiece` Proof-of-Storage check.
+  2. **Stage 1 (random +35%–75% of `test_period_minutes`):** Second surprise 32-byte `ChallengePiece` check at a different random offset.
+  3. **Stage 2 (random +40%–90% of `test_period_minutes`):** **100% full retrieval** of all test pieces via `PullPieceRaw` and full BLAKE3 hash verification.
+- **Purpose:** Prevents automated/malicious peers from gaming a fixed test window and dropping data right after a single check, while still testing both random-I/O persistence and sustained 256MB bandwidth.
 
-## 4. Promotion to Trusted
-When the `AdoptionWorker` initiates the full retrieval of the Test Shard:
-- **Pass:** If the node successfully returns the 256MB piece and the BLAKE3 hash matches perfectly, the test pieces are deleted from the local database. The peer's `adoption_status` is marked as `'completed'`, and their main `status` is promoted to `'trusted'`. They are now eligible to receive and host real client data shards.
-- **Fail:** If the node times out, refuses the connection, or returns a corrupted hash, their `adoption_status` becomes `'failed'`, and their main `status` reverts to `'discovered'`. They will not be entrusted with client data.
+## 4. Promotion to Trusted & Graduated Trust Ramp
+When the `AdoptionWorker` completes all randomized stages:
+- **Pass:** The test pieces and challenge samples are deleted. The peer's `adoption_status` is marked `'completed'` and its `status` is promoted to `'trusted'`, starting at **Trust Tier 0 (probationary)** rather than immediately receiving unlimited storage.
+- **Graduated Trust Ramp (DHT Peers Only):** As the peer sustains jittered Proof-of-Storage challenges (every 30s–90s) over time, its outbound quota ramps gradually:
+  - **Tier 0 (Probationary):** 4 pieces (1 GiB at 256 MB/piece)
+  - **Tier 1 (24h+ trusted & ≥5 consecutive passes):** 16 pieces (4 GiB)
+  - **Tier 2 (3d+ trusted & ≥20 consecutive passes):** 64 pieces (16 GiB)
+  - **Tier 3 (7d+ trusted & ≥60 consecutive passes):** 256 pieces (64 GiB)
+  - **Tier 4 (14d+ trusted & ≥150 consecutive passes):** Full / unlimited (subject to `max_storage_size`)
+- **Demotion & Quarantine:** Unavailability resets the pass streak and steps the peer down one tier; a cryptographic challenge mismatch (`fail`) immediately drops a DHT peer back to Tier 0, and 3 cumulative cryptographic failures quarantine it (`trust_tier = -1`) from receiving new outbound pieces. Manually added peers (`is_manual = 1` / `source = 'manual'`) bypass the ramp.
+- **Fail:** If any stage times out, refuses the connection, or returns mismatched data/hash, `adoption_status` becomes `'failed'` and `status` reverts to `'discovered'`.

@@ -12,6 +12,8 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"sort"
+	"time"
 
 	capnp "capnproto.org/go/capnp/v3"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -231,13 +233,16 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 
 	pieceSize := int64(256 * 1024 * 1024) // 256MB adoption test pieces
 
+	// Clear any leftover adoption challenges from prior attempts
+	_, _ = e.DB.ExecContext(ctx, "DELETE FROM adoption_challenges WHERE peer_id = ?", peerID)
+
 	for i := 0; i < e.AdoptionChallengePieces; i++ {
 		// Generate random data stream and calculate hash on the fly
 		hasher := blake3.New(32, nil)
 		// We use a repeatable but unique seed for this piece
 		seed := make([]byte, 32)
 		crypto_rand.Read(seed)
-		
+
 		// Create a reader that generates random data
 		randomReader := &randomDataStream{
 			total:  pieceSize,
@@ -245,9 +250,6 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 			hasher: hasher,
 		}
 
-		hashHex := ""
-		
-		// Wrap in a reader that captures the hash when fully read
 		var streamItems []rpc.StreamItem
 		streamItems = append(streamItems, rpc.StreamItem{
 			Header: rpc.StreamItemHeader{
@@ -258,16 +260,13 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 			Data: randomReader,
 		})
 
-		// We need the hash BEFORE we tell the peer the hash in the header...
-		// Wait, PushPieceBatched takes the hash in the header.
-		// So we actually have to generate the hash first if we want to use the standard Push mechanism.
-		// Since it's only 256MB and we want to avoid disk, let's just generate it in a quick pass.
-		// Actually, we can just pre-calculate it by running the random generator once.
-		
+		// Pre-hash the deterministic test piece while capturing random 32-byte
+		// Proof-of-Storage samples for intermediate surprise adoption challenges.
 		preHasher := blake3.New(32, nil)
-		preReader := &randomDataStream{total: pieceSize, seed: seed, hasher: preHasher}
-		io.Copy(io.Discard, preReader)
-		hashHex = hex.EncodeToString(preHasher.Sum(nil))
+		sampler := newAdoptionChallengeSampler(pieceSize, AdoptionChallengesPerPiece)
+		preReader := &randomDataStream{total: pieceSize, seed: seed, hasher: io.MultiWriter(preHasher, sampler)}
+		_, _ = io.Copy(io.Discard, preReader)
+		hashHex := hex.EncodeToString(preHasher.Sum(nil))
 		hashBytes, _ := hex.DecodeString(hashHex)
 		copy(streamItems[0].Header.Hash[:], hashBytes)
 
@@ -289,15 +288,17 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 				Hash:       hashHex,
 				Size:       pieceSize,
 				Type:       1, // 1 = PeerShard
-				IsSpecial:  false, // Adoption piece doesn't need to be strictly special on the receiver side
+				IsSpecial:  false,
 				PieceIndex: 0,
 			},
 		}
 
 		if err := client.PrepareUpload(ctx, meta); err != nil {
+			client.Close()
 			e.DB.ExecContext(ctx, "UPDATE peers SET adoption_status = 'failed' WHERE id = ?", peerID)
 			return fmt.Errorf("failed to prepare upload for adoption piece: %w", err)
 		}
+		client.Close()
 
 		// Update outbound_storage_size for the peer BEFORE the upload starts so it reflects in the UI immediately
 		_, err = e.DB.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = outbound_storage_size + ? WHERE id = ?", pieceSize, peerID)
@@ -312,16 +313,86 @@ func (e *Engine) StartAdoptionTest(ctx context.Context, peerID int64) error {
 			return fmt.Errorf("failed to upload adoption piece: %w", err)
 		}
 
-		// Record the piece in adoption_tests
+		// Record the piece in adoption_tests and its surprise challenge samples
 		_, err = e.DB.ExecContext(ctx, "INSERT OR REPLACE INTO adoption_tests (hash, size, peer_id) VALUES (?, ?, ?)", hashHex, pieceSize, peerID)
 		if err != nil {
 			return err
 		}
+		for _, sample := range sampler.samples {
+			if len(sample.data) == 32 {
+				_, _ = e.DB.ExecContext(ctx,
+					"INSERT INTO adoption_challenges (peer_id, piece_hash, offset, expected_data) VALUES (?, ?, ?, ?)",
+					peerID, hashHex, sample.offset, sample.data)
+			}
+		}
 	}
 
-	e.DB.ExecContext(ctx, "UPDATE peers SET adoption_start_at = CURRENT_TIMESTAMP WHERE id = ?", peerID)
+	firstDelay := NextAdoptionCheckDelay(e.AdoptionPeriodMinutes, 0, DefaultAdoptionStages)
+	nextCheckAt := formatSQLiteTime(time.Now().UTC().Add(firstDelay))
+	_, _ = e.DB.ExecContext(ctx, `
+		UPDATE peers
+		SET adoption_start_at = CURRENT_TIMESTAMP,
+		    adoption_stage = 0,
+		    adoption_total_stages = ?,
+		    adoption_next_check_at = ?
+		WHERE id = ?
+	`, DefaultAdoptionStages, nextCheckAt, peerID)
+
+	if e.Verbose {
+		log.Printf("Adoption: Peer %d scheduled for %d-stage randomized verification (stage 0 check in %s)", peerID, DefaultAdoptionStages, firstDelay.Round(time.Second))
+	}
 
 	return nil
+}
+
+type adoptionSample struct {
+	offset int64
+	data   []byte
+}
+
+// adoptionChallengeSampler captures 32-byte windows at pre-selected crypto-random
+// offsets while a test piece streams through io.MultiWriter, avoiding extra disk I/O.
+type adoptionChallengeSampler struct {
+	pos     int64
+	samples []adoptionSample
+}
+
+func newAdoptionChallengeSampler(pieceSize int64, count int) *adoptionChallengeSampler {
+	if pieceSize < 32 || count <= 0 {
+		return &adoptionChallengeSampler{}
+	}
+	maxOffset := pieceSize - 32
+	samples := make([]adoptionSample, 0, count)
+	for i := 0; i < count; i++ {
+		off := cryptoRandInt64Range(0, maxOffset)
+		samples = append(samples, adoptionSample{
+			offset: off,
+			data:   make([]byte, 0, 32),
+		})
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i].offset < samples[j].offset })
+	return &adoptionChallengeSampler{samples: samples}
+}
+
+func (s *adoptionChallengeSampler) Write(p []byte) (int, error) {
+	chunkStart := s.pos
+	chunkEnd := s.pos + int64(len(p))
+	for i := range s.samples {
+		sample := &s.samples[i]
+		if len(sample.data) >= 32 {
+			continue
+		}
+		sampleStart := sample.offset + int64(len(sample.data))
+		sampleEnd := sample.offset + 32
+		if sampleEnd <= chunkStart || sampleStart >= chunkEnd {
+			continue
+		}
+		lo := max(chunkStart, sampleStart)
+		hi := min(chunkEnd, sampleEnd)
+		sample.data = append(sample.data, p[lo-chunkStart:hi-chunkStart]...)
+	}
+	s.pos = chunkEnd
+	return len(p), nil
 }
 
 type randomDataStream struct {

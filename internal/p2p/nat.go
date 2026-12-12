@@ -26,19 +26,42 @@ func NATIntroductionRelayLimit() *relay.RelayLimit {
 	}
 }
 
+// LoggingRelayACL implements relay.ACLFilter, allowing all signaling-only NAT
+// introduction requests while invoking optional callbacks for observability.
+type LoggingRelayACL struct {
+	OnReserve func(p peer.ID, addr multiaddr.Multiaddr)
+	OnConnect func(src peer.ID, srcAddr multiaddr.Multiaddr, dest peer.ID)
+}
+
+func (a *LoggingRelayACL) AllowReserve(p peer.ID, addr multiaddr.Multiaddr) bool {
+	if a != nil && a.OnReserve != nil {
+		a.OnReserve(p, addr)
+	}
+	return true
+}
+
+func (a *LoggingRelayACL) AllowConnect(src peer.ID, srcAddr multiaddr.Multiaddr, dest peer.ID) bool {
+	if a != nil && a.OnConnect != nil {
+		a.OnConnect(src, srcAddr, dest)
+	}
+	return true
+}
+
 // BootstrapNATOptions returns libp2p options for a publicly reachable BDR
 // bootstrap node acting as an AutoNAT oracle and signaling-only Circuit Relay
-// v2 NAT introducer for peers behind NATs.
-func BootstrapNATOptions(enableRelayService bool) []libp2p.Option {
+// v2 NAT introducer for peers behind NATs. Extra relayOpts (such as
+// relay.WithACL for verbose logging) are appended to EnableRelayService.
+func BootstrapNATOptions(enableRelayService bool, relayOpts ...relay.Option) []libp2p.Option {
 	opts := []libp2p.Option{
 		libp2p.ForceReachabilityPublic(), // Public VPS: activate AutoNAT & Relay v2 immediately
 		libp2p.EnableNATService(),        // AutoNAT: help NAT'd peers detect their reachability
 		libp2p.EnableHolePunching(),      // DCUtR hole punching
 	}
 	if enableRelayService {
+		allRelayOpts := append([]relay.Option{relay.WithLimit(NATIntroductionRelayLimit())}, relayOpts...)
 		opts = append(opts,
 			libp2p.EnableRelay(),
-			libp2p.EnableRelayService(relay.WithLimit(NATIntroductionRelayLimit())),
+			libp2p.EnableRelayService(allRelayOpts...),
 		)
 	}
 	return opts

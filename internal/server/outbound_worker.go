@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -241,7 +240,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 
 	for _, job := range jobs {
 		query := `
-			SELECT p.id, p.ip_address
+			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size
 			FROM peers p
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ?
 		`
@@ -263,6 +262,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 		ORDER BY p.last_seen DESC
 		`
 		limitBytes := e.UntrustedPeerUploadLimitMB * 1024 * 1024
+		pieceSizeUnit := e.ShardSize / int64(e.DataShards)
 
 		isMirroredInt := 0
 		if job.IsMirrored {
@@ -287,13 +287,29 @@ func (e *Engine) processQueue(ctx context.Context) {
 		}
 
 		type candidatePeer struct {
-			id     int64
-			ipAddr string
+			id            int64
+			ipAddr        string
+			status        string
+			isManual      int
+			source        string
+			trustTier     int
+			maxStorageGB  int64
+			outboundBytes int64
 		}
 		var candidates []candidatePeer
 		for cRows.Next() {
 			var c candidatePeer
-			if err := cRows.Scan(&c.id, &c.ipAddr); err == nil {
+			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes); err == nil {
+				// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
+				if !job.IsMirrored && c.status == "trusted" {
+					effectiveQuota := EffectivePeerQuotaBytes(c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
+					if effectiveQuota < 0 {
+						continue // Quarantined due to repeated cryptographic failures
+					}
+					if effectiveQuota > 0 && c.outboundBytes+job.Size > effectiveQuota {
+						continue // Peer must sustain more challenge passes before higher quota
+					}
+				}
 				candidates = append(candidates, c)
 			}
 		}
@@ -593,7 +609,7 @@ func (e *Engine) finalizeJobSuccess(ctx context.Context, peerID int64, peerPubKe
 		maxOffset := int(job.Size) - 32
 		if maxOffset > 0 {
 			for i := 0; i < e.ChallengesPerPiece; i++ {
-				offset := rand.Intn(maxOffset)
+				offset := cryptoRandIntn(maxOffset)
 				expectedData := make([]byte, 32)
 
 				if job.FilePath != "" {

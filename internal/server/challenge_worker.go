@@ -8,23 +8,25 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-// StartChallengeWorker periodically validates that peers are genuinely storing the data they accepted.
+// StartChallengeWorker periodically validates that peers are genuinely storing
+// the data they accepted, using a cryptographically jittered interval (30s–90s)
+// so remote nodes cannot predict challenge timing.
 func (e *Engine) StartChallengeWorker(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
+	timer := time.NewTimer(JitteredDuration(1 * time.Minute))
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			e.runChallengeCycle(ctx)
+			timer.Reset(JitteredDuration(1 * time.Minute))
 		}
 	}
 }
@@ -198,10 +200,10 @@ func (e *Engine) replenishPool(ctx context.Context) {
 			hashHex = hex.EncodeToString(e.Hash(pieceData))
 		}
 
-		// 2. Generate new challenges (random offsets)
+		// 2. Generate new challenges (cryptographically random offsets)
 		maxOffset := len(pieceData) - 32
 		for i := 0; i < e.ChallengesPerPiece; i++ {
-			offset := rand.Intn(maxOffset)
+			offset := cryptoRandIntn(maxOffset)
 			expectedData := pieceData[offset : offset+32]
 			e.InsertPieceChallenge(ctx, t.shardID, t.pieceIndex, t.peerID, hashHex, offset, expectedData)
 		}

@@ -103,11 +103,12 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
     3. Added `cmd/bootstrap/main.go`, a minimal dedicated DHT bootstrap server (`ModeServer`, IPv4+IPv6 TCP/QUIC, TLS-only, bounded `rcmgr`, optional Circuit Relay v2 for DCUtR hole punching, DNS multiaddr examples).
     4. Added `/24` IPv4 & `/48` IPv6 subnet diversity in `OutboundWorker` (`internal/server/subnet.go`): automatically exempts loopback & private LAN/Docker IPs, uses soft preference by default (never blocks small/lab test clusters), and supports opt-in `network.require_subnet_diversity: true` for strict production Sybil defense.
 
-- [ ] **3.3 Unpredictable Adoption Testing & Graduated Trust Ramp**
-  * **Where:** `internal/server/adoption_worker.go`, `internal/server/challenge_worker.go`, `internal/server/peer_management.go`
+- [x] **3.3 Unpredictable Adoption Testing & Graduated Trust Ramp**
+  * **Where:** `internal/server/trust.go`, `internal/server/adoption_worker.go`, `internal/server/peer_management.go`, `internal/server/challenge_worker.go`, `internal/server/outbound_worker.go`, `internal/server/queries.go`, `internal/server/db.go`, `docs/DHT_ADOPTION.md`
   * **Action:**
-    * Replace the predictable fixed 60-minute adoption timer (`docs/DHT_ADOPTION.md`) with randomized multi-stage verification windows so malicious/automated nodes cannot game the test window and drop data immediately afterward.
-    * Ramp peer quotas gradually based on sustained multi-day/multi-week challenge pass history rather than granting full trusted status in a single step.
+    1. Replaced the fixed predictable adoption timer with a **3-stage cryptographically randomized adoption schedule** spanning 1.0x–2.2x of `test_period_minutes`: two surprise 32-byte Proof-of-Storage checks (pre-sampled via `adoptionChallengeSampler` into `adoption_challenges`) followed by full 100% retrieval + BLAKE3 verification.
+    2. Added a **5-tier graduated trust ramp** (`trust_tier` 0→4: 1 GiB → 4 GiB → 16 GiB → 64 GiB → Full over 14 days and 150 consecutive challenge passes) enforced in `OutboundWorker` for DHT-adopted peers while keeping manually configured peers unrestricted. Cryptographic mismatches immediately demote to Tier 0 and quarantine after 3 failures; unavailability resets streaks and steps down a tier.
+    3. Switched `ChallengeWorker` from a fixed 1-minute ticker to a crypto-jittered 30s–90s timer and replaced `math/rand` challenge offsets with `crypto/rand`.
 
 - [ ] **3.4 Fuzz Testing Custom Binary & RPC Parsers**
   * **Where:** `internal/rpc/stream_io.go`, `internal/server/data_stream.go`, `internal/client/restorer.go`, `internal/server/peer_client.go`
@@ -132,5 +133,5 @@ Use this section to capture decisions as we discuss each item:
 | 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | **Done** (zero-overhead streaming XChaCha20 per peer + O(1) challenge sampling + zero-DB rescue unwrap; E2E verified over live TLS 1.3 libp2p) | Tier 2 |
 | 3.1 Hybrid ML-DSA-87 + P-384 PQ-TLS auth | **Done** (`internal/p2p/pqtls.go` strict `ML-DSA-87` + `SecP384r1MLKEM1024`-only inner TLS 1.3 on `/bdr/*/2.0.0`, Ed25519/P-256 dropped, DB + config PQ pinning; downgrade tests verified) | Tier 3 |
 | 3.2 Private DHT + subnet placement diversity | **Done** (hourly swarm-size log w/ limit 1000, opt-in `discovery.protocol_prefix`, `cmd/bootstrap` VPS binary, soft-by-default `/24`+`/48` subnet diversity w/ LAN exemption + `require_subnet_diversity`) | Tier 3 |
-| 3.3 Unpredictable adoption & graduated trust | *Pending discussion* | |
+| 3.3 Unpredictable adoption & graduated trust | **Done** (3-stage crypto-randomized adoption w/ surprise 32-byte checks, 5-tier 14-day DHT trust quota ramp w/ demotion & quarantine, jittered `ChallengeWorker` + `crypto/rand` offsets) | Tier 3 |
 | 3.4 Fuzzing & Cap'n Proto message cap reduction | *Pending discussion* | |

@@ -20,6 +20,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/p2p"
@@ -174,7 +175,7 @@ func main() {
 	enableRelay := flag.Bool("relay", true, "Enable AutoNAT + signaling-only Circuit Relay v2 NAT introductions (128 KiB / 2 min limit) for DCUtR hole punching")
 	bootstrapAddrs := flag.String("bootstrap", "", "Optional comma-separated multiaddrs of sibling bootstrap nodes")
 	statsInterval := flag.Duration("stats-interval", time.Hour, "Interval for logging DHT swarm statistics and saving peer table")
-	verbose := flag.Bool("v", false, "Log each new peer seen and detailed connection events")
+	verbose := flag.Bool("v", false, "Log new peers, NAT introductions (reservations/connects), and DHT routing table updates")
 	flag.Parse()
 
 	if *keygen {
@@ -230,7 +231,18 @@ func main() {
 		p2p.TLSOnlySecurity(),
 		libp2p.ResourceManager(rm),
 	}
-	opts = append(opts, p2p.BootstrapNATOptions(*enableRelay)...)
+	var relayOpts []relay.Option
+	if *verbose {
+		relayOpts = append(relayOpts, relay.WithACL(&p2p.LoggingRelayACL{
+			OnReserve: func(p peer.ID, addr multiaddr.Multiaddr) {
+				log.Printf("NAT intro reservation: peer=%s addr=%s", p.String(), addr.String())
+			},
+			OnConnect: func(src peer.ID, srcAddr multiaddr.Multiaddr, dest peer.ID) {
+				log.Printf("NAT introduction: src=%s (%s) -> dest=%s", src.String(), srcAddr.String(), dest.String())
+			},
+		}))
+	}
+	opts = append(opts, p2p.BootstrapNATOptions(*enableRelay, relayOpts...)...)
 
 	h, err := libp2p.New(opts...)
 	if err != nil {
@@ -323,6 +335,24 @@ func main() {
 		log.Fatalf("Failed to start Kademlia DHT server: %v", err)
 	}
 	defer kademliaDHT.Close()
+
+	if *verbose {
+		rt := kademliaDHT.RoutingTable()
+		prevAdded := rt.PeerAdded
+		rt.PeerAdded = func(pid peer.ID) {
+			if prevAdded != nil {
+				prevAdded(pid)
+			}
+			log.Printf("DHT routing table peer added: %s", pid.String())
+		}
+		prevRemoved := rt.PeerRemoved
+		rt.PeerRemoved = func(pid peer.ID) {
+			if prevRemoved != nil {
+				prevRemoved(pid)
+			}
+			log.Printf("DHT routing table peer removed: %s", pid.String())
+		}
+	}
 
 	if err := kademliaDHT.Bootstrap(ctx); err != nil {
 		log.Fatalf("Failed to bootstrap DHT: %v", err)

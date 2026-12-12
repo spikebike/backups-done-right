@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	circuitv2_proto "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
 )
@@ -46,7 +48,10 @@ func TestNATIntroductionViaBootstrapRelayAndPQTLS(t *testing.T) {
 	idA, _ := crypto.DeriveIdentity(mA, true)
 	idB, _ := crypto.DeriveIdentity(mB, true)
 
-	// 1. Public Bootstrap / NAT Introducer running BootstrapNATOptions(true)
+	// 1. Public Bootstrap / NAT Introducer running BootstrapNATOptions(true) with LoggingRelayACL
+	pidA, _ := peer.IDFromPrivateKey(idA.Libp2pPrivKey)
+	pidB, _ := peer.IDFromPrivateKey(idB.Libp2pPrivKey)
+	var reserveLogged, connectLogged atomic.Bool
 	bootRM, _ := NewServerResourceManager(8)
 	bootOpts := append([]libp2p.Option{
 		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
@@ -54,7 +59,18 @@ func TestNATIntroductionViaBootstrapRelayAndPQTLS(t *testing.T) {
 		libp2p.Identity(idBoot.Libp2pPrivKey),
 		TLSOnlySecurity(),
 		libp2p.ResourceManager(bootRM),
-	}, BootstrapNATOptions(true)...)
+	}, BootstrapNATOptions(true, relay.WithACL(&LoggingRelayACL{
+		OnReserve: func(p peer.ID, addr multiaddr.Multiaddr) {
+			if p == pidA {
+				reserveLogged.Store(true)
+			}
+		},
+		OnConnect: func(src peer.ID, srcAddr multiaddr.Multiaddr, dest peer.ID) {
+			if src == pidB && dest == pidA {
+				connectLogged.Store(true)
+			}
+		},
+	}))...)
 	bootHost, err := libp2p.New(bootOpts...)
 	if err != nil {
 		t.Fatalf("bootHost: %v", err)
@@ -203,6 +219,12 @@ func TestNATIntroductionViaBootstrapRelayAndPQTLS(t *testing.T) {
 	}
 	if err := <-srvErrCh; err != nil {
 		t.Fatalf("Peer A handler error: %v", err)
+	}
+	if !reserveLogged.Load() {
+		t.Fatalf("expected LoggingRelayACL.OnReserve to fire for NAT'd Peer A")
+	}
+	if !connectLogged.Load() {
+		t.Fatalf("expected LoggingRelayACL.OnConnect to fire for Peer B -> Peer A introduction")
 	}
 
 	// 4. Verify the signaling-only 128 KiB relay limit blocks bulk shard proxying:

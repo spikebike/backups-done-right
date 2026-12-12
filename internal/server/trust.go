@@ -1,0 +1,291 @@
+package server
+
+import (
+	"context"
+	crypto_rand "crypto/rand"
+	"database/sql"
+	"log"
+	"math/big"
+	"time"
+)
+
+const (
+	// DefaultAdoptionStages is the number of randomized verification checkpoints
+	// a DHT peer must pass before promotion to trusted:
+	//   Stages 0..(N-2): unpredictable 32-byte Proof-of-Storage challenges
+	//   Stage  N-1:      full 100% retrieval + BLAKE3 verification of all test pieces
+	DefaultAdoptionStages = 3
+
+	// AdoptionChallengesPerPiece is the number of random 32-byte offsets sampled
+	// per test piece during StartAdoptionTest for intermediate surprise checks.
+	AdoptionChallengesPerPiece = 4
+
+	// TrustTierMax is the veteran tier where DHT peers reach full/unlimited quota.
+	TrustTierMax = 4
+
+	// TrustTierQuarantined indicates a DHT peer with repeated cryptographic
+	// challenge failures; no new outbound pieces will be assigned to it.
+	TrustTierQuarantined = -1
+
+	// MaxCryptoFailsBeforeQuarantine is the number of cryptographic challenge
+	// mismatches ("fail") after which a DHT peer is quarantined from new uploads.
+	MaxCryptoFailsBeforeQuarantine = 3
+
+	sqliteTimeFormat = "2006-01-02 15:04:05"
+)
+
+// trustTierRequirement defines the sustained tenure and consecutive challenge
+// pass streak required to reach each graduated trust tier.
+type trustTierRequirement struct {
+	tier          int
+	minAge        time.Duration
+	minPassStreak int
+	maxPieces     int64 // 0 means unlimited (subject to peer max_storage_size)
+}
+
+// trustTierSchedule ramps DHT peers gradually from 1 GiB (4 x 256MB) up to full
+// quota over 14 days of sustained Proof-of-Storage honesty.
+var trustTierSchedule = []trustTierRequirement{
+	{tier: 0, minAge: 0, minPassStreak: 0, maxPieces: 4},                    // 1 GiB probationary
+	{tier: 1, minAge: 24 * time.Hour, minPassStreak: 5, maxPieces: 16},      // 4 GiB after 1 day + 5 passes
+	{tier: 2, minAge: 72 * time.Hour, minPassStreak: 20, maxPieces: 64},     // 16 GiB after 3 days + 20 passes
+	{tier: 3, minAge: 7 * 24 * time.Hour, minPassStreak: 60, maxPieces: 256}, // 64 GiB after 7 days + 60 passes
+	{tier: 4, minAge: 14 * 24 * time.Hour, minPassStreak: 150, maxPieces: 0}, // Full/unlimited after 14 days + 150 passes
+}
+
+// cryptoRandInt64Range returns a cryptographically uniform integer in [minVal, maxVal].
+func cryptoRandInt64Range(minVal, maxVal int64) int64 {
+	if maxVal <= minVal {
+		return minVal
+	}
+	span := maxVal - minVal + 1
+	n, err := crypto_rand.Int(crypto_rand.Reader, big.NewInt(span))
+	if err != nil {
+		return minVal + span/2
+	}
+	return minVal + n.Int64()
+}
+
+// cryptoRandIntn returns a cryptographically uniform integer in [0, n).
+func cryptoRandIntn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	v, err := crypto_rand.Int(crypto_rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0
+	}
+	return int(v.Int64())
+}
+
+// JitteredDuration returns a cryptographically randomized duration in
+// [base/2, base + base/2] around base so challenge workers do not fire on a
+// predictable fixed heartbeat.
+func JitteredDuration(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	half := int64(base / 2)
+	if half <= 0 {
+		return base
+	}
+	return time.Duration(cryptoRandInt64Range(half, int64(base)+half))
+}
+
+// NextAdoptionCheckDelay computes a cryptographically randomized delay before
+// the given adoption stage fires, making both intermediate Proof-of-Storage
+// checks and the final full-retrieval deadline unpredictable to the remote peer.
+//
+// Across DefaultAdoptionStages (3), the total adoption duration spans a random
+// window between 1.0x and 2.2x of basePeriodMinutes:
+//   - Stage 0 (first surprise challenge):  [25%, 55%] of basePeriod
+//   - Intermediate stages:                 [35%, 75%] of basePeriod
+//   - Final stage (full piece retrieval):  [40%, 90%] of basePeriod
+func NextAdoptionCheckDelay(basePeriodMinutes, stage, totalStages int) time.Duration {
+	if basePeriodMinutes <= 0 {
+		return 0
+	}
+	if totalStages <= 0 {
+		totalStages = DefaultAdoptionStages
+	}
+
+	base := time.Duration(basePeriodMinutes) * time.Minute
+	var minPct, maxPct int64
+	switch {
+	case stage <= 0:
+		minPct, maxPct = 25, 55
+	case stage >= totalStages-1:
+		minPct, maxPct = 40, 90
+	default:
+		minPct, maxPct = 35, 75
+	}
+
+	minNs := int64(base) * minPct / 100
+	maxNs := int64(base) * maxPct / 100
+	return time.Duration(cryptoRandInt64Range(minNs, maxNs))
+}
+
+// EvaluateTrustTier computes the highest graduated trust tier earned by a peer
+// based on how long it has been trusted and its consecutive Proof-of-Storage
+// pass streak.
+func EvaluateTrustTier(trustedSince time.Time, passStreak int, now time.Time) int {
+	if trustedSince.IsZero() || passStreak < 0 {
+		return 0
+	}
+	age := now.Sub(trustedSince)
+	if age < 0 {
+		age = 0
+	}
+
+	earned := 0
+	for _, req := range trustTierSchedule {
+		if age >= req.minAge && passStreak >= req.minPassStreak {
+			earned = req.tier
+		}
+	}
+	return earned
+}
+
+// TrustTierQuotaBytes returns the byte cap for a given graduated trust tier
+// (0 means unlimited, -1 means quarantined / blocked from new outbound pieces).
+func TrustTierQuotaBytes(tier int, pieceSize int64) int64 {
+	if tier < 0 {
+		return -1
+	}
+	if pieceSize <= 0 {
+		pieceSize = 256 * 1024 * 1024
+	}
+	if tier >= len(trustTierSchedule) {
+		return 0 // Veteran tier: unlimited
+	}
+	maxPieces := trustTierSchedule[tier].maxPieces
+	if maxPieces <= 0 {
+		return 0
+	}
+	return maxPieces * pieceSize
+}
+
+// EffectivePeerQuotaBytes computes the effective outbound byte quota for a
+// trusted peer.
+//   - Manually configured peers (isManual == true or source != "dht") are
+//     governed solely by maxStorageGB (0 = unlimited).
+//   - DHT-adopted peers are subject to the graduated trust ramp, taking the
+//     stricter of their current trust-tier quota and maxStorageGB (if set).
+//
+// Return values:
+//   - > 0 : maximum outbound bytes allowed
+//   - == 0: unlimited
+//   - < 0 : quarantined (do not assign new outbound pieces)
+func EffectivePeerQuotaBytes(isManual bool, source string, trustTier int, maxStorageGB int64, pieceSize int64) int64 {
+	var configuredBytes int64
+	if maxStorageGB > 0 {
+		configuredBytes = maxStorageGB * 1024 * 1024 * 1024
+	}
+
+	if isManual || source != "dht" {
+		return configuredBytes
+	}
+
+	tierCap := TrustTierQuotaBytes(trustTier, pieceSize)
+	if tierCap < 0 {
+		return -1
+	}
+	if tierCap == 0 {
+		return configuredBytes
+	}
+	if configuredBytes > 0 && configuredBytes < tierCap {
+		return configuredBytes
+	}
+	return tierCap
+}
+
+func formatSQLiteTime(t time.Time) string {
+	return t.UTC().Format(sqliteTimeFormat)
+}
+
+func parseSQLiteTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{sqliteTimeFormat, time.RFC3339, "2006-01-02T15:04:05Z"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
+}
+
+// updatePeerTrustOnChallenge adjusts a peer's challenge pass streak, failure
+// count, and graduated trust tier in response to a Proof-of-Storage result.
+func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, status string, now time.Time) {
+	if e.DB == nil {
+		return
+	}
+
+	var isManual int
+	var source string
+	var trustTier, passStreak, failCount int
+	var trustedSince sql.NullString
+	var firstSeen sql.NullString
+
+	err := e.DB.QueryRowContext(ctx, `
+		SELECT is_manual, source, trust_tier, challenge_pass_streak, challenge_fail_count, trusted_since, first_seen
+		FROM peers WHERE id = ?
+	`, peerID).Scan(&isManual, &source, &trustTier, &passStreak, &failCount, &trustedSince, &firstSeen)
+	if err != nil {
+		return
+	}
+
+	isDHTPeer := isManual == 0 && source == "dht"
+	since := parseSQLiteTime(trustedSince.String)
+	if since.IsZero() {
+		since = parseSQLiteTime(firstSeen.String)
+	}
+
+	switch status {
+	case "pass":
+		passStreak++
+		newTier := trustTier
+		if isDHTPeer && trustTier >= 0 {
+			evaluated := EvaluateTrustTier(since, passStreak, now.UTC())
+			if evaluated > newTier {
+				newTier = evaluated
+				log.Printf("TrustRamp: Peer %d promoted to trust_tier=%d (streak=%d)", peerID, newTier, passStreak)
+			}
+		}
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",
+			passStreak, newTier, peerID)
+
+	case "fail":
+		// Cryptographic proof that the peer returned wrong/corrupted bytes.
+		passStreak = 0
+		failCount++
+		newTier := trustTier
+		if isDHTPeer {
+			if failCount >= MaxCryptoFailsBeforeQuarantine {
+				newTier = TrustTierQuarantined
+				log.Printf("TrustRamp: Peer %d QUARANTINED after %d cryptographic challenge failures", peerID, failCount)
+			} else {
+				newTier = 0
+				log.Printf("TrustRamp: Peer %d demoted to trust_tier=0 after cryptographic challenge failure (%d/%d)", peerID, failCount, MaxCryptoFailsBeforeQuarantine)
+			}
+		}
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET challenge_pass_streak = ?, challenge_fail_count = ?, trust_tier = ? WHERE id = ?",
+			passStreak, failCount, newTier, peerID)
+
+	case "unavailable":
+		// Peer was temporarily unreachable: reset streak and step down one tier
+		// (floored at 0) so unreliable peers cannot accumulate trust.
+		passStreak = 0
+		newTier := trustTier
+		if isDHTPeer && newTier > 0 {
+			newTier--
+			log.Printf("TrustRamp: Peer %d stepped down to trust_tier=%d after unavailability", peerID, newTier)
+		}
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",
+			passStreak, newTier, peerID)
+	}
+}

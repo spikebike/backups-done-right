@@ -106,6 +106,17 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS adoption_challenges (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		peer_id INTEGER NOT NULL,
+		piece_hash TEXT NOT NULL,
+		offset INTEGER NOT NULL,
+		expected_data BLOB NOT NULL,
+		used INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY(peer_id) REFERENCES peers(id)
+	);
+
 	CREATE TABLE IF NOT EXISTS outbound_pieces (
 		shard_id INTEGER NOT NULL,
 		piece_index INTEGER NOT NULL,
@@ -196,6 +207,13 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_status TEXT NOT NULL DEFAULT 'none'")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_start_at DATETIME")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_stage INTEGER NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_total_stages INTEGER NOT NULL DEFAULT 3")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN adoption_next_check_at DATETIME")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trust_tier INTEGER NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trusted_since DATETIME")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_pass_streak INTEGER NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_fail_count INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("UPDATE peers SET source = 'manual' WHERE is_manual = 1")
