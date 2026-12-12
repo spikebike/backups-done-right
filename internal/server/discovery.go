@@ -231,8 +231,12 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 				}
 				newInfo, dhtErr := e.DHT.FindPeer(ctx, pid)
 				if dhtErr == nil && len(newInfo.Addrs) > 0 {
-					// Found! Update DB with the first valid address and retry connection
-					newAddr := newInfo.Addrs[0].String()
+					// Found! Prefer direct public addr, then /p2p-circuit NAT intro addr.
+					best := p2p.SelectBestMultiaddr(newInfo.Addrs)
+					if best == nil {
+						continue
+					}
+					newAddr := best.String()
 					if e.Verbose {
 						log.Printf("DiscoveryWorker: Found new address for peer %s: %s", pubKeyHex, newAddr)
 					}

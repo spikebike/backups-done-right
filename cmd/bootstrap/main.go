@@ -171,7 +171,7 @@ func main() {
 	port := flag.String("port", "4001", "TCP/UDP port to listen on (IPv4 and IPv6)")
 	protocolPrefix := flag.String("protocol-prefix", "/bdr/kad/1.0.0", "Private Kademlia DHT protocol prefix")
 	stateDB := flag.String("state-db", "bootstrap_state.db", "SQLite path to persist Kademlia routing table & provider records across restarts (empty to disable)")
-	enableRelay := flag.Bool("relay", true, "Enable limited Circuit Relay v2 for DCUtR UDP hole punching")
+	enableRelay := flag.Bool("relay", true, "Enable AutoNAT + signaling-only Circuit Relay v2 NAT introductions (128 KiB / 2 min limit) for DCUtR hole punching")
 	bootstrapAddrs := flag.String("bootstrap", "", "Optional comma-separated multiaddrs of sibling bootstrap nodes")
 	statsInterval := flag.Duration("stats-interval", time.Hour, "Interval for logging DHT swarm statistics and saving peer table")
 	verbose := flag.Bool("v", false, "Log each new peer seen and detailed connection events")
@@ -230,9 +230,7 @@ func main() {
 		p2p.TLSOnlySecurity(),
 		libp2p.ResourceManager(rm),
 	}
-	if *enableRelay {
-		opts = append(opts, libp2p.EnableRelay())
-	}
+	opts = append(opts, p2p.BootstrapNATOptions(*enableRelay)...)
 
 	h, err := libp2p.New(opts...)
 	if err != nil {
@@ -354,7 +352,7 @@ func main() {
 		wg.Wait()
 	}
 
-	log.Printf("BDR Bootstrap Node started (protocol_prefix=%q, relay=%t, verbose=%t)", *protocolPrefix, *enableRelay, *verbose)
+	log.Printf("BDR Bootstrap Node started (protocol_prefix=%q, nat_intro_relay=%t, verbose=%t)", *protocolPrefix, *enableRelay, *verbose)
 	log.Printf("Peer ID: %s", h.ID().String())
 	for _, addr := range h.Addrs() {
 		log.Printf("  - %s/p2p/%s", addr.String(), h.ID().String())

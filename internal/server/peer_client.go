@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	capnp "capnproto.org/go/capnp/v3"
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
@@ -80,6 +81,11 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 	if err := e.Host.Connect(ctx, addrInfo); err != nil {
 		return nil, fmt.Errorf("failed to connect to peer: %w", err)
 	}
+
+	// If we connected over a limited Circuit Relay v2 NAT introduction, wait
+	// briefly for DCUtR hole punching (or reverse direct dial) to establish a
+	// direct P2P connection before opening BDR RPC/data streams.
+	p2p.WaitForDirectConnection(ctx, e.Host, peerID, 5*time.Second)
 
 	stream, err := e.Host.NewStream(ctx, peerID, p2p.ProtocolRPC)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/config"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -163,8 +164,8 @@ func (e *Engine) RegisterAndHandshakeDHT(ctx context.Context, info peer.AddrInfo
 	// We use e.AnnouncePeer logic but we don't have contact info yet.
 	// Note: e.AnnouncePeer uses ON CONFLICT DO UPDATE, which is exactly what we want.
 	addrStr := ""
-	if len(info.Addrs) > 0 {
-		addrStr = info.Addrs[0].String()
+	if best := p2p.SelectBestMultiaddr(info.Addrs); best != nil {
+		addrStr = best.String()
 	}
 	if addrStr == "" {
 		return fmt.Errorf("no address for discovered peer %s", info.ID)

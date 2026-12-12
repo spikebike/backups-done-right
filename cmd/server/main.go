@@ -23,7 +23,6 @@ import (
 	"capnproto.org/go/capnp/v3/rpc/transport"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 type verbosity int
@@ -252,25 +251,22 @@ func main() {
 		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 	}
 
+	var hostRef p2p.HostRef
 	p2pOpts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.Identity(p2pPrivKey),
 		p2p.TLSOnlySecurity(), // Enforce TLS 1.3 (Go hybrid ML-KEM) and disable Noise downgrade
-		// NAT Traversal
-		libp2p.EnableRelay(), // Enable acting as a limited v2 relay for others (Circuit Relay v2)
-		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{}), // DCUtR: Automatically use relays to coordinate hole punches
-		libp2p.EnableHolePunching(),                               // Execute UDP hole punching
 		libp2p.ResourceManager(rm),
 	}
-
-	if cfg.Network.EnableUPnP {
-		p2pOpts = append(p2pOpts, libp2p.NATPortMap())
-	}
+	// NAT Traversal: AutoNAT, signaling-only Relay v2 (if public), AutoRelay via
+	// bootstrap + connected peers (if behind NAT), DCUtR UDP hole punching, and optional UPnP.
+	p2pOpts = append(p2pOpts, p2p.ServerNATOptions(&hostRef, cfg.Discovery.BootstrapPeers, cfg.Network.EnableUPnP)...)
 
 	p2pHost, err := libp2p.New(p2pOpts...)
 	if err != nil {
 		log.Fatalf("Failed to start libp2p host: %v", err)
 	}
+	hostRef.Set(p2pHost)
 
 	fmt.Printf("Server listening on %s (libp2p QUIC/TCP)...\n", listenAddr)
 	fmt.Printf("Peer ID: %s\n", p2pHost.ID().String())
@@ -479,19 +475,20 @@ func runRecover(mnemonic, destDir string, verbose bool) {
 		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 	}
 
+	var recoverHostRef p2p.HostRef
 	p2pOpts := []libp2p.Option{
 		libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/8080", "/ip4/0.0.0.0/udp/8080/quic-v1"),
 		libp2p.Identity(p2pPrivKey),
 		p2p.TLSOnlySecurity(),
-		libp2p.EnableRelay(),
-		libp2p.EnableHolePunching(),
 		libp2p.ResourceManager(rm),
 	}
+	p2pOpts = append(p2pOpts, p2p.ServerNATOptions(&recoverHostRef, nil, true)...)
 
 	p2pHost, err := libp2p.New(p2pOpts...)
 	if err != nil {
 		log.Fatalf("Failed to start libp2p host: %v", err)
 	}
+	recoverHostRef.Set(p2pHost)
 
 	fmt.Printf("Started recover mode. P2P Host listening on:\n")
 	for _, addr := range p2pHost.Addrs() {
