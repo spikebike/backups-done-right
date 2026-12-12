@@ -125,26 +125,40 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 		fmt.Fprintf(out, "%-34s | %-12s | %-10s | %-12s\n", "Stage", "Input MB/s", "Input Gbps", "MB/s / Core")
 		fmt.Fprintln(out, strings.Repeat("-", 78))
 
+		// Pre-encrypt the block pool once so Stage 5 benchmarks BLAKE3 over real ciphertext blocks.
+		encBlocks := make([][]byte, len(blocks))
+		for i, b := range blocks {
+			ct, err := crypto.Encrypt(key, b)
+			if err != nil {
+				return nil, fmt.Errorf("prepare encrypted benchmark block %d: %w", i, err)
+			}
+			encBlocks[i] = ct
+		}
+
 		stages := []struct {
-			name string
-			fn   func([]byte, *zstd.Encoder, *[]byte, []byte) ([]byte, uint64)
+			name   string
+			blocks [][]byte
+			fn     func([]byte, *zstd.Encoder, *[]byte, []byte) ([]byte, uint64)
 		}{
 			{
-				name: "1. Plaintext BLAKE3 (crypto.Hash)",
+				name:   "1. Plaintext BLAKE3 (crypto.Hash)",
+				blocks: blocks,
 				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
 					h := crypto.Hash(raw)
 					return raw, uint64(h[0])
 				},
 			},
 			{
-				name: "2. Zstd compress (EncodeAll)",
+				name:   "2. Zstd compress (EncodeAll)",
+				blocks: blocks,
 				fn: func(raw []byte, enc *zstd.Encoder, cbuf *[]byte, _ []byte) ([]byte, uint64) {
 					*cbuf = enc.EncodeAll(raw, (*cbuf)[:0])
 					return *cbuf, uint64(len(*cbuf))
 				},
 			},
 			{
-				name: "3. XChaCha20-Poly1305 EncryptTo",
+				name:   "3. XChaCha20-Poly1305 EncryptTo",
+				blocks: blocks,
 				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, ciph []byte) ([]byte, uint64) {
 					ct, err := crypto.EncryptTo(key, raw, ciph)
 					if err != nil {
@@ -154,16 +168,25 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 				},
 			},
 			{
-				name: "4. KeyedNonce only (HKDF+BLAKE3)",
+				name:   "4. KeyedNonce only (HKDF+BLAKE3)",
+				blocks: blocks,
 				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
 					n := crypto.KeyedNonce(key, raw)
 					return raw, uint64(n[0])
 				},
 			},
+			{
+				name:   "5. Encrypted BLAKE3 (crypto.Hash)",
+				blocks: encBlocks,
+				fn: func(ct []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
+					h := crypto.Hash(ct)
+					return ct, uint64(h[0])
+				},
+			},
 		}
 
 		for _, st := range stages {
-			res := runStageBench(st.name, blocks, tCount, opts.Duration, st.fn)
+			res := runStageBench(st.name, st.blocks, tCount, opts.Duration, st.fn)
 			sinkTotal ^= res.SinkChecksum
 			secs := res.Elapsed.Seconds()
 			inMBs := float64(res.RawBytes) / (1024 * 1024) / secs

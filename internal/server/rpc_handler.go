@@ -177,7 +177,7 @@ func (a *backupServerAdapter) DeleteItems(ctx context.Context, call rpc.BackupSe
 	}
 	list, _ := call.Args().Checksums()
 	hashes := a.decodeChecksumList(list)
-	err := a.engine.DeleteItems(ctx, hashes)
+	err := a.engine.DeleteItems(ctx, a.clientPubKey, hashes)
 	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
 	return nil
@@ -187,7 +187,7 @@ func (a *backupServerAdapter) ListAllItems(ctx context.Context, call rpc.BackupS
 	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
 		return err
 	}
-	hashes, err := a.engine.ListAllItems(ctx)
+	hashes, err := a.engine.ListAllItems(ctx, a.clientPubKey)
 	if err != nil {
 		return err
 	}

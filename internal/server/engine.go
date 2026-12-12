@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -655,8 +654,9 @@ func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Meta
 			plan.NeededIndices = append(plan.NeededIndices, int32(i))
 			e.pendingItems[item.Hash] = item
 		} else if isClient {
-			// Ref count bump for existing client blobs
-			e.DB.ExecContext(ctx, "UPDATE blobs SET ref_count = ref_count + 1, deleted_at = NULL WHERE hash = ?", item.Hash)
+			// Record per-client ownership idempotently and keep ref_count exact
+			// (avoids inflating ref_count on client reset and tracks shared dedup owners).
+			_ = recordBlobOwnerExec(ctx, e.DB, item.Hash, pubKey)
 		}
 	}
 
@@ -950,6 +950,7 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 	var exists int
 	err := e.DB.QueryRowContext(ctx, "SELECT 1 FROM blobs WHERE hash = ?", hash).Scan(&exists)
 	if err == nil {
+		_ = recordBlobOwnerExec(ctx, e.DB, hash, clientPubKey)
 		e.mu.Unlock()
 		return nil // Already exists
 	}
@@ -1094,6 +1095,9 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 
 	_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO blobs (hash, size, special) VALUES (?, ?, ?)", hash, size, isSpecial)
 	if err != nil {
+		return err
+	}
+	if err := recordBlobOwnerExec(ctx, tx, hash, clientPubKey); err != nil {
 		return err
 	}
 
@@ -1253,25 +1257,95 @@ func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData,
 	return found, missing, nil
 }
 
-// DeleteItems marks blobs as deleted in the database.
-func (e *Engine) DeleteItems(ctx context.Context, hashes []string) error {
-	if len(hashes) == 0 {
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// recordBlobOwnerExec idempotently records clientPubKey as an owner of hash and
+// synchronizes blobs.ref_count from blob_owners (clearing deleted_at if resurrected).
+func recordBlobOwnerExec(ctx context.Context, exec sqlExecer, hash, clientPubKey string) error {
+	if clientPubKey == "" || clientPubKey == "system-gc" {
 		return nil
 	}
-	placeholders := make([]string, len(hashes))
-	args := make([]interface{}, len(hashes))
-	for i, h := range hashes {
-		placeholders[i] = "?"
-		args[i] = h
+	if _, err := exec.ExecContext(ctx,
+		"INSERT OR IGNORE INTO blob_owners (blob_hash, client_public_key) VALUES (?, ?)",
+		hash, clientPubKey,
+	); err != nil {
+		return err
 	}
-	query := fmt.Sprintf("UPDATE blobs SET deleted_at = CURRENT_TIMESTAMP WHERE hash IN (%s)", strings.Join(placeholders, ","))
-	_, err := e.DB.ExecContext(ctx, query, args...)
+	_, err := exec.ExecContext(ctx, `
+		UPDATE blobs
+		SET ref_count = (SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ?),
+		    deleted_at = NULL
+		WHERE hash = ?
+	`, hash, hash)
 	return err
 }
 
-// ListAllItems returns hashes of all non-deleted blobs.
-func (e *Engine) ListAllItems(ctx context.Context) ([]string, error) {
-	rows, err := e.DB.QueryContext(ctx, "SELECT hash FROM blobs WHERE deleted_at IS NULL")
+// DeleteItems removes clientPubKey's ownership of the specified blobs.
+// A blob is only marked deleted (ref_count = 0, deleted_at = CURRENT_TIMESTAMP)
+// once its last owning client has released it; another client's private or shared
+// blobs can never be deleted by an unowned caller.
+func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []string) error {
+	if len(hashes) == 0 || clientPubKey == "" {
+		return nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tx, err := e.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, h := range hashes {
+		res, err := tx.ExecContext(ctx,
+			"DELETE FROM blob_owners WHERE blob_hash = ? AND client_public_key = ?",
+			h, clientPubKey,
+		)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			// Caller did not own this blob; do not touch other clients' or server's blobs.
+			continue
+		}
+
+		var remaining int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ?", h).Scan(&remaining); err != nil {
+			return err
+		}
+		if remaining > 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE blobs SET ref_count = ? WHERE hash = ?", remaining, h); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, "UPDATE blobs SET ref_count = 0, deleted_at = CURRENT_TIMESTAMP WHERE hash = ?", h); err != nil {
+				return err
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
+// ListAllItems returns hashes of all active, non-special blobs owned by clientPubKey.
+// Scoping by clientPubKey prevents one client's `prune` from seeing or deleting
+// another client's blobs, and filtering special = 0 prevents `prune` from deleting
+// special recovery metadata bundles or server self-backups.
+func (e *Engine) ListAllItems(ctx context.Context, clientPubKey string) ([]string, error) {
+	if clientPubKey == "" {
+		return nil, nil
+	}
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT b.hash
+		FROM blob_owners o
+		JOIN blobs b ON b.hash = o.blob_hash
+		WHERE o.client_public_key = ? AND b.special = 0 AND b.deleted_at IS NULL
+	`, clientPubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -1284,7 +1358,7 @@ func (e *Engine) ListAllItems(ctx context.Context) ([]string, error) {
 			hashes = append(hashes, h)
 		}
 	}
-	return hashes, nil
+	return hashes, rows.Err()
 }
 
 // ListSpecialItems returns metadata for all special items (client-server data path).

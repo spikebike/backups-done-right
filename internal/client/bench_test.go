@@ -31,7 +31,7 @@ func TestRunCryptoBench(t *testing.T) {
 		}
 	}
 	out := buf.String()
-	if !strings.Contains(out, "Per-Stage Breakdown") || !strings.Contains(out, "XChaCha20-Poly1305 EncryptTo") {
+	if !strings.Contains(out, "Per-Stage Breakdown") || !strings.Contains(out, "XChaCha20-Poly1305 EncryptTo") || !strings.Contains(out, "5. Encrypted BLAKE3") {
 		t.Fatalf("expected breakdown table in output, got:\n%s", out)
 	}
 }

@@ -67,8 +67,8 @@ type MockRPCClient struct {
 		ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Metadata, error)
 		GetStatus(ctx context.Context) (rpc.StatusInfo, error)
 		GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error)
-		DeleteItems(ctx context.Context, hashes []string) error
-		ListAllItems(ctx context.Context) ([]string, error)
+		DeleteItems(ctx context.Context, clientPubKey string, hashes []string) error
+		ListAllItems(ctx context.Context, clientPubKey string) ([]string, error)
 		AddPeer(ctx context.Context, address string) error
 		UpdatePeer(ctx context.Context, id int64, status string, maxStorageBytes int64) error
 		ListPeers(ctx context.Context) ([]server.PeerDBInfo, error)
@@ -84,8 +84,8 @@ func NewMockRPCClient(engine interface {
 	ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Metadata, error)
 	GetStatus(ctx context.Context) (rpc.StatusInfo, error)
 	GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error)
-	DeleteItems(ctx context.Context, hashes []string) error
-	ListAllItems(ctx context.Context) ([]string, error)
+	DeleteItems(ctx context.Context, clientPubKey string, hashes []string) error
+	ListAllItems(ctx context.Context, clientPubKey string) ([]string, error)
 	AddPeer(ctx context.Context, address string) error
 	UpdatePeer(ctx context.Context, id int64, status string, maxStorageBytes int64) error
 	ListPeers(ctx context.Context) ([]server.PeerDBInfo, error)
@@ -136,14 +136,14 @@ func (m *MockRPCClient) DownloadItems(ctx context.Context, hashes []string) ([]r
 
 func (m *MockRPCClient) DeleteItems(ctx context.Context, hashes []string) error {
 	if m.engine != nil {
-		return m.engine.DeleteItems(ctx, hashes)
+		return m.engine.DeleteItems(ctx, "insecure-local-client", hashes)
 	}
 	return nil
 }
 
 func (m *MockRPCClient) ListAllItems(ctx context.Context) ([]string, error) {
 	if m.engine != nil {
-		return m.engine.ListAllItems(ctx)
+		return m.engine.ListAllItems(ctx, "insecure-local-client")
 	}
 	return nil, nil
 }

@@ -411,7 +411,7 @@ func TestServerGC(t *testing.T) {
 	}
 	var blobHash string
 	serverDB.QueryRow("SELECT hash FROM blobs LIMIT 1").Scan(&blobHash)
-	engine.DeleteItems(context.Background(), []string{blobHash})
+	engine.DeleteItems(context.Background(), "system-self-backup", []string{blobHash})
 	serverDB.Exec("UPDATE blobs SET deleted_at = datetime('now', '-1 hour'), ref_count = 0 WHERE hash = ?", blobHash)
 	serverDB.Exec("UPDATE shards SET status = 'sealed'")
 

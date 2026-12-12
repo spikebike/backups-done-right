@@ -43,6 +43,16 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		deleted_at DATETIME
 	);
 
+	CREATE TABLE IF NOT EXISTS blob_owners (
+		blob_hash TEXT NOT NULL,
+		client_public_key TEXT NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (blob_hash, client_public_key),
+		FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_public_key);
+
 	CREATE TABLE IF NOT EXISTS blob_locations (
 		blob_hash TEXT NOT NULL,
 		shard_id INTEGER NOT NULL,
