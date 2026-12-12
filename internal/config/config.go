@@ -70,13 +70,14 @@ type ServerConfig struct {
 	AdminPublicKey   string `yaml:"admin_public_key"`    // Authorized client P-384 public key (hex) for management
 	AdminPQPublicKey string `yaml:"admin_pq_public_key"` // Optional 64-char hex ML-DSA-87 fingerprint pinned for the admin client
 	ContactInfo    string `yaml:"contact_info"`     // Optional contact info (email, social, etc.)
-	Network        struct {
-		ListenAddress        string `yaml:"listen_address"`
-		EnableUPnP           bool   `yaml:"enable_upnp"`
-		StandaloneMode       bool   `yaml:"standalone_mode"` // If true, no peers, no erasure coding, no challenges
-		MaxUploadKBPS        int    `yaml:"max_upload_kbps"`
-		MaxDownloadKBPS      int    `yaml:"max_download_kbps"`
-		MaxConcurrentStreams int    `yaml:"max_concurrent_streams"`
+	Network struct {
+		ListenAddress          string `yaml:"listen_address"`
+		EnableUPnP             bool   `yaml:"enable_upnp"`
+		StandaloneMode         bool   `yaml:"standalone_mode"` // If true, no peers, no erasure coding, no challenges
+		MaxUploadKBPS          int    `yaml:"max_upload_kbps"`
+		MaxDownloadKBPS        int    `yaml:"max_download_kbps"`
+		MaxConcurrentStreams   int    `yaml:"max_concurrent_streams"`
+		RequireSubnetDiversity bool   `yaml:"require_subnet_diversity"` // If true, refuse placing two RS pieces of a shard in the same public /24 (IPv4) or /48 (IPv6); default false (soft preference)
 	} `yaml:"network"`
 
 	ErasureCoding struct {
@@ -107,6 +108,7 @@ type ServerConfig struct {
 
 	Discovery struct {
 		Enabled        bool     `yaml:"enabled"`
+		ProtocolPrefix string   `yaml:"protocol_prefix"` // Optional private DHT prefix (e.g. "/bdr/kad/1.0.0"); empty uses the public IPFS DHT
 		BootstrapPeers []string `yaml:"bootstrap_peers"`
 	} `yaml:"discovery"`
 

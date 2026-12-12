@@ -95,11 +95,13 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
     4. Required `expected_server_pq_key` on clients (`client.yaml`), added optional `admin_pq_public_key` (`server.yaml`), and bound `pq_public_key` in SQLite `peers`/`clients` (`VerifyOrBindPQKey`) to prevent post-handshake key substitution.
   * **Migration Path:** All PQ-TLS logic is isolated in `internal/p2p/pqtls.go` with zero `api/schema.capnp` or storage engine changes—easy to remove when `go-libp2p` natively ships `ML-DSA-87` + `SecP384r1MLKEM1024`.
 
-- [ ] **3.2 Private DHT (`/bdr/kad/1.0.0`) & Subnet/ASN Diversity for Reed-Solomon Placement**
-  * **Where:** `internal/server/discovery.go`, `internal/server/outbound_worker.go`, `internal/server/repair_worker.go`
+- [x] **3.2 Private DHT Option, Hourly Swarm Estimation & Subnet Diversity for RS Placement**
+  * **Where:** `internal/server/discovery.go`, `internal/server/subnet.go`, `internal/server/outbound_worker.go`, `internal/config/config.go`, `cmd/server/main.go`, `cmd/bootstrap/main.go`, `docs/SERVER_CONFIG.md`
   * **Action:**
-    * Isolate BDR discovery from the public IPFS DHT (already planned in `TODO.md`).
-    * Enforce network diversity when placing erasure-coded pieces: never assign two pieces of the same shard to peers in the same `/24` IPv4 (or `/48` IPv6) subnet—and optionally same ASN—so an AI-orchestrated Sybil cluster on one VPS provider cannot capture `K+1` pieces of a shard.
+    1. Raised `FindPeers` limit to `1000`, deduplicated unique PeerIDs, and added an always-on **hourly BDR swarm population estimate log** (so operators can track growth toward the ~300–500 peer private-DHT cutover threshold).
+    2. Added optional `discovery.protocol_prefix` (defaults to empty = public IPFS DHT; when set, e.g., `"/bdr/kad/1.0.0"`, runs an isolated private Kademlia DHT using `bootstrap_peers`).
+    3. Added `cmd/bootstrap/main.go`, a minimal dedicated DHT bootstrap server (`ModeServer`, IPv4+IPv6 TCP/QUIC, TLS-only, bounded `rcmgr`, optional Circuit Relay v2 for DCUtR hole punching, DNS multiaddr examples).
+    4. Added `/24` IPv4 & `/48` IPv6 subnet diversity in `OutboundWorker` (`internal/server/subnet.go`): automatically exempts loopback & private LAN/Docker IPs, uses soft preference by default (never blocks small/lab test clusters), and supports opt-in `network.require_subnet_diversity: true` for strict production Sybil defense.
 
 - [ ] **3.3 Unpredictable Adoption Testing & Graduated Trust Ramp**
   * **Where:** `internal/server/adoption_worker.go`, `internal/server/challenge_worker.go`, `internal/server/peer_management.go`
@@ -129,6 +131,6 @@ Use this section to capture decisions as we discuss each item:
 | 2.2 Custom TLS transport vs. upstream `go-libp2p` | **Done (Option B)** — Pinned `go 1.27.5`, upgraded `go-libp2p` → `v0.52.0`, `kad-dht` → `v0.43.1`, `quic-go` → `v0.64.1`; added PQ hybrid TLS 1.3 + QUIC P-384 verification tests; tracking upstream for P-384 ephemeral cert | Tier 2 |
 | 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | **Done** (zero-overhead streaming XChaCha20 per peer + O(1) challenge sampling + zero-DB rescue unwrap; E2E verified over live TLS 1.3 libp2p) | Tier 2 |
 | 3.1 Hybrid ML-DSA-87 + P-384 PQ-TLS auth | **Done** (`internal/p2p/pqtls.go` strict `ML-DSA-87` + `SecP384r1MLKEM1024`-only inner TLS 1.3 on `/bdr/*/2.0.0`, Ed25519/P-256 dropped, DB + config PQ pinning; downgrade tests verified) | Tier 3 |
-| 3.2 Private DHT + subnet/ASN placement diversity | *Pending discussion* | |
+| 3.2 Private DHT + subnet placement diversity | **Done** (hourly swarm-size log w/ limit 1000, opt-in `discovery.protocol_prefix`, `cmd/bootstrap` VPS binary, soft-by-default `/24`+`/48` subnet diversity w/ LAN exemption + `require_subnet_diversity`) | Tier 3 |
 | 3.3 Unpredictable adoption & graduated trust | *Pending discussion* | |
 | 3.4 Fuzzing & Cap'n Proto message cap reduction | *Pending discussion* | |

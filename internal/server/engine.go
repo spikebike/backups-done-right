@@ -67,8 +67,10 @@ type Engine struct {
 	// Bandwidth Throttling
 	UploadLimiter   *rate.Limiter
 	DownloadLimiter *rate.Limiter
-	// Discovery
-	BootstrapPeers []string
+	// Discovery & Placement
+	BootstrapPeers         []string
+	DHTProtocolPrefix      string
+	RequireSubnetDiversity bool
 	// Peer Management
 	LocalPeerNode         rpc.PeerNode
 	ActivePeers           map[int64]rpc.PeerNode
@@ -127,6 +129,8 @@ type EngineConfig struct {
 	AdoptionPeriodMinutes      int
 	AdoptionChallengePieces    int
 	BootstrapPeers             []string
+	DHTProtocolPrefix          string
+	RequireSubnetDiversity     bool
 }
 
 // NewEngine creates a new server Engine from the provided configuration.
@@ -244,6 +248,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		AdoptionPeriodMinutes:      cfg.AdoptionPeriodMinutes,
 		AdoptionChallengePieces:    cfg.AdoptionChallengePieces,
 		BootstrapPeers:             cfg.BootstrapPeers,
+		DHTProtocolPrefix:          cfg.DHTProtocolPrefix,
+		RequireSubnetDiversity:     cfg.RequireSubnetDiversity,
 		pendingItems:               make(map[string]rpc.Metadata),
 		streamSemaphore:            make(chan struct{}, cfg.MaxConcurrentStreams),
 		StreamBufferPool: sync.Pool{

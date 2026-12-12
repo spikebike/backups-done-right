@@ -241,7 +241,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 
 	for _, job := range jobs {
 		query := `
-			SELECT p.id
+			SELECT p.id, p.ip_address
 			FROM peers p
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ?
 		`
@@ -261,32 +261,96 @@ func (e *Engine) processQueue(ctx context.Context) {
 		AND (op.shard_id IS NULL OR (op.status != 'uploaded' AND op.status != 'pending'))
 		AND p.status != 'blocked'
 		ORDER BY p.last_seen DESC
-		LIMIT 1
 		`
 		limitBytes := e.UntrustedPeerUploadLimitMB * 1024 * 1024
-		var peerID int64
-		var tErr error
 
 		isMirroredInt := 0
 		if job.IsMirrored {
 			isMirroredInt = 1
 		}
-		
+
 		adoptionEnabledInt := 0
 		if e.AdoptionEnabled {
 			adoptionEnabledInt = 1
 		}
 
+		var cRows *sql.Rows
+		var qErr error
 		if job.IsMirrored {
-			tErr = tx.QueryRowContext(ctx, query, job.ShardID, job.PieceIndex, isMirroredInt, adoptionEnabledInt, job.Size, limitBytes, job.Size).Scan(&peerID)
+			cRows, qErr = tx.QueryContext(ctx, query, job.ShardID, job.PieceIndex, isMirroredInt, adoptionEnabledInt, job.Size, limitBytes, job.Size)
 		} else {
-			tErr = tx.QueryRowContext(ctx, query, job.ShardID, isMirroredInt, adoptionEnabledInt, job.Size, limitBytes, job.Size).Scan(&peerID)
+			cRows, qErr = tx.QueryContext(ctx, query, job.ShardID, isMirroredInt, adoptionEnabledInt, job.Size, limitBytes, job.Size)
 		}
-		if tErr == sql.ErrNoRows {
+		if qErr != nil {
+			log.Printf("OutboundWorker: peer assignment query failed: %v", qErr)
 			continue
-		} else if tErr != nil {
-			log.Printf("OutboundWorker: peer assignment query failed: %v", tErr)
+		}
+
+		type candidatePeer struct {
+			id     int64
+			ipAddr string
+		}
+		var candidates []candidatePeer
+		for cRows.Next() {
+			var c candidatePeer
+			if err := cRows.Scan(&c.id, &c.ipAddr); err == nil {
+				candidates = append(candidates, c)
+			}
+		}
+		cRows.Close()
+
+		if len(candidates) == 0 {
 			continue
+		}
+
+		var peerID int64
+		if job.IsMirrored {
+			peerID = candidates[0].id
+		} else {
+			// Gather public subnets (/24 IPv4, /48 IPv6) already holding a piece of this shard
+			usedSubnets := make(map[string]bool)
+			sRows, sErr := tx.QueryContext(ctx, `
+				SELECT p.ip_address
+				FROM outbound_pieces op
+				JOIN peers p ON op.peer_id = p.id
+				WHERE op.shard_id = ? AND op.status IN ('pending', 'uploaded')
+			`, job.ShardID)
+			if sErr == nil {
+				for sRows.Next() {
+					var existingAddr string
+					if err := sRows.Scan(&existingAddr); err == nil {
+						if key := PublicSubnetKey(existingAddr); key != "" {
+							usedSubnets[key] = true
+						}
+					}
+				}
+				sRows.Close()
+			}
+
+			// Strongly prefer a peer in a distinct public subnet (LAN/loopback peers return "" and are always allowed).
+			selected := int64(0)
+			for _, c := range candidates {
+				subnet := PublicSubnetKey(c.ipAddr)
+				if subnet == "" || !usedSubnets[subnet] {
+					selected = c.id
+					break
+				}
+			}
+
+			if selected == 0 {
+				if e.RequireSubnetDiversity {
+					if e.Verbose {
+						log.Printf("OutboundWorker: deferring shard %d piece %d (require_subnet_diversity=true, all %d eligible peers share existing public subnets)", job.ShardID, job.PieceIndex, len(candidates))
+					}
+					continue
+				}
+				// Soft-preference fallback: use the top candidate so small swarms and test clusters still replicate.
+				selected = candidates[0].id
+				if e.Verbose {
+					log.Printf("OutboundWorker: soft subnet diversity fallback for shard %d piece %d (peer %d shares public subnet %s)", job.ShardID, job.PieceIndex, selected, PublicSubnetKey(candidates[0].ipAddr))
+				}
+			}
+			peerID = selected
 		}
 
 		_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (?, ?, ?, 'pending')", job.ShardID, job.PieceIndex, peerID)

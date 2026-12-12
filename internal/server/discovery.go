@@ -3,26 +3,41 @@ package server
 import (
 	"context"
 	"log"
+	"strings"
 	"time"
 
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p/core/discovery"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
 	discoveryutil "github.com/libp2p/go-libp2p/p2p/discovery/util"
 	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
 )
 
-const DiscoveryServiceTag = "bdr-v1.0"
+const (
+	DiscoveryServiceTag   = "bdr-v1.0"
+	DiscoveryFindLimit    = 1000
+	SwarmEstimateInterval = time.Hour
+)
 
-// StartDiscoveryWorker initializes the DHT and periodically finds/announces peers.
+// StartDiscoveryWorker initializes the DHT (public IPFS DHT by default, or an
+// isolated private DHT when DHTProtocolPrefix is configured) and periodically
+// advertises, discovers peers, and logs an hourly BDR swarm size estimate.
 func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
+	privatePrefix := strings.TrimSpace(e.DHTProtocolPrefix)
+	isPrivate := privatePrefix != ""
+
 	var dhtOpts []dht.Option
 	// 1. Initialize DHT
-	// We use ModeAuto so that nodes with public IPs (like VPS) can become 
-	// DHT servers and participate in the routing table, making them much 
+	// We use ModeAuto so that nodes with public IPs (like VPS) can become
+	// DHT servers and participate in the routing table, making them much
 	// easier to find. Nodes behind NAT will remain in client mode.
 	dhtOpts = append(dhtOpts, dht.Mode(dht.ModeAuto))
+	if isPrivate {
+		dhtOpts = append(dhtOpts, dht.ProtocolPrefix(protocol.ID(privatePrefix)))
+	}
 	kademliaDHT, err := dht.New(e.Host, dhtOpts...)
 	if err != nil {
 		log.Printf("DiscoveryWorker: failed to create DHT: %v", err)
@@ -32,17 +47,27 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 	// 2. Bootstrap the DHT
 	if err = kademliaDHT.Bootstrap(ctx); err != nil {
 		log.Printf("DiscoveryWorker: failed to bootstrap DHT: %v", err)
+		_ = kademliaDHT.Close()
 		return
 	}
 
 	// 3. Connect to initial bootstrap peers
-	// Using default libp2p bootstrap nodes to ensure we have a path to the global DHT.
-	bootstrapPeers := dht.DefaultBootstrapPeers
-	// Also add any manually configured bootstrap peers
+	var bootstrapPeers []multiaddr.Multiaddr
+	if !isPrivate {
+		// Public IPFS DHT mode: use default libp2p bootstrap nodes plus any manual extras.
+		bootstrapPeers = append(bootstrapPeers, dht.DefaultBootstrapPeers...)
+	} else {
+		log.Printf("DiscoveryWorker: Starting in PRIVATE DHT mode (protocol_prefix=%s, bootstrap_peers=%d)", privatePrefix, len(e.BootstrapPeers))
+		if len(e.BootstrapPeers) == 0 {
+			log.Printf("DiscoveryWorker: WARNING: private DHT mode enabled with no bootstrap_peers configured")
+		}
+	}
 	for _, addrStr := range e.BootstrapPeers {
 		maddr, err := multiaddr.NewMultiaddr(addrStr)
 		if err == nil {
 			bootstrapPeers = append(bootstrapPeers, maddr)
+		} else {
+			log.Printf("DiscoveryWorker: ignoring invalid bootstrap peer %q: %v", addrStr, err)
 		}
 	}
 
@@ -65,12 +90,18 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 
 	routingDiscovery := routing.NewRoutingDiscovery(kademliaDHT)
 
-	// 4. Periodically Advertise ourselves and find others
+	// 4. Periodically Advertise ourselves, find others, and log hourly swarm estimates
 	go func() {
 		defer kademliaDHT.Close()
 		// Wait 30s initially to warm up the DHT routing table
 		// before we try to announce ourselves.
-		time.Sleep(30 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
+
+		var lastEstimateLog time.Time
 
 		for {
 			// Advertise our presence
@@ -81,32 +112,58 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 				log.Printf("DiscoveryWorker: Announced our presence to the DHT (%s). Routing Table size: %d", DiscoveryServiceTag, rtSize)
 			}
 
-			// Find others
-			peerChan, err := routingDiscovery.FindPeers(ctx, DiscoveryServiceTag)
+			// Find others (raise default cap of 100 to DiscoveryFindLimit for accurate population tracking)
+			peerChan, err := routingDiscovery.FindPeers(ctx, DiscoveryServiceTag, discovery.Limit(DiscoveryFindLimit))
 			if err != nil {
 				log.Printf("DiscoveryWorker: failed to find peers: %v", err)
 			} else {
 				foundSelf := false
-				foundOthers := 0
-				for peer := range peerChan {
-					if peer.ID == e.Host.ID() {
+				uniquePeers := map[peer.ID]struct{}{e.Host.ID(): {}}
+				for p := range peerChan {
+					if p.ID == e.Host.ID() {
 						foundSelf = true
 						continue
 					}
-					foundOthers++
+					if _, dup := uniquePeers[p.ID]; dup {
+						continue
+					}
+					uniquePeers[p.ID] = struct{}{}
 
 					// Attempt to connect to discovered peers and trigger a handshake.
-					// We use RegisterAndHandshakeDHT which handles the DB entry 
-					// and metadata exchange.
-					if err := e.RegisterAndHandshakeDHT(ctx, peer); err == nil {
+					if err := e.RegisterAndHandshakeDHT(ctx, p); err == nil {
 						if e.Verbose {
-							log.Printf("DiscoveryWorker: Successfully connected and handshaked with discovered peer: %s", peer.ID.String())
+							log.Printf("DiscoveryWorker: Successfully connected and handshaked with discovered peer: %s", p.ID.String())
 						}
 					}
 				}
 
+				foundOthers := len(uniquePeers) - 1
 				if e.Verbose {
-					log.Printf("DiscoveryWorker: Scan complete. Found self: %t, Found others: %d", foundSelf, foundOthers)
+					log.Printf("DiscoveryWorker: Scan complete. Found self: %t, Found unique others: %d", foundSelf, foundOthers)
+				}
+
+				// Always log an hourly BDR swarm population estimate (independent of -v)
+				// so operators can track growth toward the private-DHT transition threshold.
+				if lastEstimateLog.IsZero() || time.Since(lastEstimateLog) >= SwarmEstimateInterval {
+					var knownDBPeers int
+					if e.DB != nil {
+						_ = e.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM peers").Scan(&knownDBPeers)
+					}
+					rtSize := kademliaDHT.RoutingTable().Size()
+					if isPrivate {
+						netSize, nsErr := kademliaDHT.NetworkSize()
+						if nsErr == nil {
+							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d, dht_network_size=%d)",
+								privatePrefix, DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize, netSize)
+						} else {
+							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
+								privatePrefix, DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize)
+						}
+					} else {
+						log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=public tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
+							DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize)
+					}
+					lastEstimateLog = time.Now()
 				}
 			}
 

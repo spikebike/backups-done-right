@@ -319,6 +319,8 @@ func main() {
 		AdoptionPeriodMinutes:      cfg.Adoption.TestPeriodMinutes,
 		AdoptionChallengePieces:    cfg.Adoption.ChallengePieces,
 		BootstrapPeers:             cfg.Discovery.BootstrapPeers,
+		DHTProtocolPrefix:          cfg.Discovery.ProtocolPrefix,
+		RequireSubnetDiversity:     cfg.Network.RequireSubnetDiversity,
 	})
 
 	if verbose {

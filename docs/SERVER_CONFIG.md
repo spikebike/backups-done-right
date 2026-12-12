@@ -16,6 +16,7 @@
 | `max_concurrent_streams` | int | Max number of concurrent out-of-band piece transfers (default 4) |
 | `max_upload_kbps` | int | Maximum outbound bandwidth in KB/s (default 0, unlimited) |
 | `max_download_kbps` | int | Maximum inbound bandwidth in KB/s (default 0, unlimited) |
+| `require_subnet_diversity` | bool | If true, strictly refuse placing two Reed-Solomon pieces of the same shard in the same public `/24` IPv4 or `/48` IPv6 subnet. Default `false` (soft preference: always prefers distinct public subnets when available, falls back in small/test swarms; loopback & LAN/RFC 1918 IPs are always exempt). |
 
 ## erasure_coding
 | Parameter | Type | Default | Description |
@@ -53,9 +54,10 @@
 ## discovery
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | false | Enable DHT-based peer discovery |
+| `enabled` | bool | false | Enable DHT-based peer discovery (logs an hourly BDR swarm size estimate) |
+| `protocol_prefix` | string | — | Optional private DHT protocol prefix (e.g., `"/bdr/kad/1.0.0"`). When empty, joins the public IPFS DHT; when set, connects strictly to `bootstrap_peers` on an isolated private DHT. |
 | `listen_address` | string | `0.0.0.0:8080` (UDP) | Address for DHT Kademlia queries |
-| `bootstrap_peers` | []string | — | List of multiaddrs to seed the DHT from |
+| `bootstrap_peers` | []string | — | List of multiaddrs (supports `/dns4/...`, `/dns6/...`, `/ip4/...`, `/ip6/...`) to seed the DHT from |
 | `automatic_adoption` | object | — | Configuration for testing new DHT-discovered peers |
 
 ### automatic_adoption
