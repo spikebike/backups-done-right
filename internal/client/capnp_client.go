@@ -34,7 +34,7 @@ func (c *customCodec) Decode() (*capnp.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg.TraverseLimit = 512 * 1024 * 1024
+	msg.TraverseLimit = p2p.MaxRPCMessageSize
 	return msg, nil
 }
 func (c *customCodec) Close() error {
@@ -99,7 +99,7 @@ func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr str
 	}
 
 	decoder := capnp.NewDecoder(pqConn)
-	decoder.MaxMessageSize = 512 * 1024 * 1024 // 512MB limit for massive restores
+	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /bdr/stream/2.0.0)
 	encoder := capnp.NewEncoder(pqConn)
 
 	codec := &customCodec{
@@ -386,66 +386,93 @@ func (c *CapnpRPCClient) GetStatus(ctx context.Context) (rpc.StatusInfo, error) 
 	}, nil
 }
 
+// DownloadItems retrieves client blobs over the raw binary /bdr/stream/2.0.0
+// transport (PQ-TLS wrapped) rather than Cap'n Proto RPC so restores have zero
+// RPC framing overhead and work cleanly with an 8 MiB Cap'n Proto message cap.
 func (c *CapnpRPCClient) DownloadItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {
-	req, release := c.clientStub.DownloadItems(ctx, func(p rpc.BackupServer_downloadItems_Params) error {
-		capnpHashes, err := p.NewChecksums(int32(len(hashes)))
-		if err != nil {
-			return err
-		}
-		for i, h := range hashes {
-			hashBytes, _ := hex.DecodeString(h)
-			capnpHashes.Set(i, hashBytes)
-		}
-		return nil
-	})
-	defer release()
-
-	res, err := req.Struct()
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read DownloadItems results: %w", err)
+	if len(hashes) == 0 {
+		return nil, nil, nil
+	}
+	if c.p2pHost == nil {
+		return nil, nil, fmt.Errorf("raw data stream unavailable (no libp2p host)")
 	}
 
-	capnpItems, err := res.Items()
+	reqItems := make([]rpc.StreamItem, 0, len(hashes))
+	for _, h := range hashes {
+		hashBytes, err := hex.DecodeString(h)
+		if err != nil || len(hashBytes) != 32 {
+			return nil, nil, fmt.Errorf("invalid checksum hash %q", h)
+		}
+		item := rpc.StreamItem{
+			Header: rpc.StreamItemHeader{
+				OpCode: rpc.OpCodePull,
+				Flags:  rpc.FlagTypeClientBlob,
+				Size:   0,
+			},
+		}
+		copy(item.Header.Hash[:], hashBytes)
+		reqItems = append(reqItems, item)
+	}
+
+	s, err := c.p2pHost.NewStream(ctx, c.serverID, p2p.ProtocolStream)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read downloaded items: %w", err)
+		return nil, nil, fmt.Errorf("failed to open download stream: %w", err)
+	}
+	defer s.Close()
+
+	pqConn, _, err := p2p.WrapClientStream(ctx, s, c.localPQCert, c.expectedServerPQKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("PQ-TLS handshake failed for download stream: %w", err)
+	}
+	defer pqConn.Close()
+
+	sender := rpc.NewStreamSender(pqConn)
+	if err := sender.SendBatch(ctx, reqItems); err != nil {
+		return nil, nil, fmt.Errorf("failed to send download request batch: %w", err)
 	}
 
 	var foundItems []rpc.ItemData
-	for i := 0; i < capnpItems.Len(); i++ {
-		ci := capnpItems.At(i)
-		cm, err := ci.Meta()
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read item %d metadata: %w", i, err)
+	foundSet := make(map[string]struct{}, len(hashes))
+	receiver := rpc.NewStreamReceiver(pqConn)
+	err = receiver.ReceiveBatch(ctx, func(header rpc.StreamItemHeader, r io.Reader) error {
+		expectedHash := hex.EncodeToString(header.Hash[:])
+		data := make([]byte, header.Size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return fmt.Errorf("failed reading blob %s (%d bytes): %w", expectedHash, header.Size, err)
 		}
-		meta := rpc.MetadataFromCapnp(cm)
-		dataBytes, _ := ci.Data()
-
-		// Copy data
-		dataCopy := make([]byte, len(dataBytes))
-		copy(dataCopy, dataBytes)
-
-		actualHash := crypto.Hash(dataCopy)
-		if hex.EncodeToString(actualHash) != meta.Hash {
-			return nil, nil, fmt.Errorf("downloaded item %s failed checksum validation", meta.Hash)
+		actualHash := crypto.Hash(data)
+		if hex.EncodeToString(actualHash) != expectedHash {
+			return fmt.Errorf("downloaded item %s failed checksum validation", expectedHash)
 		}
-
 		foundItems = append(foundItems, rpc.ItemData{
-			Meta: meta,
-			Data: dataCopy,
+			Meta: rpc.Metadata{
+				Hash: expectedHash,
+				Size: int64(len(data)),
+				Type: 0,
+			},
+			Data: data,
 		})
+		foundSet[expectedHash] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to receive download response batch: %w", err)
 	}
 
-	capnpMissing, err := res.Missing()
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read missing items: %w", err)
+	ack := make([]byte, 1)
+	if _, err := io.ReadFull(pqConn, ack); err != nil {
+		return nil, nil, fmt.Errorf("failed to read server download ACK: %w", err)
+	}
+	if ack[0] != 0 {
+		return nil, nil, fmt.Errorf("server download batch failed (status %d)", ack[0])
 	}
 
 	var missingHashes []string
-	for i := 0; i < capnpMissing.Len(); i++ {
-		hashBytes, _ := capnpMissing.At(i)
-		missingHashes = append(missingHashes, hex.EncodeToString(hashBytes))
+	for _, h := range hashes {
+		if _, ok := foundSet[h]; !ok {
+			missingHashes = append(missingHashes, h)
+		}
 	}
-
 	return foundItems, missingHashes, nil
 }
 

@@ -13,6 +13,15 @@ const (
 
 	FlagTypePeerShard  byte = 0x01
 	FlagTypeClientBlob byte = 0x02
+
+	// MaxBatchCount caps the number of items accepted in a single /bdr/stream/2.0.0
+	// batch to prevent unbounded loops or FD exhaustion from malicious peers.
+	MaxBatchCount uint32 = 10000
+
+	// MaxStreamItemSize caps any single streamed item at 512 MiB (2x the 256 MB
+	// standard piece size), preventing uint64->int64 overflow in io.LimitReader
+	// and absurd size headers.
+	MaxStreamItemSize uint64 = 512 * 1024 * 1024
 )
 
 // StreamItemHeader defines the per-item metadata in a batched stream.
@@ -103,6 +112,16 @@ func (s *StreamSender) SendBatchWithBuffer(ctx context.Context, items []StreamIt
 			return fmt.Errorf("write item header: %w", err)
 		}
 
+		if item.Header.Size > MaxStreamItemSize {
+			return fmt.Errorf("item size %d exceeds maximum %d", item.Header.Size, MaxStreamItemSize)
+		}
+		if item.Header.Size == 0 {
+			continue
+		}
+		if item.Data == nil {
+			return fmt.Errorf("nil item reader for non-zero size %d", item.Header.Size)
+		}
+
 		var n int64
 		var err error
 		if buf != nil {
@@ -134,11 +153,20 @@ func (s *StreamReceiver) ReceiveBatch(ctx context.Context, handler func(header S
 	if _, err := batch.ReadFrom(s.Reader); err != nil {
 		return fmt.Errorf("read batch header: %w", err)
 	}
+	if batch.Count > MaxBatchCount {
+		return fmt.Errorf("batch count %d exceeds maximum %d", batch.Count, MaxBatchCount)
+	}
 
 	for i := uint32(0); i < batch.Count; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header := StreamItemHeader{}
 		if _, err := header.ReadFrom(s.Reader); err != nil {
 			return fmt.Errorf("read item header: %w", err)
+		}
+		if header.Size > MaxStreamItemSize {
+			return fmt.Errorf("item %d size %d exceeds maximum %d", i, header.Size, MaxStreamItemSize)
 		}
 
 		// Create a limited reader for this item's data to ensure the handler doesn't over-read

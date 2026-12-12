@@ -68,6 +68,8 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 
 	var responseItems []rpc.StreamItem
 	var openFiles []io.ReadCloser
+	var clientPullHashes []string
+	var sawPull bool
 	var totalInboundBytes uint64
 	var totalOutboundBytes uint64
 
@@ -88,20 +90,25 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 			}
 			return err
 		case rpc.OpCodePull:
-			// Load file but don't send yet
+			sawPull = true
+			if header.Flags == rpc.FlagTypeClientBlob {
+				clientPullHashes = append(clientPullHashes, checksumHex)
+				return nil
+			}
+			// Peer shard pull: load file from BlobStore
 			key := "peer_" + checksumHex
 			f, err := e.BlobStore.Get(ctx, key)
 			if err != nil {
 				return fmt.Errorf("pull item %s missing: %w", checksumHex, err)
 			}
-			
+
 			// We need the size, use Stat
 			size, err := e.BlobStore.Stat(ctx, key)
 			if err != nil {
 				f.Close()
 				return fmt.Errorf("pull item %s stat failed: %w", checksumHex, err)
 			}
-			
+
 			openFiles = append(openFiles, f)
 
 			item := rpc.StreamItem{
@@ -120,29 +127,60 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 		}
 	})
 
+	// Resolve batched client blob pulls in one GetItems call (supporting local shards + RS reconstruction).
+	if err == nil && len(clientPullHashes) > 0 {
+		if authErr := e.authorizeClientRead(ctx, pubKeyHex); authErr != nil {
+			err = authErr
+		} else {
+			found, _, getErr := e.GetItems(ctx, clientPullHashes)
+			if getErr != nil {
+				err = fmt.Errorf("client blob pull failed: %w", getErr)
+			} else {
+				for _, item := range found {
+					hashBytes, decErr := hex.DecodeString(item.Meta.Hash)
+					if decErr != nil || len(hashBytes) != 32 {
+						continue
+					}
+					si := rpc.StreamItem{
+						Header: rpc.StreamItemHeader{
+							OpCode: rpc.OpCodePush,
+							Flags:  rpc.FlagTypeClientBlob,
+							Size:   uint64(len(item.Data)),
+						},
+						Data: bytes.NewReader(item.Data),
+					}
+					copy(si.Header.Hash[:], hashBytes)
+					responseItems = append(responseItems, si)
+				}
+			}
+		}
+	}
+
 	var status byte = 0
 	if err != nil {
 		log.Printf("UnifiedStream: batch processing failed for %s: %v", peerID, err)
 		status = 1 // Generic error
 		if strings.Contains(err.Error(), "checksum mismatch") {
 			status = 2
-		} else if strings.Contains(err.Error(), "quota") || strings.Contains(err.Error(), "limit") {
+		} else if strings.Contains(err.Error(), "quota") || strings.Contains(err.Error(), "limit") || strings.Contains(err.Error(), "not trusted") {
 			status = 3
 		}
 	}
 
-	// Send an ACK once the entire batch is received successfully
-	// For pulls, the response batch itself acts as the ACK.
-	if len(responseItems) > 0 {
+	// For successful pulls, always send the response batch (even if empty when all requested items are missing).
+	if sawPull && err == nil {
 		sender := rpc.NewStreamSender(pqConn)
 		buf := e.StreamBufferPool.Get().([]byte)
 		defer e.StreamBufferPool.Put(buf)
 
-		if err := sender.SendBatchWithBuffer(ctx, responseItems, buf); err != nil {
-			log.Printf("UnifiedStream: failed to send response batch to %s: %v", peerID, err)
+		if sendErr := sender.SendBatchWithBuffer(ctx, responseItems, buf); sendErr != nil {
+			log.Printf("UnifiedStream: failed to send response batch to %s: %v", peerID, sendErr)
+			status = 1
 		} else {
 			for _, item := range responseItems {
-				totalOutboundBytes += item.Header.Size
+				if item.Header.Flags == rpc.FlagTypePeerShard {
+					totalOutboundBytes += item.Header.Size
+				}
 			}
 		}
 	}
@@ -157,6 +195,26 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	if totalOutboundBytes > 0 {
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET outbound_bytes = outbound_bytes + ? WHERE public_key = ?", totalOutboundBytes, pubKeyHex)
 	}
+}
+
+// authorizeClientRead verifies that pubKeyHex is an authorized trusted client
+// (or admin) allowed to pull client blobs for restore, without blocking reads
+// when the client's upload storage quota is full.
+func (e *Engine) authorizeClientRead(ctx context.Context, pubKeyHex string) error {
+	if pubKeyHex == "insecure-local-client" {
+		return nil
+	}
+	if e.AdminPublicKey != "" && pubKeyHex == e.AdminPublicKey {
+		return nil
+	}
+	status, _, _, err := e.AuthorizeClient(ctx, pubKeyHex)
+	if err != nil {
+		return err
+	}
+	if status != "trusted" {
+		return fmt.Errorf("client %s is not trusted (status: %s)", pubKeyHex[:min(16, len(pubKeyHex))], status)
+	}
+	return nil
 }
 
 func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, size uint64, flags byte) error {

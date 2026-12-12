@@ -23,6 +23,62 @@ type Restorer struct {
 	Verbose   bool
 }
 
+// ResolveRestorePath normalizes a manifest restore path and verifies that the
+// resulting destination stays strictly inside outputDir, preventing path
+// traversal attacks (e.g. "../../etc/cron.d/pwn") from a compromised manifest.
+func ResolveRestorePath(outputDir, relativePath, baseTargetPath string) (string, error) {
+	if outputDir == "" {
+		return "", fmt.Errorf("empty output directory")
+	}
+	if relativePath == "" || strings.ContainsRune(relativePath, '\x00') || strings.ContainsRune(baseTargetPath, '\x00') {
+		return "", fmt.Errorf("invalid path containing empty value or NUL byte")
+	}
+
+	// Normalize backslashes on all platforms so Windows-style traversal sequences
+	// cannot bypass POSIX filepath.Clean.
+	normRel := strings.ReplaceAll(relativePath, "\\", "/")
+	normBase := strings.ReplaceAll(baseTargetPath, "\\", "/")
+
+	safePath := normRel
+	if normBase != "" && strings.HasPrefix(normRel, normBase) {
+		rel, err := filepath.Rel(filepath.FromSlash(normBase), filepath.FromSlash(normRel))
+		if err == nil && rel != "" && rel != "." {
+			safePath = rel
+		} else if rel == "." {
+			safePath = filepath.Base(filepath.FromSlash(normRel))
+		}
+	} else {
+		// Strip Windows drive letters (e.g. "C:") and leading slashes so absolute
+		// backup paths are anchored cleanly under outputDir.
+		if len(safePath) >= 2 && safePath[1] == ':' && ((safePath[0] >= 'A' && safePath[0] <= 'Z') || (safePath[0] >= 'a' && safePath[0] <= 'z')) {
+			safePath = safePath[2:]
+		}
+		safePath = strings.TrimLeft(safePath, "/")
+		safePath = filepath.FromSlash(safePath)
+	}
+
+	cleanedRel := filepath.Clean(safePath)
+	if cleanedRel == "" || cleanedRel == "." || cleanedRel == ".." ||
+		strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(cleanedRel) {
+		return "", fmt.Errorf("path %q escapes restore root", relativePath)
+	}
+
+	absRoot, err := filepath.Abs(filepath.Clean(outputDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve output dir: %w", err)
+	}
+	candidate := filepath.Join(absRoot, cleanedRel)
+	relCheck, err := filepath.Rel(absRoot, candidate)
+	if err != nil || relCheck == "." || relCheck == ".." ||
+		strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) ||
+		filepath.IsAbs(relCheck) {
+		return "", fmt.Errorf("resolved path %q escapes output directory %q", candidate, absRoot)
+	}
+
+	return filepath.Join(outputDir, cleanedRel), nil
+}
+
 // NewRestorer creates a new Restorer.
 func NewRestorer(db *sql.DB, rpcClient RPCClient, key []byte, outputDir string, verbose bool) *Restorer {
 	return &Restorer{
@@ -101,24 +157,11 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		return fmt.Errorf("database error looking up file chunks: %w", err)
 	}
 
-	// 3. Prepare the output file
-	safePath := relativePath
-	if baseTargetPath != "" && strings.HasPrefix(relativePath, baseTargetPath) {
-		rel, err := filepath.Rel(baseTargetPath, relativePath)
-		if err == nil && rel != "" && rel != "." {
-			safePath = rel
-		} else if rel == "." {
-			safePath = filepath.Base(relativePath)
-		}
-	} else {
-		if filepath.IsAbs(safePath) {
-			safePath = strings.TrimPrefix(safePath, filepath.VolumeName(safePath))
-			safePath = strings.TrimPrefix(safePath, "/")
-			safePath = strings.TrimPrefix(safePath, "\\")
-		}
+	// 3. Prepare the output file (strictly confined inside r.OutputDir to prevent path traversal)
+	outPath, err := ResolveRestorePath(r.OutputDir, relativePath, baseTargetPath)
+	if err != nil {
+		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 	}
-
-	outPath := filepath.Join(r.OutputDir, safePath)
 
 	if len(chunkHashes) == 0 && originalSize == 0 {
 		// Empty file

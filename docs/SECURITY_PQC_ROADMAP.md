@@ -28,7 +28,7 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
 | **Ephemeral TLS Certificates** | Outer `go-libp2p@v0.52.0` (`elliptic.P256()`); **Inner PQ-TLS uses deterministic ML-DSA-87 certs** | `internal/p2p/pqtls.go`, upstream `go-libp2p` | **Mitigated (2.2 + 3.1 Done).** Even if an active quantum attacker breaks `go-libp2p`'s outer P-256 ephemeral cert, they cannot MITM or decrypt the inner `ML-DSA-87` + `SecP384r1MLKEM1024` session. |
 | **Long-Term Identities & Recovery Integrity** | **Hybrid ECDSA P-384 (outer PeerID) + ML-DSA-87 (inner PQ-TLS, pinned in config & SQLite)**; **64-byte keyed BLAKE3 MAC** for recovery shards | `internal/crypto/identity.go`, `internal/crypto/libp2p.go`, `internal/p2p/pqtls.go` | **Hardened (1.3, 2.1, 3.1 Done — Zero Downgrade).** Legacy Ed25519 & P-256 keys are strictly rejected; an attacker must break **both** ECDSA P-384 and ML-DSA-87 to impersonate a node. |
 | **Per-Peer Storage Encryption** | Streaming **XChaCha20** per peer (`DerivePeerKey` + deterministic piece nonce) with O(1) challenge seeking & zero-DB rescue | `internal/server/crypto.go`, `outbound_worker.go`, `engine.go`, `rescue.go`, `challenge_worker.go` | **Hardened (2.3 Done).** Exact 256 MB pieces, zero RAM spike; hides client blob boundaries, nonces, and zero-padding from remote peers and decorrelates mirrored shards across peers. |
-| **DoS / Resource Bounds** | Tuned `libp2p` `ResourceManager` (`NewServerResourceManager` / `NewClientResourceManager`); `MaxMessageSize = 512 MB` in Cap'n Proto decoder | `internal/p2p/security.go`, `internal/server/peer_client.go` | **libp2p bounds hardened (1.4 Done).** Cap'n Proto `MaxMessageSize` still 512 MB (**Item 3.4**). |
+| **DoS / Resource Bounds** | Tuned `libp2p` `ResourceManager` (`NewServerResourceManager` / `NewClientResourceManager`); **`MaxRPCMessageSize = 8 MiB`** across all Cap'n Proto control planes; bounded `/bdr/stream/2.0.0` framing (`MaxBatchCount`, `MaxStreamItemSize`) + path traversal guards | `internal/p2p/security.go`, `internal/rpc/stream_io.go`, `internal/client/restorer.go`, `internal/server/peer_client.go` | **Hardened (1.4 & 3.4 Done).** All bulk transfers (client uploads/downloads + peer pushes/pulls) use `/bdr/stream/2.0.0`; Cap'n Proto control plane capped at 8 MiB and fuzz-tested. |
 
 ---
 
@@ -110,11 +110,13 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
     2. Added a **5-tier graduated trust ramp** (`trust_tier` 0→4: 1 GiB → 4 GiB → 16 GiB → 64 GiB → Full over 14 days and 150 consecutive challenge passes) enforced in `OutboundWorker` for DHT-adopted peers while keeping manually configured peers unrestricted. Cryptographic mismatches immediately demote to Tier 0 and quarantine after 3 failures; unavailability resets streaks and steps down a tier.
     3. Switched `ChallengeWorker` from a fixed 1-minute ticker to a crypto-jittered 30s–90s timer and replaced `math/rand` challenge offsets with `crypto/rand`.
 
-- [ ] **3.4 Fuzz Testing Custom Binary & RPC Parsers**
-  * **Where:** `internal/rpc/stream_io.go`, `internal/server/data_stream.go`, `internal/client/restorer.go`, `internal/server/peer_client.go`
+- [x] **3.4 Unified `/bdr/stream/2.0.0` Bulk Transport, 8 MiB Cap'n Proto Cap, Path Traversal Guards & Native Fuzz Testing**
+  * **Where:** `internal/p2p/security.go`, `internal/rpc/stream_io.go`, `internal/rpc/stream_io_fuzz_test.go`, `internal/server/data_stream.go`, `internal/server/peer_client.go`, `internal/server/stream_download_test.go`, `internal/client/capnp_client.go`, `internal/client/restorer.go`, `internal/client/restorer_test.go`, `cmd/server/main.go`
   * **Action:**
-    * Add Go native fuzz tests (`go test -fuzz`) for `/bdr/stream/1.0.0` binary header/batch framing, restore path normalization (preventing path traversal from a compromised/malicious manifest), and Cap'n Proto RPC handlers.
-    * Re-evaluate `MaxMessageSize = 512 MB` in `internal/server/peer_client.go`—now that bulk data uses `/bdr/stream/1.0.0`, the Cap'n Proto control plane likely needs a much smaller message cap (e.g., 16–32 MB) to shrink the DoS attack surface.
+    1. Migrated client `DownloadItems` restores onto the raw binary PQ-TLS `/bdr/stream/2.0.0` transport (`OpCodePull` + `FlagTypeClientBlob`, authorized via `authorizeClientRead` without blocking full-quota clients), unifying 100% of bulk transfers (client uploads/downloads and peer pushes/pulls) onto `/bdr/stream/2.0.0`.
+    2. Reduced Cap'n Proto `MaxMessageSize` and `TraverseLimit` from `512 MB` down to **`8 MiB`** (`p2p.MaxRPCMessageSize`) across `cmd/server`, `internal/server/peer_client.go`, and `internal/client/capnp_client.go`.
+    3. Hardened `internal/rpc/stream_io.go` against malicious batch counts (`MaxBatchCount = 10000`) and `uint64->int64` item size overflows (`MaxStreamItemSize = 512 MiB`), and added `ResolveRestorePath` in `internal/client/restorer.go` to strictly block `..` / backslash / NUL-byte path traversal escapes.
+    4. Added Go native fuzz tests (`FuzzStreamBatchReceive`, `FuzzCapnpDecoderBounded`, `FuzzResolveRestorePath`) and live E2E verification (`TestClientStreamDownloadAndOversizedCapnpRejection`) proving 10 MiB restores succeed over `/bdr/stream/2.0.0` while >8 MiB Cap'n Proto frames and untrusted pulls are rejected.
 
 ---
 
@@ -134,4 +136,4 @@ Use this section to capture decisions as we discuss each item:
 | 3.1 Hybrid ML-DSA-87 + P-384 PQ-TLS auth | **Done** (`internal/p2p/pqtls.go` strict `ML-DSA-87` + `SecP384r1MLKEM1024`-only inner TLS 1.3 on `/bdr/*/2.0.0`, Ed25519/P-256 dropped, DB + config PQ pinning; downgrade tests verified) | Tier 3 |
 | 3.2 Private DHT + subnet placement diversity | **Done** (hourly swarm-size log w/ limit 1000, opt-in `discovery.protocol_prefix`, `cmd/bootstrap` VPS binary, soft-by-default `/24`+`/48` subnet diversity w/ LAN exemption + `require_subnet_diversity`) | Tier 3 |
 | 3.3 Unpredictable adoption & graduated trust | **Done** (3-stage crypto-randomized adoption w/ surprise 32-byte checks, 5-tier 14-day DHT trust quota ramp w/ demotion & quarantine, jittered `ChallengeWorker` + `crypto/rand` offsets) | Tier 3 |
-| 3.4 Fuzzing & Cap'n Proto message cap reduction | *Pending discussion* | |
+| 3.4 Fuzzing, `/bdr/stream/2.0.0` downloads & 8 MiB Cap'n Proto cap | **Done** (client `DownloadItems` migrated to `/bdr/stream/2.0.0`, Cap'n Proto `MaxMessageSize`/`TraverseLimit` reduced 512 MB → 8 MiB, `stream_io.go` overflow/count bounds, `ResolveRestorePath` traversal guard, 3 native Go fuzzers verified) | Tier 3 |

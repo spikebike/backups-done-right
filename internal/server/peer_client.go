@@ -32,7 +32,7 @@ func (c *customCodec) Decode() (*capnp.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg.TraverseLimit = 512 * 1024 * 1024
+	msg.TraverseLimit = p2p.MaxRPCMessageSize
 	return msg, nil
 }
 func (c *customCodec) Close() error {
@@ -107,7 +107,7 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 	throttledStream := e.NewThrottledStream(ctx, pqConn)
 
 	decoder := capnp.NewDecoder(throttledStream)
-	decoder.MaxMessageSize = 512 * 1024 * 1024 // 512MB limit for large erasure chunks
+	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /bdr/stream/2.0.0)
 	encoder := capnp.NewEncoder(throttledStream)
 
 	codec := &customCodec{

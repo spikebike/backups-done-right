@@ -400,9 +400,9 @@ func main() {
 			log.Printf("Public Key: %s", pubKeyHex)
 		}
 
-		// Create a custom decoder to allow up to 512MB messages
+		// Bound Cap'n Proto control-plane messages to 8 MiB (bulk transfers use /bdr/stream/2.0.0)
 		decoder := capnp.NewDecoder(throttledStream)
-		decoder.MaxMessageSize = 512 * 1024 * 1024 // 512MB limit for large erasure chunks
+		decoder.MaxMessageSize = p2p.MaxRPCMessageSize
 		encoder := capnp.NewEncoder(throttledStream)
 
 		codec := &customCodec{
@@ -450,7 +450,7 @@ func (c *customCodec) Decode() (*capnp.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg.TraverseLimit = 512 * 1024 * 1024 // 512MB to match MaxMessageSize
+	msg.TraverseLimit = p2p.MaxRPCMessageSize // 8 MiB to match MaxMessageSize
 	return msg, nil
 }
 func (c *customCodec) Close() error {
@@ -527,7 +527,7 @@ func runRecover(mnemonic, destDir string, verbose bool) {
 		_ = engine.VerifyOrBindPQKey(ctx, pubKeyHex, remotePQFP)
 
 		decoder := capnp.NewDecoder(pqConn)
-		decoder.MaxMessageSize = 512 * 1024 * 1024
+		decoder.MaxMessageSize = p2p.MaxRPCMessageSize
 		encoder := capnp.NewEncoder(pqConn)
 		codec := &customCodec{decoder: decoder, encoder: encoder, closer: pqConn.Close}
 		rpcConn := capnprpc.NewConn(transport.New(codec), nil)

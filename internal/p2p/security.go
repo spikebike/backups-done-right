@@ -13,6 +13,11 @@ const (
 	ProtocolRPC protocol.ID = "/bdr/rpc/2.0.0"
 	// ProtocolStream is the PQ-TLS-wrapped raw binary data-plane protocol ID.
 	ProtocolStream protocol.ID = "/bdr/stream/2.0.0"
+
+	// MaxRPCMessageSize caps Cap'n Proto control-plane messages (and TraverseLimit)
+	// at 8 MiB. All bulk data (client uploads/downloads and peer shard pushes/pulls)
+	// runs over /bdr/stream/2.0.0 rather than Cap'n Proto.
+	MaxRPCMessageSize = 8 * 1024 * 1024
 )
 
 // TLSOnlySecurity returns a libp2p option that enables only TLS 1.3
