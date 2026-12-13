@@ -31,6 +31,7 @@ storage:
   keep_local_copy: true  # Set to false to delete shards after they are replicated to peers
   keep_deleted_minutes: 43200   # 30 days retention after client prune
   keep_metadata_minutes: 43200  # 30 days retention for backup.db & server rescue bundles
+  disable_client_delete: false  # Set true for append-only mode (blocks client prune for ransomware defense)
   gc_interval_minutes: 720 # 12 hours
   peer_eviction_hours: 72  # Hours before an unreachable peer's data is migrated
 

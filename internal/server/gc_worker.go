@@ -269,6 +269,12 @@ func (e *Engine) deleteWastedShard(ctx context.Context, shardID int64) error {
 	_, _ = tx.ExecContext(ctx, "DELETE FROM piece_challenges WHERE shard_id = ?", shardID)
 	_, _ = tx.ExecContext(ctx, "DELETE FROM blob_locations WHERE shard_id = ?", shardID)
 	_, _ = tx.ExecContext(ctx, "DELETE FROM shards WHERE id = ?", shardID)
+	// Clean up soft-deleted ownership rows for blobs whose last shard was physically purged.
+	_, _ = tx.ExecContext(ctx, `
+		DELETE FROM blob_owners
+		WHERE deleted_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM blob_locations bl WHERE bl.blob_hash = blob_owners.blob_hash)
+	`)
 
 	if err := tx.Commit(); err != nil {
 		return err

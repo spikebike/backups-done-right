@@ -152,6 +152,7 @@ func main() {
 	isListPeersCmd := (command == "listpeers")
 	isAddClientCmd := (command == "addclient")
 	isUpdateClientCmd := (command == "updateclient")
+	isUndeleteCmd := (command == "undelete")
 	isListClientsCmd := (command == "listclients")
 	isKeygenCmd := (command == "keygen")
 	isGenSharedKeyCmd := (command == "gen-shared-key")
@@ -219,8 +220,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -747,6 +748,43 @@ func main() {
 			log.Fatalf("Failed to update client: %v", err)
 		}
 		log.Println("Client updated successfully.")
+
+		database.Close()
+		return
+	}
+
+	if isUndeleteCmd {
+		undelCmd := flag.NewFlagSet("undelete", flag.ExitOnError)
+		sinceFlag := undelCmd.String("since", "", "Only restore deletions from the last duration (e.g. 7d, 24h, 30m; omit to restore all retained soft-deleted blobs)")
+		parsedArgs, _ := parseSubcommandFlags(undelCmd, args[1:])
+		if len(parsedArgs) < 1 {
+			log.Fatalf("Usage: client undelete <client_id> [--since 7d]")
+		}
+
+		clientID, err := strconv.ParseUint(parsedArgs[0], 10, 64)
+		if err != nil {
+			log.Fatalf("Invalid client ID: %v", err)
+		}
+
+		var sinceSeconds int64
+		if strings.TrimSpace(*sinceFlag) != "" {
+			dur, err := parseSinceDuration(*sinceFlag)
+			if err != nil {
+				log.Fatalf("Invalid --since duration %q: %v (examples: 7d, 24h, 30m)", *sinceFlag, err)
+			}
+			sinceSeconds = int64(dur.Seconds())
+		}
+
+		ctx := context.Background()
+		restored, err := rpcClient.UndeleteClient(ctx, clientID, sinceSeconds)
+		if err != nil {
+			log.Fatalf("Undelete failed: %v", err)
+		}
+		if sinceSeconds > 0 {
+			log.Printf("Restored %d soft-deleted blob(s) for client %d (deleted within last %s; client status unchanged).", restored, clientID, *sinceFlag)
+		} else {
+			log.Printf("Restored %d soft-deleted blob(s) for client %d (client status unchanged).", restored, clientID)
+		}
 
 		database.Close()
 		return
@@ -1610,6 +1648,7 @@ func printTopUsage() {
 	fmt.Println("  listclients                     Show all known backup clients, status, and storage usage")
 	fmt.Println("  addclient <key> <status> [--max=GB]     Manually authorize a client by P-384 Public Key")
 	fmt.Println("  updateclient <id> <status> [--max=GB]   Update a client's status ('trusted', 'blocked') and quota")
+	fmt.Println("  undelete <id> [--since 7d]              Restore soft-deleted blobs for a client before GC expiration")
 	fmt.Println("  listpeers                       Show all actively tracked P2P swarm peers and their metrics")
 	fmt.Println("  addpeer <multiaddr|addr:port>   Discover and add a remote P2P storage peer")
 	fmt.Println("  updatepeer <id> <status> [--max=GB]     Update a peer's status ('trusted', 'blocked') and quota")
@@ -1716,6 +1755,13 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("Usage: client [global options] updateclient <id> <status> [--max=GB]")
 		fmt.Println("\nUpdate an existing client's status ('trusted', 'pending', 'blocked') and optional quota in GB (0 = unlimited; admin client required).")
 		return true
+	case "undelete":
+		fmt.Println("Usage: client [global options] undelete <client_id> [--since 7d]")
+		fmt.Println("\nCancel soft-deletions (e.g., after a ransomware prune) for a client within the retention window (admin client required).")
+		fmt.Println("Restores both unique and shared deduplicated blob ownership without changing the client's status (e.g., stays 'blocked').")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --since string  Only restore blobs deleted within this window (e.g., 7d, 24h, 30m; omit to restore all retained blobs)")
+		return true
 	case "listclients":
 		fmt.Println("Usage: client [global options] listclients")
 		fmt.Println("\nList all known backup clients, status, and storage usage (admin client required).")
@@ -1735,4 +1781,22 @@ func printSubcommandHelp(cmd string) bool {
 	default:
 		return false
 	}
+}
+
+// parseSinceDuration parses durations like "7d", "24h", "30m", "90s".
+func parseSinceDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if strings.HasSuffix(s, "d") {
+		daysStr := strings.TrimSuffix(s, "d")
+		days, err := strconv.ParseFloat(daysStr, 64)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid day count %q", s)
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("duration must be positive")
+	}
+	return d, nil
 }

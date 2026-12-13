@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"time"
 
 	"capnproto.org/go/capnp/v3"
@@ -180,6 +181,9 @@ func (a *backupServerAdapter) DeleteItems(ctx context.Context, call rpc.BackupSe
 	err := a.engine.DeleteItems(ctx, a.clientPubKey, hashes)
 	res, _ := call.AllocResults()
 	res.SetSuccess(err == nil)
+	if err != nil {
+		_ = res.SetError(err.Error())
+	}
 	return nil
 }
 
@@ -291,8 +295,18 @@ func (a *backupServerAdapter) ListClients(ctx context.Context, call rpc.BackupSe
 
 func (a *backupServerAdapter) UpdateClient(ctx context.Context, call rpc.BackupServer_updateClient) error {
 	status, _ := call.Args().Status()
-	err := a.engine.UpdateClient(ctx, a.clientPubKey, call.Args().Id(), status, call.Args().MaxStorageSize())
 	res, _ := call.AllocResults()
+	if status == "undelete" {
+		restored, err := a.engine.UndeleteClientBlobs(ctx, a.clientPubKey, call.Args().Id(), int64(call.Args().MaxStorageSize()))
+		res.SetSuccess(err == nil)
+		if err != nil {
+			_ = res.SetError(err.Error())
+		} else {
+			_ = res.SetError(fmt.Sprintf("%d", restored))
+		}
+		return nil
+	}
+	err := a.engine.UpdateClient(ctx, a.clientPubKey, call.Args().Id(), status, call.Args().MaxStorageSize())
 	res.SetSuccess(err == nil)
 	if err != nil {
 		_ = res.SetError(err.Error())

@@ -8,6 +8,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
+	"strings"
 
 	capnp "capnproto.org/go/capnp/v3"
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
@@ -551,6 +553,34 @@ func (c *CapnpRPCClient) UpdateClient(ctx context.Context, id uint64, status str
 	}
 
 	return nil
+}
+
+// UndeleteClient cancels soft-deletions for client id (within sinceSeconds, or
+// all retained soft-deleted blobs when sinceSeconds == 0) and returns the number
+// of restored blobs. Requires server admin privileges.
+func (c *CapnpRPCClient) UndeleteClient(ctx context.Context, id uint64, sinceSeconds int64) (int64, error) {
+	if sinceSeconds < 0 {
+		sinceSeconds = 0
+	}
+	req, release := c.clientStub.UpdateClient(ctx, func(p rpc.BackupServer_updateClient_Params) error {
+		p.SetId(id)
+		p.SetStatus("undelete")
+		p.SetMaxStorageSize(uint64(sinceSeconds))
+		return nil
+	})
+	defer release()
+
+	res, err := req.Struct()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read UndeleteClient results: %w", err)
+	}
+
+	msg, _ := res.Error()
+	if !res.Success() {
+		return 0, fmt.Errorf("server rejected undelete: %s", msg)
+	}
+	count, _ := strconv.ParseInt(strings.TrimSpace(msg), 10, 64)
+	return count, nil
 }
 
 func (c *CapnpRPCClient) Close() error {

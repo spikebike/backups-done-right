@@ -186,10 +186,12 @@ client listpeers
 ```
 Manage remote P2P storage peers on the server. Valid peer statuses: `trusted`, `untrusted`, `blocked`.
 
-### addclient / updateclient / listclients
+### addclient / updateclient / undelete / listclients
 ```
 client addclient <public_key_hex> <status> [--max=GB]
 client updateclient <id> <status> [--max=GB]
+client undelete <id> [--since 7d]
 client listclients
 ```
 Manage authorized backup clients on the server (requires the client's key to match `admin_public_key` in `server.yaml`).
+- `undelete <id> [--since 7d]`: cancels soft-deletions (such as a malicious `client prune` during a ransomware incident) within the `keep_deleted_minutes` retention window, restoring both unique and shared deduplicated blob ownership for that client without changing its `status` (e.g. a `blocked` host stays `blocked`). Omit `--since` to restore all retained soft-deleted blobs.

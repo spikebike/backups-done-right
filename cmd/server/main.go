@@ -325,6 +325,7 @@ func main() {
 		ChallengesPerPiece:         challengesPerPiece,
 		KeepDeletedMinutes:         keepDeletedMinutes,
 		KeepMetadataMinutes:        keepMetadataMinutes,
+		DisableClientDelete:        cfg.Storage.DisableClientDelete,
 		WasteThreshold:             wasteThreshold,
 		GCIntervalMinutes:          gcIntervalMinutes,
 		SelfBackupIntervalMinutes:  cfg.Storage.SelfBackupIntervalMinutes,

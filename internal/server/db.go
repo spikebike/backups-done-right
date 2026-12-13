@@ -47,6 +47,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		blob_hash TEXT NOT NULL,
 		client_public_key TEXT NOT NULL,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		deleted_at DATETIME,
 		PRIMARY KEY (blob_hash, client_public_key),
 		FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
 	);
@@ -227,6 +228,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN offline_since DATETIME")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
 	_, _ = db.Exec("UPDATE peers SET source = 'manual' WHERE is_manual = 1")
 	_, _ = db.Exec("UPDATE peers SET source = 'dht' WHERE is_manual = 0 AND last_seen IS NOT NULL")
 	

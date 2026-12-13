@@ -50,6 +50,18 @@ Standalone 1-Host 24-word Mnemonic (optional — for individual users wanting fu
 
 ---
 
+## Ransomware Protections
+
+If ransomware compromises a desktop (obtaining its local `client.yaml` with `host_key` + `crypto.shared_key`, but not the Group Mnemonic or Server Admin key):
+
+- **Other hosts are isolated:** The compromised host cannot impersonate other hosts, read their `backup.db`, download their private blobs, or delete shared blobs still referenced by healthy hosts.
+- **30-day soft-delete retention:** Both file blobs (`keep_deleted_minutes: 43200`) and metadata recovery bundles (`keep_metadata_minutes: 43200`) default to **30 days** before `GCWorker` can physically reclaim shards.
+- **Protected recovery history:** Clients are blocked from deleting `special = 1` recovery blobs (`backup.db`) via `DeleteItems`. Even if ransomware uploads a wiped `backup.db`, `client recover --list` and `client recover --version <N>` let you roll back to the clean pre-ransomware manifest.
+- **One-command rollback (`client undelete`):** Soft-deleting `blob_owners` rows lets the server admin cancel a malicious `prune` before GC runs (`client updateclient <id> blocked`, then `client undelete <id> [--since 7d]`), restoring both unique and shared blob ownership while keeping the compromised host blocked.
+- **Optional append-only mode (`storage.disable_client_delete: true`):** Rejects `DeleteItems` (`client prune`) from all non-admin clients so even patient ransomware with >30 days of dwell time cannot age out historical backups.
+
+---
+
 ## See Also
 - [Client Commands & Provisioning](CLIENT_COMMANDS.md)
 - [Client Configuration (`client.yaml`)](CLIENT_CONFIG.md)
