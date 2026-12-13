@@ -2002,16 +2002,19 @@ func (e *Engine) ChallengePiece(ctx context.Context, pubKeyHex string, checksum 
 	var peerID int64
 	_ = e.DB.QueryRowContext(ctx, "SELECT id FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID)
 
-	var count int
-	err := e.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM hosted_shards WHERE hash = ? AND peer_id = ?", hashStr, peerID).Scan(&count)
-	if err != nil || count == 0 {
+	var fileSize int64
+	err := e.DB.QueryRowContext(ctx, "SELECT size FROM hosted_shards WHERE hash = ? AND peer_id = ?", hashStr, peerID).Scan(&fileSize)
+	if err != nil {
 		return nil, fmt.Errorf("shard %s not actively tracked for this peer", hashStr)
 	}
 
 	key := "peer_" + hashStr
-	fileSize, err := e.BlobStore.Stat(ctx, key)
-	if err != nil {
-		return nil, fmt.Errorf("failed to stat shard file: %w", err)
+	if fileSize <= 0 {
+		// Fallback for any legacy row missing size metadata
+		fileSize, err = e.BlobStore.Stat(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("failed to stat shard file: %w", err)
+		}
 	}
 	if int64(offset)+32 > fileSize {
 		return nil, fmt.Errorf("offset %d + 32 exceeds file size %d for shard %s", offset, fileSize, hashStr)

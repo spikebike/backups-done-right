@@ -546,97 +546,137 @@ func (c *Cluster) VerifyRestoreAllFiles(ctx context.Context, node *PeerNode) err
 }
 
 // RunScenario executes the full multi-phase collective behavior scenario:
-//   Phase 1: Spin up TrustedPeers mutually trusted (server+client) pairs, upload
-//            FilesPerClient files each, and watch them replicate up to the available
-//            remote peer limit (leaving shards partially replicated).
-//   Phase 2: Add UntrustedPeers to the private DHT, watch discovery -> 3-stage
-//            randomized adoption -> graduated trust tier ramp -> 100% shard replication.
+//   Phase 1 (when TrustedPeers > 0): Spin up TrustedPeers mutually trusted
+//            (server+client) pairs, upload FilesPerClient files each, and watch
+//            them replicate up to the available remote peer limit.
+//   Phase 2 (when UntrustedPeers > 0): Add UntrustedPeers to the private DHT
+//            (with paired clients if UntrustedWithClients or TrustedPeers == 0),
+//            watch discovery -> 3-stage randomized adoption -> graduated trust
+//            tier ramp -> 100% shard replication (and optional MinTrustTier).
 //   Phase 3: Kill KillPeersBeforeRestore peers (up to parity_shards_k), then restore
-//            and byte-verify EVERY file on every surviving trusted client via RS recovery.
+//            and byte-verify EVERY file on every surviving client via RS recovery.
 func (c *Cluster) RunScenario(ctx context.Context) error {
 	cfg := c.Cfg
 	fmt.Fprintf(c.out, "Starting BDR Swarm Scenario %q\n", cfg.Name)
 	fmt.Fprintf(c.out, "  Bootstrap: %s (prefix=%s)\n", c.BootstrapAddr, cfg.ProtocolPrefix)
-	fmt.Fprintf(c.out, "  Topology:  %d trusted pairs + %d untrusted peers | RS=%d+%d (%d pieces/shard, %d KiB/piece)\n",
-		cfg.TrustedPeers, cfg.UntrustedPeers,
+	untrustedDesc := fmt.Sprintf("%d untrusted peers", cfg.UntrustedPeers)
+	if cfg.UntrustedWithClients && cfg.UntrustedPeers > 0 {
+		untrustedDesc = fmt.Sprintf("%d untrusted pairs (with clients)", cfg.UntrustedPeers)
+	}
+	tierSuffix := ""
+	if cfg.TrustRamp.MinTrustTier > 0 {
+		tierSuffix = fmt.Sprintf(" | min_trust_tier=T%d", cfg.TrustRamp.MinTrustTier)
+	}
+	fmt.Fprintf(c.out, "  Topology:  %d trusted pairs + %s | RS=%d+%d (%d pieces/shard, %d KiB/piece)%s\n",
+		cfg.TrustedPeers, untrustedDesc,
 		cfg.ErasureCoding.DataShardsN, cfg.ErasureCoding.ParityShardsK,
-		cfg.TotalPiecesPerShard(), cfg.ErasureCoding.PieceSizeBytes/1024)
+		cfg.TotalPiecesPerShard(), cfg.ErasureCoding.PieceSizeBytes/1024, tierSuffix)
 
-	// --- PHASE 1: Trusted Peer Pairs ---
+	// --- PHASE 1: Trusted Peer Pairs (optional when testing all-untrusted swarms) ---
 	trustedNodes := make([]*PeerNode, 0, cfg.TrustedPeers)
-	for i := 0; i < cfg.TrustedPeers; i++ {
-		n, err := c.AddPeerNode(ctx, fmt.Sprintf("p%d", i+1), "trusted", true)
-		if err != nil {
-			return fmt.Errorf("spawn trusted peer p%d: %w", i+1, err)
-		}
-		trustedNodes = append(trustedNodes, n)
-	}
-	if err := c.ConnectMutuallyTrusted(ctx, trustedNodes); err != nil {
-		return err
-	}
-
-	// Upload FilesPerClient files in parallel across all trusted clients
-	fmt.Fprintf(c.out, "\n[Phase 1] Uploading %d files (%d KiB each) on each of %d trusted clients...\n",
-		cfg.FilesPerClient, cfg.FileSizeBytes/1024, len(trustedNodes))
-	errCh := make(chan error, len(trustedNodes))
-	var upWG sync.WaitGroup
-	for _, n := range trustedNodes {
-		upWG.Add(1)
-		go func(node *PeerNode) {
-			defer upWG.Done()
-			if err := c.GenerateAndBackupFiles(ctx, node, cfg.FilesPerClient, cfg.FileSizeBytes); err != nil {
-				errCh <- err
-			}
-		}(n)
-	}
-	upWG.Wait()
-	close(errCh)
-	for err := range errCh {
-		return err
-	}
-
-	// Wait for Phase 1 to settle: each trusted peer pushes pieces to all other (TrustedPeers-1) trusted peers
-	expectedPhase1PerShard := min(cfg.TotalPiecesPerShard(), cfg.TrustedPeers-1)
-	phase1Timeout := time.Duration(cfg.Phases.Phase1SettleTimeoutSeconds) * time.Second
-	if err := c.waitWithObserver(ctx, "Phase 1: Trusted Peers Trading Shards", phase1Timeout, func(s SwarmSnapshot) bool {
-		for _, ns := range s.Nodes {
-			if ns.Role != "trusted" {
-				continue
-			}
-			if ns.SealedShards == 0 {
-				return false
-			}
-			if ns.UploadedPieces < ns.SealedShards*expectedPhase1PerShard {
-				return false
-			}
-		}
-		return true
-	}); err != nil {
-		return fmt.Errorf("Phase 1 did not settle: %w", err)
-	}
-
-	// --- PHASE 2: Add Untrusted Peers & Watch Adoption + Trust Ramp ---
-	untrustedNodes := make([]*PeerNode, 0, cfg.UntrustedPeers)
-	if cfg.UntrustedPeers > 0 {
-		fmt.Fprintf(c.out, "\n[Phase 2] Adding %d untrusted peers to the private DHT...\n", cfg.UntrustedPeers)
-		for i := 0; i < cfg.UntrustedPeers; i++ {
-			name := fmt.Sprintf("u%d", i+1)
-			n, err := c.AddPeerNode(ctx, name, "untrusted", false)
+	if cfg.TrustedPeers > 0 {
+		for i := 0; i < cfg.TrustedPeers; i++ {
+			n, err := c.AddPeerNode(ctx, fmt.Sprintf("p%d", i+1), "trusted", true)
 			if err != nil {
-				return fmt.Errorf("spawn untrusted peer %s: %w", name, err)
+				return fmt.Errorf("spawn trusted peer p%d: %w", i+1, err)
 			}
-			untrustedNodes = append(untrustedNodes, n)
+			trustedNodes = append(trustedNodes, n)
+		}
+		if err := c.ConnectMutuallyTrusted(ctx, trustedNodes); err != nil {
+			return err
 		}
 
-		// Wait for all trusted peers to discover, adopt (3 stages), ramp tiers, and reach 100% shard replication!
-		phase2Timeout := time.Duration(cfg.Phases.Phase2ConvergeTimeoutSeconds) * time.Second
-		if err := c.waitWithObserver(ctx, "Phase 2: DHT Adoption, Trust Ramp & Full Replication", phase2Timeout, func(s SwarmSnapshot) bool {
+		// Upload FilesPerClient files in parallel across all trusted clients
+		fmt.Fprintf(c.out, "\n[Phase 1] Uploading %d files (%d KiB each) on each of %d trusted clients...\n",
+			cfg.FilesPerClient, cfg.FileSizeBytes/1024, len(trustedNodes))
+		if err := c.backupNodesInParallel(ctx, trustedNodes); err != nil {
+			return err
+		}
+
+		// Wait for Phase 1 to settle: each trusted peer pushes pieces to all other (TrustedPeers-1) trusted peers
+		expectedPhase1PerShard := min(cfg.TotalPiecesPerShard(), cfg.TrustedPeers-1)
+		phase1Timeout := time.Duration(cfg.Phases.Phase1SettleTimeoutSeconds) * time.Second
+		if err := c.waitWithObserver(ctx, "Phase 1: Trusted Peers Trading Shards", phase1Timeout, func(s SwarmSnapshot) bool {
 			for _, ns := range s.Nodes {
 				if ns.Role != "trusted" {
 					continue
 				}
+				if ns.SealedShards == 0 {
+					return false
+				}
+				if ns.UploadedPieces < ns.SealedShards*expectedPhase1PerShard {
+					return false
+				}
+			}
+			return true
+		}); err != nil {
+			return fmt.Errorf("Phase 1 did not settle: %w", err)
+		}
+	}
+
+	// --- PHASE 2: Add Untrusted Peers & Watch Adoption + Trust Ramp ---
+	untrustedNodes := make([]*PeerNode, 0, cfg.UntrustedPeers)
+	clientNodes := append([]*PeerNode{}, trustedNodes...)
+	if cfg.UntrustedPeers > 0 {
+		if cfg.UntrustedWithClients {
+			fmt.Fprintf(c.out, "\n[Phase 2] Spawning %d untrusted (server + client) pairs on the private DHT (zero pre-trusted peers)...\n", cfg.UntrustedPeers)
+		} else {
+			fmt.Fprintf(c.out, "\n[Phase 2] Adding %d untrusted peers to the private DHT...\n", cfg.UntrustedPeers)
+		}
+		for i := 0; i < cfg.UntrustedPeers; i++ {
+			name := fmt.Sprintf("u%d", i+1)
+			n, err := c.AddPeerNode(ctx, name, "untrusted", cfg.UntrustedWithClients)
+			if err != nil {
+				return fmt.Errorf("spawn untrusted peer %s: %w", name, err)
+			}
+			untrustedNodes = append(untrustedNodes, n)
+			if cfg.UntrustedWithClients {
+				clientNodes = append(clientNodes, n)
+			}
+		}
+
+		if cfg.UntrustedWithClients {
+			fmt.Fprintf(c.out, "[Phase 2] Uploading %d files (%d KiB each) on each of %d untrusted clients...\n",
+				cfg.FilesPerClient, cfg.FileSizeBytes/1024, len(untrustedNodes))
+			if err := c.backupNodesInParallel(ctx, untrustedNodes); err != nil {
+				return err
+			}
+		}
+
+		clientNodeSet := make(map[string]bool, len(clientNodes))
+		for _, cn := range clientNodes {
+			clientNodeSet[cn.Name] = true
+		}
+		totalNodes := cfg.TrustedPeers + cfg.UntrustedPeers
+		minTier := cfg.TrustRamp.MinTrustTier
+
+		phaseTitle := "Phase 2: DHT Adoption, Trust Ramp & Full Replication"
+		if minTier > 0 {
+			phaseTitle = fmt.Sprintf("Phase 2: DHT Adoption, Trust Ramp (>= T%d) & Full Replication", minTier)
+		}
+
+		// Wait for all client-owning peers to discover, adopt (3 stages), ramp tiers, and reach 100% shard replication!
+		phase2Timeout := time.Duration(cfg.Phases.Phase2ConvergeTimeoutSeconds) * time.Second
+		if err := c.waitWithObserver(ctx, phaseTitle, phase2Timeout, func(s SwarmSnapshot) bool {
+			for _, ns := range s.Nodes {
+				if !clientNodeSet[ns.Name] {
+					continue
+				}
 				if ns.SealedShards == 0 || ns.FullyReplicated < ns.SealedShards {
 					return false
+				}
+				if minTier > 0 {
+					if len(ns.Relations) < totalNodes-1 {
+						return false
+					}
+					for _, r := range ns.Relations {
+						if r.IsManual {
+							continue
+						}
+						if r.Status != "trusted" || r.TrustTier < minTier {
+							return false
+						}
+					}
 				}
 			}
 			return true
@@ -656,10 +696,13 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 	if cfg.Phases.KillPeersBeforeRestore > 0 {
 		killCount := cfg.Phases.KillPeersBeforeRestore
 		fmt.Fprintf(c.out, "\n[Phase 3] Killing %d peer(s) and verifying full RS restore across surviving clients...\n", killCount)
-		// Kill untrusted peers first, then tail trusted peers (keeping at least 1 trusted client alive to verify!)
-		killOrder := append([]*PeerNode{}, untrustedNodes...)
-		for i := len(trustedNodes) - 1; i >= 1; i-- {
-			killOrder = append(killOrder, trustedNodes[i])
+		// Kill non-client untrusted peers first, then tail client nodes (keeping at least 1 client node alive to verify!)
+		var killOrder []*PeerNode
+		if !cfg.UntrustedWithClients {
+			killOrder = append(killOrder, untrustedNodes...)
+		}
+		for i := len(clientNodes) - 1; i >= 1; i-- {
+			killOrder = append(killOrder, clientNodes[i])
 		}
 		killed := 0
 		for _, victim := range killOrder {
@@ -672,7 +715,7 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 		}
 		c.Snapshot(ctx, "Phase 3: Post-Failure Swarm State").PrintTable(c.out)
 
-		for _, n := range trustedNodes {
+		for _, n := range clientNodes {
 			if !n.IsAlive() {
 				continue
 			}
@@ -684,6 +727,26 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 	}
 
 	fmt.Fprintf(c.out, "\nScenario %q COMPLETED SUCCESSFULLY in %s!\n", cfg.Name, time.Since(c.StartTime).Round(time.Millisecond))
+	return nil
+}
+
+func (c *Cluster) backupNodesInParallel(ctx context.Context, nodes []*PeerNode) error {
+	errCh := make(chan error, len(nodes))
+	var upWG sync.WaitGroup
+	for _, n := range nodes {
+		upWG.Add(1)
+		go func(node *PeerNode) {
+			defer upWG.Done()
+			if err := c.GenerateAndBackupFiles(ctx, node, c.Cfg.FilesPerClient, c.Cfg.FileSizeBytes); err != nil {
+				errCh <- err
+			}
+		}(n)
+	}
+	upWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		return err
+	}
 	return nil
 }
 

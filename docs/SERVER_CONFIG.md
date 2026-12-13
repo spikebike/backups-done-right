@@ -50,12 +50,19 @@
 ### s3 (nested under storage)
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | false | If true, offloads sealed shards to the specified S3-compatible backend. |
-| `endpoint` | string | — | S3 Endpoint URL (e.g., `s3.amazonaws.com` or `s3.us-west-004.backblazeb2.com`) |
-| `bucket` | string | — | The target S3 bucket name. |
-| `access_key` | string | — | S3 Access Key ID. |
-| `secret_key` | string | — | S3 Secret Access Key. |
-| `use_ssl` | bool | true | Set to false if connecting to a local insecure Minio instance. |
+| `enabled` | bool | false | If true, stores hosted peer pieces (`peer_<hash>`) and sealed shards in the specified S3-compatible backend (Amazon S3, Backblaze B2, MinIO, etc.). |
+| `endpoint` | string | — | S3 Endpoint hostname (e.g., `s3.amazonaws.com` or `s3.us-west-004.backblazeb2.com`; accidental `https://` prefixes are stripped automatically). |
+| `region` | string | — | Optional S3 region (e.g., `us-west-004` for Backblaze B2 or `us-east-1` for AWS). Leave empty to let the client auto-detect from the endpoint. |
+| `bucket` | string | — | The target S3 bucket name (must already exist). |
+| `access_key` | string | — | S3 Access Key ID (or Backblaze B2 `keyID`). |
+| `secret_key` | string | — | S3 Secret Access Key (or Backblaze B2 `applicationKey`). |
+| `use_ssl` | bool | true | Set to false if connecting to a local insecure MinIO instance. |
+
+> **Backblaze B2 / Small VPS Notes:**
+> - **Lifecycle Rule:** In your B2 bucket settings, select **"Keep only the last version of the file"** so deleted/released peer pieces are removed immediately instead of accumulating hidden version storage charges.
+> - **Predictable Costs:** Set `storage.max_storage_gb` to cap total hosted storage inside your B2 budget.
+> - **Bandwidth & API Calls:** Proof-of-Storage challenges (`ChallengePiece`) issue a single 32-byte HTTP Range `GET` directly against B2 (no redundant `HEAD` call and no full 256 MB download).
+> - **Local Staging Disk:** Inbound 256 MB pieces stage briefly in `storage.spool_dir` during BLAKE3 verification before uploading to B2 and being deleted locally, so keep a small local disk (20–40 GB is plenty for `max_concurrent_streams: 4`–`8`) for `server_state.db` and `spool_dir`.
 
 ## discovery
 | Parameter | Type | Default | Description |

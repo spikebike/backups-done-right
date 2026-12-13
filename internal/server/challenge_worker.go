@@ -262,7 +262,9 @@ func isRemotePieceMissingErr(err error) bool {
 	return strings.Contains(msg, "not actively tracked") ||
 		strings.Contains(msg, "no such file") ||
 		strings.Contains(msg, "failed to stat shard file") ||
-		strings.Contains(msg, "not found")
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "nosuchkey")
 }
 
 // padToTargetPieceSize pads data with zeros to reach targetSize if it's smaller.

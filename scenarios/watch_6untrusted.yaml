@@ -1,0 +1,57 @@
+# Interactive accelerated all-untrusted BDR swarm scenario (~4-5 minutes total)
+# Run with:
+#   go build -o swarmtest ./cmd/swarmtest && ./swarmtest -config scenarios/watch_6untrusted.yaml
+#
+# Topology:
+#   - ZERO manually trusted peers anywhere in the swarm.
+#   - 6 untrusted (server + client) pairs (u1..u6) boot pointed only at the private DHT bootstrap.
+#   - Each paired client backs up 128 incompressible files (48 KiB each = ~8 sealed shards/peer).
+#   - Watch all 6 strangers discover each other via DHT, complete 3-stage randomized adoption
+#     simultaneously, stall at Tier 0's 4-piece cap, exchange Proof-of-Storage challenges, and
+#     climb Tier 0 -> Tier 1 (~1 min) -> Tier 2 (~2 min) -> Tier 3 (~3 min) across all 30/30
+#     directed peer relationships until every node's shards reach 5/5 (100% replicated).
+#   - Phase 3 kills 2 peers (equal to parity_shards_k) and verifies all 4 x 128 = 512 files on
+#     surviving nodes restore byte-for-byte via Reed-Solomon recovery.
+
+name: "watch-6-untrusted-all-tiers"
+trusted_peers: 0
+untrusted_peers: 6
+untrusted_with_clients: true
+files_per_client: 128
+file_size_bytes: 49152         # 48 KiB x 128 = 6 MiB/client (~8 sealed shards = 40 pieces/peer)
+protocol_prefix: "/bdr-watch-u6/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 3             # 3 data + 2 parity = 5 pieces/shard
+  parity_shards_k: 2           # Needs all 5 other untrusted peers for 100% replication
+  piece_size_bytes: 262144     # 256 KiB pieces (shard seals every 768 KiB)
+  challenges_per_piece: 8
+  keep_local_copy: false
+
+adoption:
+  enabled: true
+  test_period_seconds: 30      # 3-stage randomized adoption takes ~30-66s total
+  stages: 3
+  challenge_pieces: 1
+  poll_interval_seconds: 5
+
+workers:
+  outbound_interval_seconds: 5
+  challenge_interval_seconds: 4
+  discovery_interval_seconds: 10
+  repair_interval_seconds: 30
+
+trust_ramp:
+  min_trust_tier: 3            # Watch every peer climb T0 -> T1 -> T2 -> T3 across all 30 links
+  tiers:
+    - { min_age_seconds: 0,   min_pass_streak: 0, max_pieces: 4 }    # Tier 0: 4 pieces probationary
+    - { min_age_seconds: 60,  min_pass_streak: 2, max_pieces: 16 }   # Tier 1: ~1 min -> 16 pieces
+    - { min_age_seconds: 120, min_pass_streak: 4, max_pieces: 64 }   # Tier 2: ~2 min -> 64 pieces
+    - { min_age_seconds: 180, min_pass_streak: 6, max_pieces: 256 }  # Tier 3: ~3 min -> 256 pieces
+    - { min_age_seconds: 240, min_pass_streak: 8, max_pieces: 0 }    # Tier 4: ~4 min -> unlimited
+
+phases:
+  phase2_converge_timeout_seconds: 600
+  kill_peers_before_restore: 2
+  status_interval_seconds: 10
+  verbose_nodes: false

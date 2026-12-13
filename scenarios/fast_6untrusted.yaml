@@ -1,0 +1,53 @@
+# Fast automated all-untrusted BDR swarm scenario (~25-45 seconds total)
+# Run with: ./swarmtest -config scenarios/fast_6untrusted.yaml
+#
+# Tests pure bootstrap-from-scratch collective behavior with ZERO pre-trusted peers:
+#   - 6 untrusted (server + client) pairs boot knowing only the private DHT bootstrap node.
+#   - Each client backs up 128 incompressible files (~5 sealed shards > Tier 0's 4-piece cap).
+#   - All 6 peers discover each other via DHT, pass 3-stage randomized adoption (30/30 links),
+#     hit the Tier 0 quota cap, exchange live Proof-of-Storage challenges, and climb all the way
+#     to Tier 3 (unlimited quota) while reaching 100% RS 3+2 replication on every node.
+#   - Phase 3 kills 2 peers (equal to parity_shards_k) and verifies all 4 x 128 = 512 files
+#     restore byte-for-byte via Reed-Solomon reconstruction.
+
+name: "fast-6-untrusted-all-tiers"
+trusted_peers: 0
+untrusted_peers: 6
+untrusted_with_clients: true
+files_per_client: 128
+file_size_bytes: 32768         # 32 KiB x 128 = 4 MiB/client (~5 sealed shards = 25 pieces/peer)
+protocol_prefix: "/bdr-fast-u6/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 3             # 3 data + 2 parity = 5 pieces/shard (needs all 5 other untrusted peers)
+  parity_shards_k: 2
+  piece_size_bytes: 262144     # 256 KiB pieces (shard seals every 768 KiB)
+  challenges_per_piece: 8
+  keep_local_copy: false       # Purge local shards once 5/5 replicated so Phase 3 proves RS restore
+
+adoption:
+  enabled: true
+  test_period_seconds: 2       # 3-stage randomized adoption completes in ~2-5s
+  stages: 3
+  challenge_pieces: 1
+  poll_interval_seconds: 1
+
+workers:
+  outbound_interval_seconds: 1
+  challenge_interval_seconds: 1
+  discovery_interval_seconds: 2
+  repair_interval_seconds: 10
+
+trust_ramp:
+  min_trust_tier: 3            # Require every single one of the 30 directed peer links to reach Tier 3
+  tiers:
+    - { min_age_seconds: 0, min_pass_streak: 0, max_pieces: 4 }
+    - { min_age_seconds: 2, min_pass_streak: 1, max_pieces: 16 }
+    - { min_age_seconds: 4, min_pass_streak: 2, max_pieces: 64 }
+    - { min_age_seconds: 6, min_pass_streak: 3, max_pieces: 0 }
+
+phases:
+  phase2_converge_timeout_seconds: 150
+  kill_peers_before_restore: 2
+  status_interval_seconds: 3
+  verbose_nodes: false

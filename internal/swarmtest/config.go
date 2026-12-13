@@ -13,12 +13,13 @@ import (
 // ScenarioConfig defines a fully config-driven multi-node BDR swarm simulation
 // with zero hardcoded piece sizes, adoption timers, or trust-ramp schedules.
 type ScenarioConfig struct {
-	Name           string `yaml:"name"`
-	TrustedPeers   int    `yaml:"trusted_peers"`
-	UntrustedPeers int    `yaml:"untrusted_peers"`
-	FilesPerClient int    `yaml:"files_per_client"`
-	FileSizeBytes  int    `yaml:"file_size_bytes"`
-	ProtocolPrefix string `yaml:"protocol_prefix"`
+	Name                 string `yaml:"name"`
+	TrustedPeers         int    `yaml:"trusted_peers"`
+	UntrustedPeers       int    `yaml:"untrusted_peers"`
+	UntrustedWithClients bool   `yaml:"untrusted_with_clients"`
+	FilesPerClient       int    `yaml:"files_per_client"`
+	FileSizeBytes        int    `yaml:"file_size_bytes"`
+	ProtocolPrefix       string `yaml:"protocol_prefix"`
 
 	ErasureCoding struct {
 		DataShardsN        int   `yaml:"data_shards_n"`
@@ -44,7 +45,8 @@ type ScenarioConfig struct {
 	} `yaml:"workers"`
 
 	TrustRamp struct {
-		Tiers []config.TrustTierConfig `yaml:"tiers"`
+		MinTrustTier int                      `yaml:"min_trust_tier"` // Optional: require every DHT peer relation on client-owning nodes to reach at least this tier
+		Tiers        []config.TrustTierConfig `yaml:"tiers"`
 	} `yaml:"trust_ramp"`
 
 	Phases struct {
@@ -84,11 +86,17 @@ func (c *ScenarioConfig) ApplyDefaults() {
 	if c.Name == "" {
 		c.Name = "bdr-swarm-scenario"
 	}
-	if c.TrustedPeers <= 0 {
-		c.TrustedPeers = 4
+	if c.TrustedPeers < 0 {
+		c.TrustedPeers = 0
 	}
 	if c.UntrustedPeers < 0 {
 		c.UntrustedPeers = 0
+	}
+	if c.TrustedPeers == 0 && c.UntrustedPeers == 0 {
+		c.TrustedPeers = 4
+	}
+	if c.TrustedPeers == 0 && c.UntrustedPeers > 0 {
+		c.UntrustedWithClients = true
 	}
 	if c.FilesPerClient <= 0 {
 		c.FilesPerClient = 128
