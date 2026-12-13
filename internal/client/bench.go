@@ -94,6 +94,10 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 	}
 
 	key := crypto.Hash([]byte("bdr-client-bench-key-v1"))
+	chunkEnc, err := crypto.NewChunkEncryptor(key)
+	if err != nil {
+		return nil, fmt.Errorf("init chunk encryptor: %w", err)
+	}
 
 	fmt.Fprintf(out, "BDR Client Crypto Pipeline Benchmark (zero disk/network I/O)\n")
 	fmt.Fprintf(out, "CPU: %d logical cores (%s/%s) | Block: %d KiB | Pool: %d blocks (%d MiB) | Pattern: %s | Compress: %t | Duration: %s\n\n",
@@ -105,7 +109,7 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 	if opts.Compress {
 		fmt.Fprintf(out, "zstd + ")
 	}
-	fmt.Fprintf(out, "plain BLAKE3 + file BLAKE3 + XChaCha20-Poly1305 convergent encrypt + enc BLAKE3) ===\n")
+	fmt.Fprintf(out, "keyed BLAKE3 nonce/hash + file BLAKE3 + XChaCha20-Poly1305 Seal + enc BLAKE3) ===\n")
 	fmt.Fprintf(out, "%-8s | %-10s | %-12s | %-10s | %-12s | %-10s | %-12s\n",
 		"Threads", "Blocks", "Input MB/s", "Input Gbps", "Output MB/s", "Ratio", "MB/s / Core")
 	fmt.Fprintln(out, strings.Repeat("-", 92))
@@ -113,7 +117,7 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 	results := make([]CryptoBenchResult, 0, len(opts.ThreadCounts))
 	var sinkTotal uint64
 	for _, n := range opts.ThreadCounts {
-		res := runFullPipelineBench(blocks, key, n, opts.Duration, opts.Compress)
+		res := runFullPipelineBench(blocks, chunkEnc, n, opts.Duration, opts.Compress)
 		sinkTotal ^= res.SinkChecksum
 		results = append(results, res)
 		printBenchRow(out, res)
@@ -122,8 +126,8 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 	if opts.Breakdown {
 		tCount := opts.ThreadCounts[len(opts.ThreadCounts)-1]
 		fmt.Fprintf(out, "\n=== Per-Stage Breakdown (%d thread(s)) ===\n", tCount)
-		fmt.Fprintf(out, "%-34s | %-12s | %-10s | %-12s\n", "Stage", "Input MB/s", "Input Gbps", "MB/s / Core")
-		fmt.Fprintln(out, strings.Repeat("-", 78))
+		fmt.Fprintf(out, "%-36s | %-12s | %-10s | %-12s\n", "Stage", "Input MB/s", "Input Gbps", "MB/s / Core")
+		fmt.Fprintln(out, strings.Repeat("-", 80))
 
 		// Pre-encrypt the block pool once so Stage 5 benchmarks BLAKE3 over real ciphertext blocks.
 		encBlocks := make([][]byte, len(blocks))
@@ -134,6 +138,7 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 			}
 			encBlocks[i] = ct
 		}
+		var fixedNonce [crypto.NonceSizeX]byte
 
 		stages := []struct {
 			name   string
@@ -141,7 +146,7 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 			fn     func([]byte, *zstd.Encoder, *[]byte, []byte) ([]byte, uint64)
 		}{
 			{
-				name:   "1. Plaintext BLAKE3 (crypto.Hash)",
+				name:   "1. File BLAKE3 (crypto.Hash)",
 				blocks: blocks,
 				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
 					h := crypto.Hash(raw)
@@ -157,22 +162,22 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 				},
 			},
 			{
-				name:   "3. XChaCha20-Poly1305 EncryptTo",
+				name:   "3. Keyed BLAKE3 (nonce + dedup hash)",
+				blocks: blocks,
+				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
+					h := chunkEnc.KeyedChunkHash(raw)
+					return raw, uint64(h[0])
+				},
+			},
+			{
+				name:   "4. XChaCha20-Poly1305 Seal only",
 				blocks: blocks,
 				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, ciph []byte) ([]byte, uint64) {
-					ct, err := crypto.EncryptTo(key, raw, ciph)
+					ct, err := chunkEnc.EncryptWithNonce(raw, fixedNonce[:], ciph)
 					if err != nil {
 						panic(err)
 					}
 					return ct, uint64(ct[0])
-				},
-			},
-			{
-				name:   "4. KeyedNonce only (HKDF+BLAKE3)",
-				blocks: blocks,
-				fn: func(raw []byte, _ *zstd.Encoder, _ *[]byte, _ []byte) ([]byte, uint64) {
-					n := crypto.KeyedNonce(key, raw)
-					return raw, uint64(n[0])
 				},
 			},
 			{
@@ -192,7 +197,7 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 			inMBs := float64(res.RawBytes) / (1024 * 1024) / secs
 			inGbps := float64(res.RawBytes) * 8 / 1e9 / secs
 			perCore := inMBs / float64(res.Threads)
-			fmt.Fprintf(out, "%-34s | %12.1f | %10.2f | %12.1f\n", st.name, inMBs, inGbps, perCore)
+			fmt.Fprintf(out, "%-36s | %12.1f | %10.2f | %12.1f\n", st.name, inMBs, inGbps, perCore)
 		}
 	}
 
@@ -213,7 +218,7 @@ func printBenchRow(out io.Writer, res CryptoBenchResult) {
 		res.Threads, res.Blocks, inMBs, inGbps, outMBs, ratio, perCore)
 }
 
-func runFullPipelineBench(blocks [][]byte, key []byte, threads int, dur time.Duration, compress bool) CryptoBenchResult {
+func runFullPipelineBench(blocks [][]byte, chunkEnc *crypto.ChunkEncryptor, threads int, dur time.Duration, compress bool) CryptoBenchResult {
 	var totalBlocks atomic.Int64
 	var totalRaw atomic.Int64
 	var totalOut atomic.Int64
@@ -267,17 +272,17 @@ func runFullPipelineBench(blocks [][]byte, key []byte, threads int, dur time.Dur
 					chunk = compressBuf
 				}
 
-				plainHash := crypto.Hash(chunk)
+				keyedHash := chunkEnc.KeyedChunkHash(chunk)
 				_, _ = fileHasher.Write(rawChunk)
 
-				ciphertext, err := crypto.EncryptTo(key, chunk, cipherBuf)
+				ciphertext, err := chunkEnc.EncryptWithNonce(chunk, keyedHash[:crypto.NonceSizeX], cipherBuf)
 				if err != nil {
 					panic(err)
 				}
 
 				encHash := crypto.Hash(ciphertext)
 
-				localSink ^= uint64(plainHash[0]) ^ (uint64(encHash[0]) << 8)
+				localSink ^= uint64(keyedHash[0]) ^ (uint64(encHash[0]) << 8)
 				localBlocks++
 				localRaw += int64(len(rawChunk))
 				localOut += int64(len(ciphertext))

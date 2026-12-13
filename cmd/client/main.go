@@ -1317,19 +1317,52 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 }
 
 func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, args []string, verbose bool) error {
+	recFS := flag.NewFlagSet("recover", flag.ExitOnError)
+	listFlag := recFS.Bool("list", false, "List all historical recovery bundles (backup.db snapshots) available on the server, newest first")
+	versionFlag := recFS.Int("version", 1, "Recover a specific bundle version from --list (1 = newest, 2 = previous, ...)")
+	hashFlag := recFS.String("hash", "", "Recover a specific bundle by hash (exact or prefix from --list)")
+	posArgs, _ := parseSubcommandFlags(recFS, args)
+
+	if *listFlag {
+		bundles, err := client.ListClientRecoveryBundles(ctx, rpcClient, key, verbose)
+		if err != nil {
+			if errors.Is(err, client.ErrClientPendingApproval) {
+				return fmt.Errorf("client is not yet approved on server (status: pending)")
+			}
+			return err
+		}
+		fmt.Println("\n=== Available Recovery Bundles (newest first) ===")
+		fmt.Printf("%-4s | %-19s | %-12s | %-12s | %s\n", "Ver", "DB Modified", "DB Size", "Bundle Size", "Hash")
+		fmt.Println(strings.Repeat("-", 96))
+		for _, b := range bundles {
+			modStr := "unknown"
+			if !b.DBModTime.IsZero() {
+				modStr = b.DBModTime.Local().Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("%-4d | %-19s | %-12d | %-12d | %s\n", b.Version, modStr, b.DBSize, b.BundleSize, b.Hash)
+		}
+		if len(bundles) == 0 {
+			fmt.Println("No recovery bundles found for this identity.")
+		} else {
+			fmt.Println("=================================================")
+			fmt.Println("Tip: recover an older pre-incident backup.db with: client recover --version <Ver> [destination_dir]")
+		}
+		return nil
+	}
+
 	destDir := ""
-	if len(args) > 0 {
-		destDir = args[0]
+	if len(posArgs) > 0 {
+		destDir = posArgs[0]
 	} else {
 		home, _ := os.UserHomeDir()
 		destDir = filepath.Join(home, "recovered")
 	}
 
 	if verbose {
-		log.Printf("Starting recovery into %s...", destDir)
+		log.Printf("Starting recovery (version=%d, hash=%q) into %s...", *versionFlag, *hashFlag, destDir)
 	}
 
-	_, _, recovered, err := client.RecoverClientBundle(ctx, rpcClient, key, destDir, verbose)
+	_, _, recovered, err := client.RecoverClientBundleVersion(ctx, rpcClient, key, destDir, *versionFlag, *hashFlag, verbose)
 	if err != nil {
 		if errors.Is(err, client.ErrClientPendingApproval) {
 			return fmt.Errorf("client is not yet approved on server (status: pending)")
@@ -1340,7 +1373,7 @@ func runRecover(ctx context.Context, rpcClient client.RPCClient, key []byte, arg
 		return fmt.Errorf("no special recovery blobs found for this identity")
 	}
 
-	fmt.Printf("\nRecovery complete. Files extracted to: %s\n", destDir)
+	fmt.Printf("\nRecovery complete (bundle version #%d). Files extracted to: %s\n", *versionFlag, destDir)
 	fmt.Println("Next steps:")
 	fmt.Printf("  1. Inspect snapshots:  client -db %s/backup.db backup --list\n", destDir)
 	fmt.Printf("  2. Browse files:       client -db %s/backup.db ls [-b <id>] [path_prefix]\n", destDir)
@@ -1644,8 +1677,12 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("\nList all backed-up versions of a file recorded in local backup.db (offline).")
 		return true
 	case "recover":
-		fmt.Println("Usage: client [global options] recover [destination_dir]")
-		fmt.Println("\nDownload and decrypt this host's newest special recovery bundle (backup.db + client.yaml) into destination_dir (default ~/recovered).")
+		fmt.Println("Usage: client [global options] recover [--list] [--version N] [--hash prefix] [destination_dir]")
+		fmt.Println("\nDownload and decrypt this host's special recovery bundle (backup.db + client.yaml) into destination_dir (default ~/recovered).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --list         List all historical recovery bundles (newest first) with backup.db timestamps and sizes")
+		fmt.Println("  --version int  Recover a specific version from --list (default 1 = newest; use 2+ to roll back a corrupted/ransomed backup.db)")
+		fmt.Println("  --hash string  Recover a specific bundle by hash (exact or prefix from --list)")
 		return true
 	case "status":
 		fmt.Println("Usage: client [global options] status")

@@ -197,7 +197,7 @@ func main() {
 
 	keepMetadataMinutes := cfg.Storage.KeepMetadataMinutes
 	if keepMetadataMinutes <= 0 {
-		keepMetadataMinutes = 60 * 24 * 7 // 7 days default
+		keepMetadataMinutes = 60 * 24 * 30 // 30 days default
 	}
 
 	wasteThreshold := cfg.Storage.WasteThreshold

@@ -38,6 +38,7 @@
 | `master_password` | string | — | Password used to encrypt the server's own database backups |
 | `keep_local_copy` | bool | false | If true, retain local shards after full P2P distribution (Hybrid NAS mode) |
 | `keep_deleted_minutes` | int | 43200 | Minutes to retain blobs after client deletes them before garbage collection (default 30 days) |
+| `keep_metadata_minutes` | int | 43200 | Minutes to retain special recovery metadata bundles (`backup.db` + server rescue shards) before GC (default 30 days; clients cannot delete `special=1` blobs) |
 | `waste_threshold` | float64 | 0.5 | Percentage (0.0 to 1.0) of deleted bytes in a shard required to trigger GC repacking |
 | `gc_interval_minutes` | int | 720 | How often to run the background GC worker (default 12 hours) |
 | `self_backup_interval_minutes` | int | 60 | How often to backup the server's own database to the swarm (default 60 minutes / 1 hour) |

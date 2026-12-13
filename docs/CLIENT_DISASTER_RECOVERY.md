@@ -48,7 +48,7 @@ Because the server already recognizes your derived client public key, `client in
 - Downloads, verifies, and decrypts your newest special recovery bundle
 - Restores your **`backup.db`** manifest (and merges your original `client.yaml` settings, such as `backup_directories` and `crypto.shared_key`, while keeping the newly pinned server address/keys)
 
-*(If your server was also rebuilt or you want to extract the recovery bundle into a separate staging directory instead, you can use `/path/to/repo/client recover ./recovered`.)*
+*(If your server was also rebuilt, or you want to extract into a staging directory or roll back to an **earlier** pre-ransomware `backup.db`, run `/path/to/repo/client recover --list` to inspect all retained `backup.db` snapshots — retained for 30 days by default and protected against client deletion — and extract a specific version with `/path/to/repo/client recover --version <N> ./recovered`.)*
 
 ### Recovering a Managed Fleet Host (or Restoring Host A onto Host B)
 

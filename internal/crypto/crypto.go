@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"crypto/cipher"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -114,6 +115,56 @@ func Encrypt(key []byte, plaintext []byte) ([]byte, error) {
 	// This means our final byte slice is: [24-byte nonce][encrypted data][16-byte tag]
 	ciphertext := aead.Seal(nonce, nonce, plaintext, nil)
 	return ciphertext, nil
+}
+
+// ChunkEncryptor caches the XChaCha20-Poly1305 AEAD cipher and HKDF-derived
+// keyed-BLAKE3 nonce key for a single dataKey so hot loops (CryptoPool,
+// client bench) avoid per-chunk HKDF/AEAD setup and compute both the local
+// dedup hash and the 24-byte convergent nonce in a single BLAKE3 pass.
+// Safe for concurrent use by multiple goroutines.
+type ChunkEncryptor struct {
+	aead     cipher.AEAD
+	nonceKey []byte
+}
+
+// NewChunkEncryptor initializes a reusable ChunkEncryptor for key.
+func NewChunkEncryptor(key []byte) (*ChunkEncryptor, error) {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		return nil, err
+	}
+	return &ChunkEncryptor{
+		aead:     aead,
+		nonceKey: DeriveNonceKey(key),
+	}, nil
+}
+
+// KeyedChunkHash computes a 32-byte keyed BLAKE3 hash of chunk using the
+// cached domain-separated nonce key. Because BLAKE3 is an XOF, the first
+// NonceSizeX (24) bytes are bit-for-bit identical to KeyedNonce(key, chunk).
+func (e *ChunkEncryptor) KeyedChunkHash(chunk []byte) [32]byte {
+	h := blake3.New(32, e.nonceKey)
+	_, _ = h.Write(chunk)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// EncryptWithNonce seals plaintext into dst using a pre-computed 24-byte
+// nonce (typically keyedHash[:NonceSizeX] from KeyedChunkHash) without
+// re-hashing plaintext or re-initializing AEAD.
+func (e *ChunkEncryptor) EncryptWithNonce(plaintext []byte, nonce []byte, dst []byte) ([]byte, error) {
+	if len(nonce) != NonceSizeX {
+		return nil, fmt.Errorf("invalid nonce length %d (want %d)", len(nonce), NonceSizeX)
+	}
+	needed := NonceSizeX + len(plaintext) + e.aead.Overhead()
+	if cap(dst) >= needed {
+		dst = dst[:NonceSizeX]
+	} else {
+		dst = make([]byte, NonceSizeX, needed)
+	}
+	copy(dst, nonce)
+	return e.aead.Seal(dst, nonce, plaintext, nil), nil
 }
 
 // EncryptTo is like Encrypt but writes into a caller-provided buffer to avoid

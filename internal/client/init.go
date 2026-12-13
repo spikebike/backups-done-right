@@ -281,15 +281,110 @@ func WriteClientConfig(path string, cfg *config.ClientConfig) error {
 	return os.WriteFile(path, data, 0600)
 }
 
+// RecoveryBundleInfo describes one MAC-verified client metadata recovery bundle
+// (`backup.db` + `client.yaml`) available on the server.
+type RecoveryBundleInfo struct {
+	Version    int       // 1-based newest-first index (1 = newest)
+	Hash       string    // Encrypted blob hash on server
+	BundleSize int64     // Encrypted bundle size in bytes
+	DBSize     int64     // Uncompressed size of backup.db inside the bundle (0 if absent)
+	DBModTime  time.Time // Modification time of backup.db stored in the tar header
+	Files      []string  // Filenames present inside the bundle
+}
+
+// ListClientRecoveryBundles returns all MAC-verified recovery bundles belonging
+// to this client on the server, ordered newest-first (Version 1 = newest).
+// Inspects the decrypted tar headers in memory so admins can spot a wiped/ransomed
+// newest backup.db and pick a clean older version via `client recover --version N`.
+func ListClientRecoveryBundles(ctx context.Context, rpcClient RPCClient, masterKey []byte, verbose bool) ([]RecoveryBundleInfo, error) {
+	specials, err := rpcClient.ListSpecialItems(ctx)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "not trusted") || strings.Contains(lower, "pending") || strings.Contains(lower, "unauthorized") {
+			return nil, ErrClientPendingApproval
+		}
+		return nil, fmt.Errorf("failed to list special items: %w", err)
+	}
+
+	var bundles []RecoveryBundleInfo
+	ver := 0
+	for i := len(specials) - 1; i >= 0; i-- {
+		cand := specials[i]
+		if verbose {
+			log.Printf("Inspecting special recovery blob: %s (size %d)...", cand.Hash, cand.Size)
+		}
+		blobs, missing, dlErr := rpcClient.DownloadItems(ctx, []string{cand.Hash})
+		if dlErr != nil || len(missing) > 0 || len(blobs) == 0 {
+			continue
+		}
+		actualData := blobs[0].Data
+		if len(actualData) < crypto.RecoveryMACSize {
+			continue
+		}
+		mac := actualData[:crypto.RecoveryMACSize]
+		ct := actualData[crypto.RecoveryMACSize:]
+		if !crypto.VerifyRecoveryShard(masterKey, mac, ct) {
+			continue
+		}
+
+		dec, decErr := crypto.Decrypt(masterKey, ct)
+		if decErr != nil {
+			continue
+		}
+		zr, zErr := zstd.NewReader(bytes.NewReader(dec))
+		if zErr != nil {
+			continue
+		}
+		ver++
+		info := RecoveryBundleInfo{
+			Version:    ver,
+			Hash:       cand.Hash,
+			BundleSize: int64(len(actualData)),
+		}
+		tr := tar.NewReader(zr)
+		for {
+			hdr, tErr := tr.Next()
+			if tErr != nil {
+				break
+			}
+			cleanName := filepath.Base(hdr.Name)
+			if cleanName == "" || cleanName == "." || cleanName == ".." {
+				continue
+			}
+			info.Files = append(info.Files, cleanName)
+			if strings.HasSuffix(cleanName, ".db") {
+				info.DBSize = hdr.Size
+				info.DBModTime = hdr.ModTime
+			}
+		}
+		zr.Close()
+		bundles = append(bundles, info)
+	}
+	return bundles, nil
+}
+
 // RecoverClientBundle queries the server for this client's newest special
 // recovery blob (backup.db + client.yaml), verifies its 64-byte keyed BLAKE3
 // MAC, decrypts it with masterKey, and extracts all files safely into destDir.
+func RecoverClientBundle(ctx context.Context, rpcClient RPCClient, masterKey []byte, destDir string, verbose bool) (recoveredDBPath, recoveredConfigPath string, recovered bool, err error) {
+	return RecoverClientBundleVersion(ctx, rpcClient, masterKey, destDir, 1, "", verbose)
+}
+
+// RecoverClientBundleVersion recovers a specific historical recovery bundle:
+//   - version <= 1 and hashPrefix == "": recovers the newest MAC-verified bundle.
+//   - version > 1: recovers the Nth newest MAC-verified bundle (matching `recover --list`).
+//   - hashPrefix != "": recovers the MAC-verified bundle whose hash starts with hashPrefix.
 //
 // Return semantics:
 //   - err == ErrClientPendingApproval: server has not yet approved this client
 //   - recovered == false, err == nil:  client is trusted, but no prior recovery blob exists
 //   - recovered == true, err == nil:   files extracted into destDir
-func RecoverClientBundle(ctx context.Context, rpcClient RPCClient, masterKey []byte, destDir string, verbose bool) (recoveredDBPath, recoveredConfigPath string, recovered bool, err error) {
+func RecoverClientBundleVersion(ctx context.Context, rpcClient RPCClient, masterKey []byte, destDir string, version int, hashPrefix string, verbose bool) (recoveredDBPath, recoveredConfigPath string, recovered bool, err error) {
+	if version <= 0 {
+		version = 1
+	}
+	hashPrefix = strings.ToLower(strings.TrimSpace(hashPrefix))
+
 	specials, err := rpcClient.ListSpecialItems(ctx)
 	if err != nil {
 		lower := strings.ToLower(err.Error())
@@ -302,12 +397,14 @@ func RecoverClientBundle(ctx context.Context, rpcClient RPCClient, masterKey []b
 		return "", "", false, nil
 	}
 
-	// Sort/scan candidates newest-first and pick the newest special blob whose
-	// 64-byte keyed BLAKE3 MAC verifies under this client's MasterKey (so
-	// multi-client servers cleanly skip other clients' special blobs).
+	// Scan candidates newest-first and count MAC-verified bundles belonging to this client.
 	var verifiedCiphertext []byte
+	matchedVersion := 0
 	for i := len(specials) - 1; i >= 0; i-- {
 		cand := specials[i]
+		if hashPrefix != "" && !strings.HasPrefix(strings.ToLower(cand.Hash), hashPrefix) {
+			continue
+		}
 		if verbose {
 			log.Printf("Checking special recovery blob: %s (size %d)...", cand.Hash, cand.Size)
 		}
@@ -321,13 +418,23 @@ func RecoverClientBundle(ctx context.Context, rpcClient RPCClient, masterKey []b
 		}
 		mac := actualData[:crypto.RecoveryMACSize]
 		ct := actualData[crypto.RecoveryMACSize:]
-		if crypto.VerifyRecoveryShard(masterKey, mac, ct) {
+		if !crypto.VerifyRecoveryShard(masterKey, mac, ct) {
+			continue
+		}
+		matchedVersion++
+		if hashPrefix != "" || matchedVersion == version {
 			verifiedCiphertext = ct
 			break
 		}
 	}
 
 	if verifiedCiphertext == nil {
+		if hashPrefix != "" {
+			return "", "", false, fmt.Errorf("no recovery bundle found matching hash prefix %q (run 'client recover --list' to view available versions)", hashPrefix)
+		}
+		if matchedVersion > 0 && version > matchedVersion {
+			return "", "", false, fmt.Errorf("requested recovery version %d, but only %d recovery bundle(s) exist (run 'client recover --list')", version, matchedVersion)
+		}
 		return "", "", false, nil
 	}
 

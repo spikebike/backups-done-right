@@ -192,7 +192,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.BasePieceBuffer = 4 // Default 4 pieces buffer
 	}
 	if cfg.KeepMetadataMinutes <= 0 {
-		cfg.KeepMetadataMinutes = 60 * 24 * 7 // 7 days default
+		cfg.KeepMetadataMinutes = 60 * 24 * 30 // 30 days default
 	}
 
 	spoolDir := cfg.SpoolDir
@@ -1337,6 +1337,15 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 	defer tx.Rollback()
 
 	for _, h := range hashes {
+		// Ransomware protection: clients may never delete special recovery blobs
+		// (`special = 1`, i.e., backup.db bundles or server self-backups) via DeleteItems.
+		if clientPubKey != "system-self-backup" {
+			var isSpecial bool
+			if err := tx.QueryRowContext(ctx, "SELECT special FROM blobs WHERE hash = ?", h).Scan(&isSpecial); err == nil && isSpecial {
+				continue
+			}
+		}
+
 		res, err := tx.ExecContext(ctx,
 			"DELETE FROM blob_owners WHERE blob_hash = ? AND client_public_key = ?",
 			h, clientPubKey,
@@ -1412,7 +1421,7 @@ func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Met
 				EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash AND o.client_public_key = ?)
 				OR NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash)
 			  )
-			ORDER BY b.created_at ASC
+			ORDER BY b.created_at ASC, b.rowid ASC
 		`, pubKey)
 		if err != nil {
 			return nil, err

@@ -133,3 +133,4 @@ From `~/bdr-client`:
 - [Server Configuration & Machine-Class Tuning](SERVER_CONFIG.md)
 - [Server Disaster Recovery Guide](SERVER_DISASTER_RECOVERY.md)
 - [Multi-Node Swarm Testing (`swarmtest`)](SWARM_TESTING.md)
+- [Client Crypto Pipeline Benchmarks](BENCHMARKS.md)

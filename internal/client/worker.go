@@ -69,7 +69,8 @@ type CryptoPool struct {
 	Compress       bool
 	Stats          *BackupStats
 	wg             sync.WaitGroup
-	sessionUploads sync.Map    // Track hashes already queued in this session (plainHashHex -> encHashHex)
+	encryptor      *crypto.ChunkEncryptor
+	sessionUploads sync.Map    // Track hashes already queued in this session (keyedChunkHashHex -> encHashHex)
 	cipherBufs     chan []byte // Pre-allocated free-list of reusable ciphertext buffers
 	rawChunkPool   sync.Pool   // Reusable raw chunk read buffers
 }
@@ -87,6 +88,7 @@ func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, arch
 	for i := 0; i < poolSize; i++ {
 		cipherBufs <- make([]byte, 0, defaultBlockSize+cipherOverhead+1024)
 	}
+	enc, _ := crypto.NewChunkEncryptor(key)
 
 	return &CryptoPool{
 		Key:         key,
@@ -96,6 +98,7 @@ func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, arch
 		Verbose:     verbose,
 		Compress:    compress,
 		Stats:       stats,
+		encryptor:   enc,
 		cipherBufs:  cipherBufs,
 		rawChunkPool: sync.Pool{
 			New: func() any {
@@ -218,9 +221,17 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 				chunk = rawChunk
 			}
 
-			// Hash plaintext chunk (now compressed)
-			plainHash := crypto.Hash(chunk)
-			plainHashHex := hex.EncodeToString(plainHash)
+			// Compute one 32-byte keyed BLAKE3 hash per chunk: all 32 bytes serve
+			// as the local dedup key, and the first 24 bytes are the convergent
+			// XChaCha20-Poly1305 nonce (eliminating a redundant 4 MiB BLAKE3 pass).
+			var keyedHash [32]byte
+			var plainHashHex string
+			if p.encryptor != nil {
+				keyedHash = p.encryptor.KeyedChunkHash(chunk)
+				plainHashHex = hex.EncodeToString(keyedHash[:])
+			} else {
+				plainHashHex = hex.EncodeToString(crypto.Hash(chunk))
+			}
 
 			fullPlainHasher.Write(rawChunk) // Full file hash uses raw data
 
@@ -243,9 +254,15 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 					return fmt.Errorf("timeout waiting for concurrent worker to process hash %s", plainHashHex)
 				}
 			} else {
-				// We own this hash for this session — encrypt it
+				// We own this hash for this session — encrypt it using the pre-computed keyed nonce
 				cipherBuf := <-p.cipherBufs
-				ciphertext, encErr := crypto.EncryptTo(p.Key, chunk, cipherBuf)
+				var ciphertext []byte
+				var encErr error
+				if p.encryptor != nil {
+					ciphertext, encErr = p.encryptor.EncryptWithNonce(chunk, keyedHash[:crypto.NonceSizeX], cipherBuf)
+				} else {
+					ciphertext, encErr = crypto.EncryptTo(p.Key, chunk, cipherBuf)
+				}
 				if encErr != nil {
 					entry.err = fmt.Errorf("encryption error: %w", encErr)
 					close(entry.done)

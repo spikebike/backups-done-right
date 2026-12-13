@@ -190,4 +190,15 @@ func TestMultiClientListAllItemsAndRefcountedDelete(t *testing.T) {
 	if len(specB) != 0 {
 		t.Fatalf("expected client B to see 0 special blobs, got %+v", specB)
 	}
+
+	// 8. Ransomware protection: even the owning client cannot delete special=1 recovery blobs via DeleteItems.
+	if err := eng.DeleteItems(ctx, clientA, []string{specialA.Meta.Hash}); err != nil {
+		t.Fatalf("DeleteItems A on specialA: %v", err)
+	}
+	if rc, del := getBlobState(specialA.Meta.Hash); rc != 1 || del {
+		t.Fatalf("client must NOT be able to delete special=1 recovery blob: rc=%d del=%v", rc, del)
+	}
+	if eng.KeepMetadataMinutes != 60*24*30 {
+		t.Fatalf("expected default KeepMetadataMinutes = 43200 (30 days), got %d", eng.KeepMetadataMinutes)
+	}
 }

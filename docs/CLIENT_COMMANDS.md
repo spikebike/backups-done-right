@@ -97,9 +97,12 @@ Scan the specified directories (or `backup_directories` from `client.yaml`), enc
 
 ### recover
 ```
-client [options] recover [destination_dir]
+client [options] recover [--list] [--version N] [--hash prefix] [destination_dir]
 ```
-Download the newest special recovery blob for this client's identity from the server, verify its 64-byte keyed BLAKE3 MAC, decrypt it with the `MasterKey` derived from your 24-word mnemonic, and extract `backup.db` and `client.yaml` into `destination_dir` (default `~/recovered`). Can be run without an existing `client.yaml` by passing `-server`, `-server-key`, `-server-pq-key`, and `-mnemonic`.
+Download a special recovery blob for this client's identity from the server, verify its 64-byte keyed BLAKE3 MAC, decrypt it with the host's `MasterKey`, and extract `backup.db` and `client.yaml` into `destination_dir` (default `~/recovered`). Can be run without an existing `client.yaml` by passing `-server`, `-server-key`, `-server-pq-key`, `-mnemonic`, and `-host`.
+- `--list`: list all historical recovery bundles available on the server (newest first) along with each bundle's `backup.db` modification timestamp, size, and hash.
+- `--version <N>`: extract the Nth newest recovery bundle (`1` = newest, `2` = previous, etc.) — useful for rolling back to a clean pre-ransomware or pre-corruption `backup.db`.
+- `--hash <prefix>`: extract a specific recovery bundle matching a hash prefix from `--list`.
 
 ### ls
 ```
@@ -173,7 +176,7 @@ Generate a random 256-bit hex key for `crypto.shared_key` in `client.yaml`. Plac
 client bench [-threads N|1,2,4,8] [-duration 3s] [-block-kb 4096] [-pool-mb 256] [-compress=true|false] [-data random|compressible|zero] [-breakdown=true|false]
 client bench 8
 ```
-Run a zero-I/O, in-memory benchmark of the client's exact crypto/hashing pipeline (optional Zstandard compression, plaintext chunk BLAKE3, full-file BLAKE3, convergent XChaCha20-Poly1305 encryption, and ciphertext BLAKE3) across one or more parallel thread counts, plus a per-stage throughput breakdown. Useful for tuning `pipeline.crypto_threads` and distinguishing CPU bottlenecks from disk or network I/O bottlenecks. Does not require `client.yaml` or a running server.
+Run a zero-I/O, in-memory benchmark of the client's exact crypto/hashing pipeline (optional Zstandard compression, keyed BLAKE3 convergent nonce/dedup hash, full-file plaintext BLAKE3, XChaCha20-Poly1305 encryption, and ciphertext BLAKE3) across one or more parallel thread counts, plus a per-stage throughput breakdown. Useful for tuning `pipeline.crypto_threads` and distinguishing CPU bottlenecks from disk or network I/O bottlenecks. Does not require `client.yaml` or a running server. See [BENCHMARKS.md](BENCHMARKS.md) for reference results.
 
 ### addpeer / updatepeer / listpeers
 ```
