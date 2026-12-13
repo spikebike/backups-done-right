@@ -1,6 +1,6 @@
 # Client Configuration (`client.yaml`)
 
-> **Tip:** You do not need to create `client.yaml` by hand. Run `./client init` with your 24-word recovery phrase and server address (or `libp2p` PeerID) to automatically discover and pin the server's P-384 and ML-DSA-87 keys, recover `backup.db` if returning, and write `client.yaml` with `0600` permissions.
+> **Tip:** You do not need to create `client.yaml` by hand. Run `./client init` with your 24-word recovery phrase and server address (or `libp2p` PeerID) to automatically discover and pin the server's P-384 and ML-DSA-87 keys, recover `backup.db` if returning, and write `client.yaml` with `0600` permissions. For multi-host fleets, see [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 ## top-level
 | Parameter | Type | Description |

@@ -51,12 +51,30 @@ cd ~/bdr-client
 /path/to/repo/client init
 ```
 
-`client init` will walk you through three prompts:
-1. **24-word recovery phrase:** Press **Enter** to generate a new one (or paste an existing phrase to recover an old machine). Write the generated phrase down safely — it is the only way to decrypt and restore your files.
-2. **Server address:** Enter `127.0.0.1:8080` (or `<server-ip>:8080`, or a `libp2p` multiaddr).
-3. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity`, then type `y`.
+`client init` will walk you through four prompts:
+1. **Host name:** Press **Enter** to accept your machine's hostname (or enter a name like `laptop-01`).
+2. **24-word Group recovery phrase:** Press **Enter** to generate a new one (or paste an existing phrase to add this host to an existing group or recover a lost machine). Write down **both** the generated 24-word phrase **and** the host name safely — they are the only way to decrypt/restore this host (and the phrase is **not** written to `client.yaml`).
+3. **Server address:** Enter `127.0.0.1:8080` (or `<server-ip>:8080`, or a `libp2p` multiaddr).
+4. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity`, then type `y`.
 
-`client init` writes a pinned `client.yaml` (`chmod 600`), registers the client on the server as `pending`, and prints your **Client P-384 Public Key** and **Client ML-DSA-87 PQ Key**.
+`client init` writes a pinned `client.yaml` (`chmod 600`) containing only this host's derived `host_key` and group `crypto.shared_key`, registers the host on the server as `pending`, and prints your **Client P-384 Public Key** and **Client ML-DSA-87 PQ Key**.
+
+### 3a. Optional: Adding Additional Hosts
+
+Once your first (admin) client is authorized in Step 4, you can add any number of extra hosts without restarting the server:
+
+- **Same deduplication group (e.g., your 2nd laptop or 100 managed servers):**
+  - Run `client provision -host web-02 -out web-02.yaml` on your admin workstation using the **same 24-word Group recovery phrase** (and copy `web-02.yaml` to the new host), **or** run `client init` directly on the new host and paste the same Group phrase.
+  - Pre-authorize or approve the new host from your admin client:
+    ```bash
+    /path/to/repo/client addclient <Host P-384 Public Key> trusted --max=500
+    # Or if the host ran `client init` first:
+    /path/to/repo/client listclients
+    /path/to/repo/client updateclient <id> trusted --max=500
+    ```
+  - All hosts in the same group deduplicate identical chunks with each other while staying unable to read each other's files or `backup.db`.
+- **Separate private user (no shared deduplication):**
+  - Have them run `client init` and press **Enter** to generate their own 24-word Group recovery phrase, then approve them via `client listclients` and `client updateclient <id> trusted --max=500`.
 
 ---
 
@@ -70,13 +88,6 @@ admin_pq_public_key: "<Client ML-DSA-87 PQ Key from Step 3>"
 ```
 
 Restart the server (`Ctrl+C`, then `/path/to/repo/server -config server.yaml`).
-
-> **Adding more clients later (no server restart needed):** Run `client init` on another laptop, then approve it from your admin client:
-> ```bash
-> /path/to/repo/client listclients
-> /path/to/repo/client updateclient <id> trusted --max=500
-> ```
-> *(Or list additional client P-384 keys under `allowed_clients:` in `server.yaml`.)*
 
 ---
 
@@ -115,6 +126,7 @@ From `~/bdr-client`:
 ---
 
 ## Where to Go Next
+- [Security Model & Key Hierarchy](SECURITY_MODEL.md)
 - [Client Commands & Bare-Metal Recovery](CLIENT_COMMANDS.md)
 - [Client Disaster Recovery Guide](CLIENT_DISASTER_RECOVERY.md)
 - [Client Configuration Reference](CLIENT_CONFIG.md)

@@ -66,6 +66,7 @@ func main() {
 	var v verbosity
 	flag.Var(&v, "v", "Enable verbose logging (use -v -v for extra verbosity)")
 	dbPath := flag.String("db", "backup.db", "Path to the local SQLite database")
+	flag.Usage = printTopUsage
 	flag.Parse()
 
 	dbFlagExplicit := false
@@ -80,11 +81,36 @@ func main() {
 
 	log.Printf("Starting P2P Backup Client v%s", Version)
 
-	// Load configuration
+	// The remaining arguments are the directories to back up or subcommands
+	args := flag.Args()
+	if len(args) == 0 {
+		printTopUsage()
+		os.Exit(1)
+	}
+
+	command := args[0]
+	if command == "help" {
+		if len(args) > 1 {
+			if printSubcommandHelp(args[1]) {
+				return
+			}
+			fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", args[1])
+		}
+		printTopUsage()
+		return
+	}
+	if hasHelpFlag(args[1:]) && printSubcommandHelp(command) {
+		return
+	}
+
+	// Only warn about missing client.yaml for commands that actually require it.
+	noConfigCmd := command == "init" || command == "bench" || command == "keygen" || command == "gen-shared-key"
 	cfg, err := config.LoadClientConfig(*configPath)
 	if err != nil {
-		log.Printf("Warning: Failed to load config file %s: %v. Using defaults.", *configPath, err)
-		cfg = &config.ClientConfig{} // Use empty config, defaults will be applied
+		if !noConfigCmd && command != "provision" {
+			log.Printf("Warning: Failed to load config file %s: %v. Using defaults.", *configPath, err)
+		}
+		cfg = &config.ClientConfig{}
 	}
 
 	if *mnemonicFlag != "" {
@@ -111,38 +137,6 @@ func main() {
 	if !dbFlagExplicit && cfg.Storage.SQLitePath != "" {
 		actualDBPath = cfg.Storage.SQLitePath
 	}
-
-	// The remaining arguments are the directories to back up or subcommands
-	args := flag.Args()
-	if len(args) == 0 {
-		fmt.Println("Usage: client [options] <command> [args...]")
-		fmt.Println("Commands:")
-		fmt.Println("  init [options]             Interactive setup/recovery: enter mnemonic & server address/handle to pin server keys, register or auto-recover (supports -host <name> for group recovery)")
-		fmt.Println("  provision -host <name> [options] Derive per-host credentials (host_key + group dedup key) from a Group Mnemonic without putting the mnemonic on the host")
-		fmt.Println("  backup <dir1> [dir2] ...   Backup specified directories (or 'backup --list' to list snapshots)")
-		fmt.Println("  ls [-b backup_id] [-a] [path] List backed-up files in local backup.db (offline)")
-		fmt.Println("  verify [-b backup_id] [-q] [backed_up_dir] <dir> Compare a backup snapshot against a directory using BLAKE3 checksums (offline)")
-		fmt.Println("  restore [-b backup_id] <file or dir> [destination_dir] Restore specified file/directory to a destination (default: newest backup, to 'restored_files' dir)")
-		fmt.Println("  history <file>             List all backed-up versions of a file (offline)")
-		fmt.Println("  status                     Show server status")
-		fmt.Println("  prune                      Find and delete orphaned blobs on the server")
-		fmt.Println("  reset                      Force a full re-scan and re-offer of all files")
-		fmt.Println("  addpeer <address:port>     Discover and add a new dynamic remote peer via TLS Handshake")
-		fmt.Println("  updatepeer <id> <status>   Modify a peer's trusted status explicitly (e.g. 'trusted', 'blocked')")
-		fmt.Println("  listpeers                  Show all actively tracked remote nodes and their metrics")
-		fmt.Println("  addclient <key> <status> [--max=GB] Manually authorize a client by Public Key")
-		fmt.Println("  updateclient <id> <status> [--max=GB] Update an existing client's status/quota")
-		fmt.Println("  listclients                Show all known clients and their storage usage")
-		fmt.Println("  keygen                     Generate a new 24-word recovery mnemonic and public key")
-		fmt.Println("  gen-shared-key             Generate a random 256-bit hex key for crypto.shared_key (cross-client dedup)")
-		fmt.Println("  identity                   Show public key derived from mnemonic in config")
-		fmt.Println("  recover [destination]      Recover client database and config from server special blob")
-		fmt.Println("  bench [options]            Benchmark in-memory hashing, compression, and encryption throughput (zero I/O)")
-		flag.PrintDefaults()
-		os.Exit(1)
-	}
-
-	command := args[0]
 	isInitCmd := (command == "init")
 	isProvisionCmd := (command == "provision")
 	isStatusCmd := (command == "status")
@@ -231,12 +225,19 @@ func main() {
 
 	var backupSources []config.BackupSource
 	isBackupListCmd := false
+	isBackupDryRun := false
 	if isBackupCmd {
-		if len(args) > 1 && (args[1] == "--list" || args[1] == "-list") {
+		backupFS := flag.NewFlagSet("backup", flag.ExitOnError)
+		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
+		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
+		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
+		isBackupDryRun = *dryRunFlag
+
+		if *listFlag {
 			isBackupListCmd = true
-		} else if len(args) >= 2 {
+		} else if len(backupArgs) >= 1 {
 			// Explicit directories provided on CLI
-			for _, dir := range args[1:] {
+			for _, dir := range backupArgs {
 				absPath, err := filepath.Abs(dir)
 				if err != nil {
 					log.Fatalf("Failed to resolve absolute path for %s: %v", dir, err)
@@ -847,6 +848,35 @@ func main() {
 	}
 
 	if isBackupCmd {
+		if isBackupDryRun {
+			enableCompression := true
+			if cfg.Crypto.EnableCompression != nil {
+				enableCompression = *cfg.Crypto.EnableCompression
+			}
+			report, err := client.RunBackupDryRun(context.Background(), client.DryRunOptions{
+				DB:                database,
+				RPCClient:         rpcClient,
+				DataKey:           dataKey,
+				Sources:           backupSources,
+				ExcludeSQLiteDB:   actualDBPath,
+				ScanThreads:       cfg.Pipeline.ScanThreads,
+				CryptoThreads:     cfg.Pipeline.CryptoThreads,
+				OfferThreads:      cfg.Pipeline.UploadThreads,
+				BatchSize:         cfg.Pipeline.BatchUploadSize,
+				MaxPipelineMemMB:  cfg.Pipeline.MaxPipelineMemMB,
+				BlockSizeBytes:    cfg.Crypto.BlockSizeBytes,
+				EnableCompression: enableCompression,
+				Verbose:           verbose,
+			})
+			if err != nil {
+				database.Close()
+				log.Fatalf("Backup dry-run failed: %v", err)
+			}
+			report.PrintSummary(os.Stdout)
+			database.Close()
+			return
+		}
+
 		// Setup upload pipeline
 		// Set up channels for the pipeline
 		// 1. Crawler -> CryptoPool (Files to be encrypted/hashed or marked deleted)
@@ -1130,8 +1160,9 @@ func runProvision(subArgs []string, baseCfg *config.ClientConfig, topMnemonic, t
 func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, topHost, topHostKey, topServer, topServerPQKey string, verbose bool) {
 	initFS := flag.NewFlagSet("init", flag.ExitOnError)
 	srvFlag := initFS.String("server", topServer, "Server address (host:port, libp2p multiaddr, or bare PeerID)")
-	mnemFlag := initFS.String("mnemonic", topMnemonic, "24-word recovery phrase (standalone or Group/Fleet Root Mnemonic when -host is set)")
-	hostFlag := initFS.String("host", topHost, "Optional host name (e.g. web-01): derives per-host host_key + group shared_key from Group Mnemonic without storing the mnemonic on disk")
+	mnemFlag := initFS.String("mnemonic", topMnemonic, "24-word Group/Fleet recovery phrase (leave empty to prompt or generate a new one)")
+	hostFlag := initFS.String("host", topHost, "Host name for hierarchical per-host key derivation (defaults to machine hostname)")
+	standaloneFlag := initFS.Bool("standalone", false, "Store raw 24-word mnemonic directly in client.yaml instead of deriving per-host host_key")
 	hostKeyFlag := initFS.String("host-key", topHostKey, "Optional pre-provisioned 64-char hex host_key")
 	sharedKeyFlag := initFS.String("shared-key", "", "Optional pre-provisioned 64-char hex group dedup key (used with -host-key)")
 	pqKeyFlag := initFS.String("server-pq-key", topServerPQKey, "Optional expected server ML-DSA-87 fingerprint hex (skips prompt when matched)")
@@ -1157,9 +1188,31 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	mnemonic := strings.TrimSpace(*mnemFlag)
 	hostName := strings.TrimSpace(*hostFlag)
 	hostKey := strings.TrimSpace(*hostKeyFlag)
+
+	// Default to hierarchical per-host derivation (host_name + host_key + group dedup key)
+	// unless -standalone is explicitly requested or a pre-provisioned -host-key is passed.
+	if *standaloneFlag {
+		hostName = ""
+	} else if hostKey == "" && hostName == "" {
+		defaultHost, _ := os.Hostname()
+		defaultHost = strings.TrimSpace(defaultHost)
+		if defaultHost == "" {
+			defaultHost = "host-1"
+		}
+		if *autoYes {
+			hostName = defaultHost
+		} else {
+			if ans := prompt(fmt.Sprintf("Enter host name [%s]: ", defaultHost)); ans != "" {
+				hostName = ans
+			} else {
+				hostName = defaultHost
+			}
+		}
+	}
+
 	if hostKey == "" && mnemonic == "" && !*autoYes {
 		if hostName != "" {
-			mnemonic = prompt(fmt.Sprintf("Enter your 24-word Group/Fleet recovery phrase for host %q (or press Enter to generate a new group): ", hostName))
+			mnemonic = prompt(fmt.Sprintf("Enter your 24-word Group recovery phrase for host %q (or press Enter to generate a new one): ", hostName))
 		} else {
 			mnemonic = prompt("Enter your 24-word recovery phrase (or press Enter to generate a new one): ")
 		}
@@ -1218,10 +1271,13 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 
 	if res.GeneratedMnemonic {
 		if res.HostName != "" {
-			fmt.Println("\n=== NEW 24-WORD GROUP/FLEET RECOVERY PHRASE GENERATED ===")
+			fmt.Println("\n=== NEW 24-WORD GROUP RECOVERY PHRASE GENERATED ===")
 			fmt.Printf("Group Mnemonic: %s\n", res.Mnemonic)
-			fmt.Println("=========================================================")
-			fmt.Println("IMPORTANT: Write this phrase down in your admin vault. It was NOT written to client.yaml.")
+			fmt.Printf("Host Name:      %s\n", res.HostName)
+			fmt.Println("===================================================")
+			fmt.Println("IMPORTANT: Write down BOTH the 24-word phrase AND Host Name safely!")
+			fmt.Println("           They are the ONLY way to recover this host (or add more hosts to this group).")
+			fmt.Println("           The 24-word phrase was NOT written to client.yaml.")
 		} else {
 			fmt.Println("\n=== NEW 24-WORD RECOVERY PHRASE GENERATED ===")
 			fmt.Printf("Mnemonic: %s\n", res.Mnemonic)
@@ -1495,4 +1551,151 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		return nil, err
 	}
 	return append(posArgs, fs.Args()...), nil
+}
+
+func printTopUsage() {
+	fmt.Println("Usage: client [global options] <command> [args...]")
+	fmt.Println("\nClient Commands (any authorized host):")
+	fmt.Println("  init [options]                  Interactive setup or bare-metal recovery (defaults to per-host derived key)")
+	fmt.Println("  backup [--list] [--dry-run] [dir...]  Back up specified/configured directories (--list for history, --dry-run to preview)")
+	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
+	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
+	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
+	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
+	fmt.Println("  recover [destination]           Recover this host's backup.db and client.yaml from server")
+	fmt.Println("  prune                           Mark this host's unreferenced blobs as deleted on the server")
+	fmt.Println("  reset                           Clear local dedup cache and mtimes to force a full re-scan")
+	fmt.Println("  identity                        Show this host's P-384 and ML-DSA-87 public keys")
+	fmt.Println("  bench [options]                 Benchmark in-memory hashing, compression, and encryption throughput (zero I/O)")
+	fmt.Println("  help [command]                  Show top-level or command-specific help")
+	fmt.Println("\nHost Group / Key Management Commands (offline):")
+	fmt.Println("  provision -host <name> [options]  Derive per-host credentials (host_key + group dedup key) from a Group Mnemonic")
+	fmt.Println("  keygen                          Generate a new 24-word BIP-39 recovery mnemonic and public key")
+	fmt.Println("  gen-shared-key                  Generate a random 256-bit hex key for crypto.shared_key")
+	fmt.Println("\nServer Admin Commands (requires admin_public_key in server.yaml):")
+	fmt.Println("  status                          Show server status, shard replication, and queue metrics")
+	fmt.Println("  listclients                     Show all known backup clients, status, and storage usage")
+	fmt.Println("  addclient <key> <status> [--max=GB]     Manually authorize a client by P-384 Public Key")
+	fmt.Println("  updateclient <id> <status> [--max=GB]   Update a client's status ('trusted', 'blocked') and quota")
+	fmt.Println("  listpeers                       Show all actively tracked P2P swarm peers and their metrics")
+	fmt.Println("  addpeer <multiaddr|addr:port>   Discover and add a remote P2P storage peer")
+	fmt.Println("  updatepeer <id> <status> [--max=GB]     Update a peer's status ('trusted', 'blocked') and quota")
+	fmt.Println("\nGlobal Options (pass before <command>):")
+	flag.PrintDefaults()
+	fmt.Println("\nRun 'client <command> --help' for command-specific options.")
+}
+
+func hasHelpFlag(subArgs []string) bool {
+	for _, a := range subArgs {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "-help" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+// printSubcommandHelp prints usage for subcommands that don't have a standalone
+// FlagSet or would otherwise require config/server connection before parsing flags.
+// Returns true if help was printed; returns false for init/provision/bench so their
+// own FlagSet prints the full auto-generated flag list.
+func printSubcommandHelp(cmd string) bool {
+	switch cmd {
+	case "backup":
+		fmt.Println("Usage: client [global options] backup [--list] [--dry-run] [dir1 dir2 ...]")
+		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
+		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --list     List all previous backup snapshots recorded in local backup.db (offline)")
+		fmt.Println("  --dry-run  Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
+		fmt.Println("             deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client backup /path/to/folder")
+		fmt.Println("  client backup --dry-run /path/to/folder")
+		fmt.Println("  client backup                  # back up backup_directories from client.yaml")
+		fmt.Println("  client backup --list           # list backup history (offline)")
+		return true
+	case "ls":
+		fmt.Println("Usage: client [global options] ls [-b backup_id] [-a] [path_prefix]")
+		fmt.Println("\nList backed-up files recorded in local backup.db (offline).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  -b int    List files as of a specific backup ID (0 = latest)")
+		fmt.Println("  -a        Include deleted files when listing latest backup")
+		return true
+	case "verify":
+		fmt.Println("Usage: client [global options] verify [-b backup_id] [-v] [-q] [backed_up_dir] <local_dir>")
+		fmt.Println("       client [global options] verify <backup_id> <local_dir> [-v] [-q]")
+		fmt.Println("\nCompare a backup snapshot in local backup.db against a directory on disk using BLAKE3 checksums (offline).")
+		fmt.Println("\nOptions:")
+		fmt.Println("  -b int    Backup ID to compare against (0 = latest)")
+		fmt.Println("  -v        List all differing files including extra local files")
+		fmt.Println("  -q        Summary counts only")
+		return true
+	case "restore":
+		fmt.Println("Usage: client [global options] restore [-b backup_id] <file_or_dir> [destination_dir]")
+		fmt.Println("\nDownload, decrypt, and restore a file or directory from the server.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  -b int    Backup ID to restore from (0 = newest)")
+		return true
+	case "history":
+		fmt.Println("Usage: client [global options] history <file> [file2 ...]")
+		fmt.Println("\nList all backed-up versions of a file recorded in local backup.db (offline).")
+		return true
+	case "recover":
+		fmt.Println("Usage: client [global options] recover [destination_dir]")
+		fmt.Println("\nDownload and decrypt this host's newest special recovery bundle (backup.db + client.yaml) into destination_dir (default ~/recovered).")
+		return true
+	case "status":
+		fmt.Println("Usage: client [global options] status")
+		fmt.Println("\nDisplay server runtime, shard replication, and queue metrics (admin client required).")
+		return true
+	case "prune":
+		fmt.Println("Usage: client [global options] prune")
+		fmt.Println("\nFind blobs owned by this client on the server that are no longer referenced in backup.db and mark them deleted.")
+		return true
+	case "reset":
+		fmt.Println("Usage: client [global options] reset")
+		fmt.Println("\nClear local dedup cache and mtimes to force a full re-scan and re-offer on the next backup.")
+		return true
+	case "addpeer":
+		fmt.Println("Usage: client [global options] addpeer <multiaddr_or_address:port>")
+		fmt.Println("\nAdd a remote P2P storage peer on the server (admin client required).")
+		return true
+	case "updatepeer":
+		fmt.Println("Usage: client [global options] updatepeer <id> <status> [--max=GB]")
+		fmt.Println("\nUpdate a remote peer's status ('trusted', 'untrusted', 'blocked') and optional quota (admin client required).")
+		return true
+	case "listpeers":
+		fmt.Println("Usage: client [global options] listpeers")
+		fmt.Println("\nList tracked P2P storage peers and their metrics (admin client required).")
+		return true
+	case "addclient":
+		fmt.Println("Usage: client [global options] addclient <public_key_hex> <status> [--max=GB]")
+		fmt.Println("\nManually authorize a client by ECDSA P-384 public key (admin client required). --max=0 means unlimited.")
+		return true
+	case "updateclient":
+		fmt.Println("Usage: client [global options] updateclient <id> <status> [--max=GB]")
+		fmt.Println("\nUpdate an existing client's status ('trusted', 'pending', 'blocked') and optional quota in GB (0 = unlimited; admin client required).")
+		return true
+	case "listclients":
+		fmt.Println("Usage: client [global options] listclients")
+		fmt.Println("\nList all known backup clients, status, and storage usage (admin client required).")
+		return true
+	case "keygen":
+		fmt.Println("Usage: client keygen")
+		fmt.Println("\nGenerate a new 24-word BIP-39 recovery mnemonic and display its derived P-384 and ML-DSA-87 keys.")
+		return true
+	case "gen-shared-key":
+		fmt.Println("Usage: client gen-shared-key")
+		fmt.Println("\nGenerate a random 256-bit hex key for crypto.shared_key.")
+		return true
+	case "identity":
+		fmt.Println("Usage: client [global options] identity")
+		fmt.Println("\nDisplay the ECDSA P-384 and ML-DSA-87 public keys derived from client.yaml (or -mnemonic / -host-key).")
+		return true
+	default:
+		return false
+	}
 }

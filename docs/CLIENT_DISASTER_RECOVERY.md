@@ -8,7 +8,7 @@ This guide explains how to recover your files onto a brand-new machine (for exam
 
 Because BDR enforces a strict zero-knowledge boundary, your server **never** sees your filenames, directory structure, file contents, or encryption keys. To recover after losing a client machine, you need:
 
-1. **Your 24-word client recovery phrase** stored safely offline (paper, password manager, etc.). It is the **only** way to derive your client identity (`PeerID` + `ML-DSA-87` key) and `MasterKey` to decrypt your manifest and files. Without it, recovery is cryptographically impossible.
+1. **Your 24-word Group recovery phrase and original host name** (for example, `my-laptop` or `web-01`) stored safely offline (paper, password manager, etc.). Together they deterministically derive that host's identity (`PeerID` + `ML-DSA-87` key), private `backup.db` `MasterKey`, and group `crypto.shared_key`. Without them, recovery is cryptographically impossible. *(Legacy `-standalone` clients initialized without a host name only need their 24-word mnemonic with `-standalone`.)*
 2. **Your BDR server's address or `PeerID`** (for example, `backup.example.com:8080`, `192.168.1.10:8080`, a libp2p multiaddr, or a bare libp2p `PeerID` resolvable via the DHT).
 3. **At least one completed backup** — at the end of every backup, the client automatically checkpoints `backup.db`, bundles it with `client.yaml` (including any `crypto.shared_key`), encrypts and MAC-signs the bundle with your `MasterKey`, and uploads it to the server as a special recovery blob.
 
@@ -37,10 +37,11 @@ cd ~/bdr-client
 /path/to/repo/client init
 ```
 
-`client init` walks you through three prompts:
-1. **24-word recovery phrase:** Paste your existing 24-word client recovery phrase *(entering it at the prompt keeps it out of shell history)*.
-2. **Server address:** Enter your server's `host:port`, libp2p multiaddr, or bare `PeerID` *(if using a private DHT to resolve a bare `PeerID`, pass `-bootstrap <multiaddr> -protocol-prefix <prefix>`)*.
-3. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity` on your server, then type `y` *(or pass `-server-pq-key <hex>` to verify automatically without prompting)*.
+`client init` walks you through four prompts:
+1. **Host name:** Enter the **original host name** of the machine you are recovering (e.g. `my-laptop` or `web-01` — important if your replacement machine has a different default hostname!).
+2. **24-word Group recovery phrase:** Paste your existing 24-word recovery phrase *(entering it at the prompt keeps it out of shell history, and it is NOT written to `client.yaml`)*.
+3. **Server address:** Enter your server's `host:port`, libp2p multiaddr, or bare `PeerID` *(if using a private DHT to resolve a bare `PeerID`, pass `-bootstrap <multiaddr> -protocol-prefix <prefix>`)*.
+4. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity` on your server, then type `y` *(or pass `-server-pq-key <hex>` to verify automatically without prompting)*.
 
 Because the server already recognizes your derived client public key, `client init` automatically:
 - Writes a pinned **`client.yaml`** (mode `0600`)

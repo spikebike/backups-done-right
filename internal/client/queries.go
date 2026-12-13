@@ -8,14 +8,20 @@ import (
 
 // --- Crawler Queries ---
 
-// getDirectoryState fetches the latest file modification times for a given directory.
-func getDirectoryState(database *sql.DB, dirPath string) (map[string]int64, error) {
+type dirFileState struct {
+	Mtime int64
+	Size  int64
+}
+
+// getDirectoryFileStates fetches the latest modification time and size for each
+// active file in dirPath.
+func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime 
-		FROM files f 
-		JOIN file_versions v ON v.file_id = f.id 
+		SELECT f.filename, v.mtime, v.size
+		FROM files f
+		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
-		WHERE d.full_path = ? AND f.deleted = 0 
+		WHERE d.full_path = ? AND f.deleted = 0
 		  AND v.id = (SELECT MAX(id) FROM file_versions WHERE file_id = f.id)
 	`
 	rows, err := database.Query(query, dirPath)
@@ -24,12 +30,12 @@ func getDirectoryState(database *sql.DB, dirPath string) (map[string]int64, erro
 	}
 	defer rows.Close()
 
-	dbFiles := make(map[string]int64)
+	dbFiles := make(map[string]dirFileState)
 	for rows.Next() {
 		var name string
-		var mtime int64
-		if err := rows.Scan(&name, &mtime); err == nil {
-			dbFiles[name] = mtime
+		var st dirFileState
+		if err := rows.Scan(&name, &st.Mtime, &st.Size); err == nil {
+			dbFiles[name] = st
 		}
 	}
 	return dbFiles, nil

@@ -68,10 +68,11 @@ Once `backup.db` is recovered, browse and restore files:
 
 ### init
 ```
-client init [-server <addr_or_peerID>] [-mnemonic "<24 words>"] [-host <hostname>] [-host-key <hex>] [-shared-key <hex>] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
+client init [-server <addr_or_peerID>] [-host <hostname>] [-mnemonic "<24 words>"] [-standalone] [-host-key <hex>] [-shared-key <hex>] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
 ```
-Interactive first-time setup and bare-metal recovery wizard. Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT). Discovers and pins the server's ECDSA P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown clients as `pending` for admin approval), and automatically restores `backup.db` if a prior special recovery blob exists on the server.
-- Pass **`-host <hostname>`** with a **Group/Fleet Root Mnemonic** to derive and install only that host's `host_key` + group `crypto.shared_key` into `client.yaml` (never storing the group mnemonic on disk) and recover that exact host's `backup.db` onto replacement hardware or another machine.
+Interactive first-time setup and bare-metal recovery wizard. Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT).
+- **Default (hierarchical per-host keys):** Prompts for a host name (defaulting to the machine's hostname) and a 24-word Group recovery phrase (press Enter to generate a new group). Derives and writes ONLY that host's `host_key` + group `crypto.shared_key` into `client.yaml` (mode `0600`, never storing the 24-word phrase on disk), pins the server's P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown hosts as `pending`), and automatically restores `backup.db` if a prior special recovery blob exists. Any future hosts added under the same Group phrase automatically deduplicate with this host.
+- Pass **`-standalone`** if you explicitly want legacy raw-mnemonic mode (storing `mnemonic:` directly in `client.yaml` without per-host derivation).
 
 ### provision
 ```
@@ -86,11 +87,13 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 ### backup
 ```
 client backup <dir1> [dir2] ...
+client backup --dry-run [dir1 dir2 ...]
 client backup --list
 ```
 Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/bdr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
-Use `--list` (offline) to show all previous backups with their IDs, timestamps, and file counts.
+- `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, and needing-upload counts/sizes — without uploading any data or modifying `backup.db` or server state.
+- `--list` (offline): shows all previous backups with their IDs, timestamps, and file counts.
 
 ### recover
 ```

@@ -612,6 +612,14 @@ func (e *Engine) OfferItems(ctx context.Context, pubKey string, items []rpc.Meta
 		exists := false
 		if isClient {
 			exists = e.HasItem(ctx, item.Hash)
+			if item.Size == 0 {
+				// Read-only client existence probe (used by `client backup --dry-run`):
+				// do not populate pendingItems or mutate blob_owners/ref_count/deleted_at.
+				if !exists {
+					plan.NeededIndices = append(plan.NeededIndices, int32(i))
+				}
+				continue
+			}
 		} else if item.Size == 0 {
 			// Read-only peer existence audit (used when a peer reconnects after
 			// an outage/hardware wipe to quickly detect all lost pieces in 1 RTT).

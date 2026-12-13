@@ -8,7 +8,30 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
+
+// CrawlMetrics tracks file/byte counts classified during a directory crawl.
+type CrawlMetrics struct {
+	UnchangedFiles int64
+	UnchangedBytes int64
+	NewFiles       int64
+	NewBytes       int64
+	ChangedFiles   int64
+	ChangedBytes   int64
+	DeletedFiles   int64
+	DeletedBytes   int64
+}
+
+// TotalFiles returns all live files found on disk (unchanged + new + changed).
+func (m CrawlMetrics) TotalFiles() int64 {
+	return m.UnchangedFiles + m.NewFiles + m.ChangedFiles
+}
+
+// TotalBytes returns the total size of all live files found on disk.
+func (m CrawlMetrics) TotalBytes() int64 {
+	return m.UnchangedBytes + m.NewBytes + m.ChangedBytes
+}
 
 // FileJob represents a file that needs to be processed (either backed up or marked deleted).
 type FileJob struct {
@@ -29,6 +52,29 @@ type Crawler struct {
 	JobChan         chan<- FileJob
 	CurrentBackupID int64
 	Verbose         bool
+
+	unchangedFiles atomic.Int64
+	unchangedBytes atomic.Int64
+	newFiles       atomic.Int64
+	newBytes       atomic.Int64
+	changedFiles   atomic.Int64
+	changedBytes   atomic.Int64
+	deletedFiles   atomic.Int64
+	deletedBytes   atomic.Int64
+}
+
+// Metrics returns a snapshot of the files and bytes classified by the crawler.
+func (c *Crawler) Metrics() CrawlMetrics {
+	return CrawlMetrics{
+		UnchangedFiles: c.unchangedFiles.Load(),
+		UnchangedBytes: c.unchangedBytes.Load(),
+		NewFiles:       c.newFiles.Load(),
+		NewBytes:       c.newBytes.Load(),
+		ChangedFiles:   c.changedFiles.Load(),
+		ChangedBytes:   c.changedBytes.Load(),
+		DeletedFiles:   c.deletedFiles.Load(),
+		DeletedBytes:   c.deletedBytes.Load(),
+	}
 }
 
 // NewCrawler creates a new Crawler instance.
@@ -148,7 +194,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	var subDirs []string
 
 	// 1. Fetch DB state for this directory by joining on full_path (100% read-only)
-	dbFiles, err := getDirectoryState(c.DB, dirPath)
+	dbFiles, err := getDirectoryFileStates(c.DB, dirPath)
 	if err != nil {
 		log.Printf("DB query error for %s: %v", dirPath, err)
 		return nil
@@ -175,30 +221,46 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		}
 	}
 
-	// 3. Compare FS vs DB (Find new or modified files)
+	// 3. Compare FS vs DB (Find new, changed, or unchanged files)
 	for name, entry := range fsFiles {
 		info, err := entry.Info()
 		if err != nil {
 			continue // Skip files we can't stat
 		}
 
-		dbMtime, exists := dbFiles[name]
+		dbState, exists := dbFiles[name]
 		fsMtime := info.ModTime().Unix()
+		fsSize := info.Size()
 
-		if !exists || fsMtime > dbMtime {
-			// File is new or has been modified since last backup
+		if !exists {
+			c.newFiles.Add(1)
+			c.newBytes.Add(fsSize)
 			c.JobChan <- FileJob{
 				DirPath:  dirPath,
 				FileName: name,
 				BackupID: c.CurrentBackupID,
 				Deleted:  false,
 			}
+		} else if fsMtime > dbState.Mtime {
+			c.changedFiles.Add(1)
+			c.changedBytes.Add(fsSize)
+			c.JobChan <- FileJob{
+				DirPath:  dirPath,
+				FileName: name,
+				BackupID: c.CurrentBackupID,
+				Deleted:  false,
+			}
+		} else {
+			c.unchangedFiles.Add(1)
+			c.unchangedBytes.Add(fsSize)
 		}
 	}
 
 	// 4. Compare DB vs FS (Find deleted files)
-	for name := range dbFiles {
+	for name, dbState := range dbFiles {
 		if _, exists := fsFiles[name]; !exists {
+			c.deletedFiles.Add(1)
+			c.deletedBytes.Add(dbState.Size)
 			// Mark as deleted in state manager later
 			c.JobChan <- FileJob{
 				DirPath:  dirPath,
