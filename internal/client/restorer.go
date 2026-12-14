@@ -112,10 +112,17 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 		return fmt.Errorf("no files found matching %s", targetPath)
 	}
 
+	var failedCount int
+	var lastErr error
 	for _, f := range filesToRestore {
 		if err := r.RestoreFile(ctx, f, targetBackupID, targetPath); err != nil {
 			log.Printf("Failed to restore %s: %v", f, err)
+			failedCount++
+			lastErr = err
 		}
+	}
+	if failedCount > 0 {
+		return fmt.Errorf("failed to restore %d of %d file(s) (last error: %w)", failedCount, len(filesToRestore), lastErr)
 	}
 
 	return nil
@@ -175,7 +182,13 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
-	defer outFile.Close()
+	removeOnErr := true
+	defer func() {
+		_ = outFile.Close()
+		if removeOnErr {
+			_ = os.Remove(outPath)
+		}
+	}()
 
 	// 4. Download and Decrypt chunks in batches of 10
 	var bytesRestored int64
@@ -235,6 +248,11 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	if r.Verbose {
 		log.Printf("Successfully restored %s (%d bytes)", relativePath, bytesRestored)
 	}
+
+	if err := outFile.Close(); err != nil {
+		return fmt.Errorf("failed to finalize restored file %s: %w", outPath, err)
+	}
+	removeOnErr = false
 
 	// Apply original file metadata
 	r.applyMetadata(outPath, fileMtime, fileUID, fileGID, fileMode)

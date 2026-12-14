@@ -140,6 +140,20 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 		status = "unavailable"
 	} else if bytes.Equal(receivedData, ch.expectedData) {
 		status = "pass"
+	} else {
+		// Cryptographic mismatch: remote peer returned corrupted bytes for this piece.
+		// Mark the piece 'lost' so RepairWorker automatically re-replicates it to a healthy peer.
+		log.Printf("ChallengeWorker: CORRUPTION DETECTED on peer %d shard %d piece %d (offset %d); marking piece lost for repair",
+			ch.peerID, ch.shardID, ch.pieceIndex, ch.offset)
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE outbound_pieces SET status = 'lost' WHERE shard_id = ? AND piece_index = ? AND peer_id = ? AND status = 'uploaded'",
+			ch.shardID, ch.pieceIndex, ch.peerID)
+		_, _ = e.DB.ExecContext(ctx,
+			"DELETE FROM piece_challenges WHERE shard_id = ? AND piece_index = ? AND peer_id = ?",
+			ch.shardID, ch.pieceIndex, ch.peerID)
+		_, _ = e.DB.ExecContext(ctx,
+			"UPDATE peers SET outbound_storage_size = MAX(0, outbound_storage_size - ?) WHERE id = ?",
+			e.PieceSize(), ch.peerID)
 	}
 
 	e.RecordChallengeResult(ctx, ch.peerID, ch.shardID, ch.pieceIndex, status)

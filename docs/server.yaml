@@ -28,12 +28,26 @@ storage:
   blob_store_dir: "data/blobs"
   queue_dir: "data/queue"
   spool_dir: "data/spool"
+  max_storage_gb: 0             # 0 = unlimited; set a cap (e.g. 1000) to bound local disk or S3/B2 costs
   keep_local_copy: true  # Set to false to delete shards after they are replicated to peers
   keep_deleted_minutes: 43200   # 30 days retention after client prune
   keep_metadata_minutes: 43200  # 30 days retention for backup.db & server rescue bundles
   disable_client_delete: false  # Set true for append-only mode (blocks client prune for ransomware defense)
   gc_interval_minutes: 720 # 12 hours
   peer_eviction_hours: 72  # Hours before an unreachable peer's data is migrated
+
+  # Optional S3-compatible object storage (Amazon S3, Backblaze B2, Cloudflare R2, MinIO).
+  # Hosted peer pieces and sealed shards are stored in the bucket; Proof-of-Storage
+  # challenges issue a single 32-byte HTTP Range GET (no full 256 MB download).
+  # On Backblaze B2, set bucket lifecycle to "Keep only the last version of the file".
+  # s3:
+  #   enabled: true
+  #   endpoint: "s3.us-west-004.backblazeb2.com"
+  #   region: "us-west-004"
+  #   bucket: "my-bdr-bucket"
+  #   access_key: "YOUR_ACCESS_KEY_ID"
+  #   secret_key: "YOUR_SECRET_ACCESS_KEY"
+  #   use_ssl: true
 
 discovery:
   # Defaults to off. Set to true to advertise this node on the public libp2p DHT.

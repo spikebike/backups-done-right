@@ -63,9 +63,17 @@ func (e *Engine) InsertPieceChallenge(ctx context.Context, shardID int64, pieceI
 		shardID, pieceIndex, peerID, pieceHash, offset, expectedData)
 }
 
-// GetPieceHash returns the stored piece hash for a specific piece challenge, or empty string if not found.
+// GetPieceHash returns the stored wire piece hash for an uploaded outbound piece.
+// Reads outbound_pieces.piece_hash first so restores still succeed even after all
+// piece_challenges rows have been consumed, falling back to piece_challenges for legacy rows.
 func (e *Engine) GetPieceHash(ctx context.Context, shardID int64, pieceIndex int, peerID int64) string {
 	var hash string
+	_ = e.DB.QueryRowContext(ctx,
+		"SELECT COALESCE(piece_hash, '') FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND peer_id = ? LIMIT 1",
+		shardID, pieceIndex, peerID).Scan(&hash)
+	if hash != "" {
+		return hash
+	}
 	_ = e.DB.QueryRowContext(ctx, "SELECT piece_hash FROM piece_challenges WHERE shard_id = ? AND piece_index = ? AND peer_id = ? LIMIT 1",
 		shardID, pieceIndex, peerID).Scan(&hash)
 	return hash

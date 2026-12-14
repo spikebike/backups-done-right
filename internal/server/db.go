@@ -133,6 +133,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		piece_index INTEGER NOT NULL,
 		peer_id INTEGER NOT NULL,
 		status TEXT NOT NULL DEFAULT 'pending',
+		piece_hash TEXT NOT NULL DEFAULT '',
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		FOREIGN KEY(shard_id) REFERENCES shards(id),
 		FOREIGN KEY(peer_id) REFERENCES peers(id),
@@ -229,6 +230,18 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
+	_, _ = db.Exec("ALTER TABLE outbound_pieces ADD COLUMN piece_hash TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec(`
+		UPDATE outbound_pieces
+		SET piece_hash = COALESCE((
+			SELECT pc.piece_hash FROM piece_challenges pc
+			WHERE pc.shard_id = outbound_pieces.shard_id
+			  AND pc.piece_index = outbound_pieces.piece_index
+			  AND pc.peer_id = outbound_pieces.peer_id
+			LIMIT 1
+		), '')
+		WHERE piece_hash = '' OR piece_hash IS NULL
+	`)
 	_, _ = db.Exec("UPDATE peers SET source = 'manual' WHERE is_manual = 1")
 	_, _ = db.Exec("UPDATE peers SET source = 'dht' WHERE is_manual = 0 AND last_seen IS NOT NULL")
 	

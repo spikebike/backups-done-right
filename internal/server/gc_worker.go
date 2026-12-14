@@ -239,8 +239,15 @@ func (e *Engine) readBlobFromShardFile(ctx context.Context, shardID int64, hash 
 }
 
 func (e *Engine) deleteWastedShard(ctx context.Context, shardID int64) error {
-	// 1. Notify peers
-	rows, err := e.DB.QueryContext(ctx, "SELECT DISTINCT peer_id, piece_hash FROM piece_challenges WHERE shard_id = ?", shardID)
+	// 1. Notify peers (check outbound_pieces.piece_hash first, falling back to piece_challenges for legacy rows)
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT DISTINCT op.peer_id,
+		       COALESCE(NULLIF(op.piece_hash, ''), (SELECT pc.piece_hash FROM piece_challenges pc
+		                 WHERE pc.shard_id = op.shard_id AND pc.piece_index = op.piece_index AND pc.peer_id = op.peer_id
+		                 LIMIT 1), '') AS piece_hash
+		FROM outbound_pieces op
+		WHERE op.shard_id = ? AND piece_hash != ''
+	`, shardID)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {

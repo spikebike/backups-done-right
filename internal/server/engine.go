@@ -403,7 +403,7 @@ func (e *Engine) AuditPeerPieces(ctx context.Context, peerID int64) int {
 
 	rows, err := e.DB.QueryContext(ctx, `
 		SELECT op.shard_id, op.piece_index, COALESCE(s.mirrored, 0),
-		       COALESCE((SELECT pc.piece_hash FROM piece_challenges pc
+		       COALESCE(NULLIF(op.piece_hash, ''), (SELECT pc.piece_hash FROM piece_challenges pc
 		                 WHERE pc.shard_id = op.shard_id AND pc.piece_index = op.piece_index AND pc.peer_id = op.peer_id
 		                 LIMIT 1), '') AS piece_hash
 		FROM outbound_pieces op
@@ -1235,31 +1235,48 @@ func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData,
 		var fullData []byte
 		readFailed := false
 		if len(locs) > 0 {
-			for _, loc := range locs {
-				shardPath := fmt.Sprintf("shard_%d_piece_%d", loc.shardID, loc.pieceIndex)
-				f, err := e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
-				if err != nil {
-					// Local shard copy may have been purged (keep_local_copy=false); reconstruct from swarm peers.
-					if reconErr := e.EnsureShardLocal(ctx, loc.shardID); reconErr != nil {
-						log.Printf("GetItems: failed to reconstruct shard %d for blob %s: %v", loc.shardID, h[:min(12, len(h))], reconErr)
-						readFailed = true
-						break
-					}
-					f, err = e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
+			readBlobFromShards := func() ([]byte, error) {
+				var out []byte
+				for _, loc := range locs {
+					shardPath := fmt.Sprintf("shard_%d_piece_%d", loc.shardID, loc.pieceIndex)
+					f, err := e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
 					if err != nil {
-						log.Printf("GetItems error: failed to open reconstructed shard piece %d for shard %d: %v", loc.pieceIndex, loc.shardID, err)
-						readFailed = true
-						break
+						// Local shard copy may have been purged (keep_local_copy=false); reconstruct from swarm peers.
+						if reconErr := e.EnsureShardLocal(ctx, loc.shardID); reconErr != nil {
+							return nil, fmt.Errorf("failed to reconstruct shard %d: %w", loc.shardID, reconErr)
+						}
+						f, err = e.BlobStore.GetRange(ctx, shardPath, loc.offset, loc.length)
+						if err != nil {
+							return nil, fmt.Errorf("failed to open reconstructed shard piece %d for shard %d: %w", loc.pieceIndex, loc.shardID, err)
+						}
 					}
+					data, err := io.ReadAll(f)
+					f.Close()
+					if err != nil || int64(len(data)) != loc.length {
+						return nil, fmt.Errorf("short/failed read from shard piece %d for shard %d (got %d, want %d): %w", loc.pieceIndex, loc.shardID, len(data), loc.length, err)
+					}
+					out = append(out, data...)
 				}
-				data, err := io.ReadAll(f)
-				f.Close()
-				if err != nil || int64(len(data)) != loc.length {
-					log.Printf("GetItems error: short/failed read from shard piece %d for shard %d (got %d, want %d): %v", loc.pieceIndex, loc.shardID, len(data), loc.length, err)
+				return out, nil
+			}
+
+			var err error
+			fullData, err = readBlobFromShards()
+			if err != nil {
+				log.Printf("GetItems: %v (blob %s)", err, h[:min(12, len(h))])
+				readFailed = true
+			} else if hex.EncodeToString(e.Hash(fullData)) != h {
+				// Local shard piece suffered silent bit-rot! Purge corrupted local pieces
+				// for this blob and attempt automatic Reed-Solomon self-healing from the swarm.
+				log.Printf("GetItems: BIT-ROT DETECTED in local shard for blob %s; purging corrupted piece(s) and self-healing from swarm", h[:min(12, len(h))])
+				for _, loc := range locs {
+					_ = e.BlobStore.Delete(ctx, fmt.Sprintf("shard_%d_piece_%d", loc.shardID, loc.pieceIndex))
+				}
+				fullData, err = readBlobFromShards()
+				if err != nil || hex.EncodeToString(e.Hash(fullData)) != h {
+					log.Printf("GetItems: self-heal failed or hash still mismatched for blob %s: %v", h[:min(12, len(h))], err)
 					readFailed = true
-					break
 				}
-				fullData = append(fullData, data...)
 			}
 			if readFailed {
 				missing = append(missing, h)
@@ -1276,8 +1293,8 @@ func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData,
 			}
 			fullData, err = io.ReadAll(f)
 			f.Close()
-			if err != nil {
-				log.Printf("GetItems: failed to read legacy blob %s: %v", h, err)
+			if err != nil || hex.EncodeToString(e.Hash(fullData)) != h {
+				log.Printf("GetItems: failed to read or verify legacy blob %s: %v", h, err)
 				missing = append(missing, h)
 				continue
 			}

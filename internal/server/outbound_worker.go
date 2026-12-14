@@ -607,7 +607,7 @@ func (e *Engine) failJob(ctx context.Context, peerID int64, job QueueJob) {
 }
 
 func (e *Engine) finalizeJobSuccess(ctx context.Context, peerID int64, peerPubKey string, job QueueJob) {
-	e.DB.ExecContext(ctx, "UPDATE outbound_pieces SET status = 'uploaded' WHERE shard_id = ? AND piece_index = ? AND peer_id = ?", job.ShardID, job.PieceIndex, peerID)
+	e.DB.ExecContext(ctx, "UPDATE outbound_pieces SET status = 'uploaded', piece_hash = ? WHERE shard_id = ? AND piece_index = ? AND peer_id = ?", job.HashHex, job.ShardID, job.PieceIndex, peerID)
 	e.RecordChallengeResult(ctx, peerID, job.ShardID, job.PieceIndex, "ok")
 
 	if e.ChallengesPerPiece > 0 {
