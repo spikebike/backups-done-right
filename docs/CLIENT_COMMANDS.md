@@ -20,7 +20,7 @@ Options:
 
 ## Bare-Metal Recovery & First-Time Setup (`client init`)
 
-Because the BDR server is zero-knowledge (it never sees filenames, directory names, or plaintext data), onboarding a new machine **or** recovering a lost laptop requires **only** the `client` binary, your **24-word recovery phrase**, and your server's address (`host:port`, `libp2p` multiaddr, or bare `PeerID` handle):
+Because the TBR server is zero-knowledge (it never sees filenames, directory names, or plaintext data), onboarding a new machine **or** recovering a lost laptop requires **only** the `client` binary, your **24-word recovery phrase**, and your server's address (`host:port`, `libp2p` multiaddr, or bare `PeerID` handle):
 
 ```bash
 # 1. Interactive setup or bare-metal recovery (prompts for mnemonic & server address,
@@ -33,7 +33,7 @@ Because the BDR server is zero-knowledge (it never sees filenames, directory nam
 # Or resolve a bare server PeerID via DHT:
 ./client init -server "QmServerPeerID..." \
   -bootstrap "/dns4/boot.example.org/udp/4001/quic-v1/p2p/QmBootID..." \
-  -protocol-prefix "/bdr/kad/1.0.0" \
+  -protocol-prefix "/tbr/kad/1.0.0" \
   -mnemonic "word1 word2 ... word24"
 ```
 
@@ -81,7 +81,7 @@ client provision -host <hostname> [-out host.yaml] [-mnemonic "<24 words>"] [-se
 Offline fleet provisioning command for managing 1..N hosts under a single **Group/Fleet Root Mnemonic** (kept strictly in the admin's vault). Deterministically derives a unique, one-way 256-bit `host_key` (producing a distinct P-384 + `ML-DSA-87` identity and private `backup.db` `MasterKey`) plus the group's shared deduplication key (`crypto.shared_key`).
 - All hosts under the same Group Mnemonic deduplicate identical chunks with each other, while no host can impersonate another host, read another host's `backup.db`, or download another host's private blobs (`blob_owners` isolation).
 - Any compromised host can be cryptographically revoked individually via `client updateclient <id> blocked` without affecting the rest of the group.
-- A single BDR server supports an arbitrary number of independent Group Mnemonics (and standalone 1-host mnemonics for full privacy).
+- A single TBR server supports an arbitrary number of independent Group Mnemonics (and standalone 1-host mnemonics for full privacy).
 - If `-out <path>` is passed, writes a ready-to-deploy `0600` `client.yaml` (inheriting `server.*` from your local `client.yaml` when present) without ever writing the Group Mnemonic into the file.
 
 ### backup
@@ -90,7 +90,7 @@ client backup <dir1> [dir2] ...
 client backup --dry-run [dir1 dir2 ...]
 client backup --list
 ```
-Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/bdr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
+Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
 - `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, and needing-upload counts/sizes — without uploading any data or modifying `backup.db` or server state.
 - `--list` (offline): shows all previous backups with their IDs, timestamps, and file counts.
@@ -133,7 +133,7 @@ List all backed-up versions of a specific file from local `backup.db` (**offline
 ```
 client restore [-b backup_id] <file_or_dir> [destination_dir]
 ```
-Restore a file or directory prefix from the server over PQ-TLS `/bdr/stream/2.0.0`. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal.
+Restore a file or directory prefix from the server over PQ-TLS `/tbr/stream/2.0.0`. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal.
 
 ### status
 ```

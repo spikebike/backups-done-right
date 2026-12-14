@@ -38,7 +38,7 @@ func PubKeyFromHex(pubKeyHex string) (libp2pcrypto.PubKey, error) {
 		return nil, fmt.Errorf("invalid public key hex: %w", err)
 	}
 
-	// 1. Standard X.509 PKIX SubjectPublicKeyInfo (BDR canonical format)
+	// 1. Standard X.509 PKIX SubjectPublicKeyInfo (TBR canonical format)
 	if ecKey, err := validateP384PKIX(pubKeyBytes); err == nil {
 		return libp2pcrypto.ECDSAPublicKeyFromPubKey(*ecKey)
 	}
@@ -71,7 +71,7 @@ func PeerIDFromPubKeyHex(pubKeyHex string) (peer.ID, error) {
 	return peer.IDFromPublicKey(libp2pPubKey)
 }
 
-// PubKeyHexFromLibp2p encodes a libp2p ECDSA P-384 public key into BDR's
+// PubKeyHexFromLibp2p encodes a libp2p ECDSA P-384 public key into TBR's
 // canonical PKIX DER hex format, strictly rejecting any non-P-384 key type.
 func PubKeyHexFromLibp2p(pubKey libp2pcrypto.PubKey) (string, error) {
 	if pubKey == nil {

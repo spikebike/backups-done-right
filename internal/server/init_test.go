@@ -29,7 +29,7 @@ func TestInitNewServerGeneratesConfig0600(t *testing.T) {
 		ListenAddress:     "0.0.0.0:9090",
 		EnableUPnP:        true,
 		DiscoveryEnabled:  true,
-		DHTProtocolPrefix: "/bdr-test",
+		DHTProtocolPrefix: "/tbr-test",
 		BootstrapPeers:    []string{"/ip4/127.0.0.1/tcp/4001/p2p/QmExample"},
 		AdoptionEnabled:   true,
 	})
@@ -58,7 +58,7 @@ func TestInitNewServerGeneratesConfig0600(t *testing.T) {
 	if loaded.Network.ListenAddress != "0.0.0.0:9090" {
 		t.Fatalf("expected listen_address 0.0.0.0:9090, got %q", loaded.Network.ListenAddress)
 	}
-	if loaded.Discovery.ProtocolPrefix != "/bdr-test" || len(loaded.Discovery.BootstrapPeers) != 1 {
+	if loaded.Discovery.ProtocolPrefix != "/tbr-test" || len(loaded.Discovery.BootstrapPeers) != 1 {
 		t.Fatalf("unexpected discovery config: %+v", loaded.Discovery)
 	}
 

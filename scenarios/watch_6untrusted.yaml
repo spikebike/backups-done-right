@@ -1,4 +1,4 @@
-# Interactive accelerated all-untrusted BDR swarm scenario (~4-5 minutes total)
+# Interactive accelerated all-untrusted TBR swarm scenario (~4-5 minutes total)
 # Run with:
 #   go build -o swarmtest ./cmd/swarmtest && ./swarmtest -config scenarios/watch_6untrusted.yaml
 #
@@ -19,7 +19,7 @@ untrusted_peers: 6
 untrusted_with_clients: true
 files_per_client: 128
 file_size_bytes: 49152         # 48 KiB x 128 = 6 MiB/client (~8 sealed shards = 40 pieces/peer)
-protocol_prefix: "/bdr-watch-u6/kad/1.0.0"
+protocol_prefix: "/tbr-watch-u6/kad/1.0.0"
 
 erasure_coding:
   data_shards_n: 3             # 3 data + 2 parity = 5 pieces/shard

@@ -40,7 +40,7 @@ func DerivePeerKey(masterServerKey []byte, peerPublicKey []byte) ([]byte, error)
 // nonce from the peer's metadata.
 func DerivePeerPieceNonce(parentShardHash string, sequence uint64, pieceIndex int) []byte {
 	h := blake3.New(chacha20.NonceSizeX, nil)
-	_, _ = h.Write([]byte("bdr-peer-piece-nonce-v1|"))
+	_, _ = h.Write([]byte("tbr-peer-piece-nonce-v1|"))
 	_, _ = h.Write([]byte(parentShardHash))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(strconv.FormatUint(sequence, 10)))

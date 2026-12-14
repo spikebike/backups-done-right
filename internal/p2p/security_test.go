@@ -191,7 +191,7 @@ func TestLibp2pTLSNegotiatesPostQuantumHybridKeyExchange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Use deterministic ECDSA P-384 BDR identities for both endpoints.
+	// Use deterministic ECDSA P-384 TBR identities for both endpoints.
 	mA, err := crypto.GenerateMnemonic()
 	if err != nil {
 		t.Fatalf("GenerateMnemonic A: %v", err)

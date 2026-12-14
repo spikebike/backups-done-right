@@ -1,4 +1,4 @@
-# Fast automated all-untrusted BDR swarm scenario (~25-45 seconds total)
+# Fast automated all-untrusted TBR swarm scenario (~25-45 seconds total)
 # Run with: ./swarmtest -config scenarios/fast_6untrusted.yaml
 #
 # Tests pure bootstrap-from-scratch collective behavior with ZERO pre-trusted peers:
@@ -16,7 +16,7 @@ untrusted_peers: 6
 untrusted_with_clients: true
 files_per_client: 128
 file_size_bytes: 32768         # 32 KiB x 128 = 4 MiB/client (~5 sealed shards = 25 pieces/peer)
-protocol_prefix: "/bdr-fast-u6/kad/1.0.0"
+protocol_prefix: "/tbr-fast-u6/kad/1.0.0"
 
 erasure_coding:
   data_shards_n: 3             # 3 data + 2 parity = 5 pieces/shard (needs all 5 other untrusted peers)

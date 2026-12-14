@@ -93,13 +93,13 @@ func RunCryptoBench(opts CryptoBenchOptions) ([]CryptoBenchResult, error) {
 		return nil, err
 	}
 
-	key := crypto.Hash([]byte("bdr-client-bench-key-v1"))
+	key := crypto.Hash([]byte("tbr-client-bench-key-v1"))
 	chunkEnc, err := crypto.NewChunkEncryptor(key)
 	if err != nil {
 		return nil, fmt.Errorf("init chunk encryptor: %w", err)
 	}
 
-	fmt.Fprintf(out, "BDR Client Crypto Pipeline Benchmark (zero disk/network I/O)\n")
+	fmt.Fprintf(out, "TBR Client Crypto Pipeline Benchmark (zero disk/network I/O)\n")
 	fmt.Fprintf(out, "CPU: %d logical cores (%s/%s) | Block: %d KiB | Pool: %d blocks (%d MiB) | Pattern: %s | Compress: %t | Duration: %s\n\n",
 		runtime.NumCPU(), runtime.GOOS, runtime.GOARCH,
 		opts.BlockSizeKB, numBlocks, (numBlocks*blockSize)/(1024*1024),
@@ -402,7 +402,7 @@ func generateBenchBlocks(count, blockSize int, pattern string) ([][]byte, error)
 			blocks[i] = make([]byte, blockSize)
 		}
 	case "compressible", "text":
-		phrase := []byte("2026-12-12T00:00:00Z INFO backup.pipeline chunk=000000 status=ok path=/home/user/projects/backups-done-right/internal/client/worker.go bytes=4194304\n")
+		phrase := []byte("2026-12-12T00:00:00Z INFO backup.pipeline chunk=000000 status=ok path=/home/user/projects/troc-backup/internal/client/worker.go bytes=4194304\n")
 		for i := range blocks {
 			b := make([]byte, blockSize)
 			var state uint64 = 0x9e3779b97f4a7c15 ^ uint64(i+1)*0xbf58476d1ce4e5b9

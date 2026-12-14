@@ -10,13 +10,13 @@ import (
 
 const (
 	// ProtocolRPC is the PQ-TLS-wrapped Cap'n Proto control-plane protocol ID.
-	ProtocolRPC protocol.ID = "/bdr/rpc/2.0.0"
+	ProtocolRPC protocol.ID = "/tbr/rpc/2.0.0"
 	// ProtocolStream is the PQ-TLS-wrapped raw binary data-plane protocol ID.
-	ProtocolStream protocol.ID = "/bdr/stream/2.0.0"
+	ProtocolStream protocol.ID = "/tbr/stream/2.0.0"
 
 	// MaxRPCMessageSize caps Cap'n Proto control-plane messages (and TraverseLimit)
 	// at 8 MiB. All bulk data (client uploads/downloads and peer shard pushes/pulls)
-	// runs over /bdr/stream/2.0.0 rather than Cap'n Proto.
+	// runs over /tbr/stream/2.0.0 rather than Cap'n Proto.
 	MaxRPCMessageSize = 8 * 1024 * 1024
 )
 
@@ -29,7 +29,7 @@ func TLSOnlySecurity() libp2p.Option {
 }
 
 // NewServerResourceManager builds a bounded libp2p ResourceManager sized for
-// a BDR server node, replacing rcmgr.InfiniteLimits to mitigate DoS and Sybil
+// a TBR server node, replacing rcmgr.InfiniteLimits to mitigate DoS and Sybil
 // resource exhaustion while preserving headroom for DHT and bulk shard streams.
 func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager, error) {
 	if maxConcurrentStreams <= 0 {
@@ -61,7 +61,7 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 		FDFraction:      1.0 / 64,
 	}
 
-	// Control plane (/bdr/rpc/1.0.0): lightweight persistent RPC streams.
+	// Control plane (/tbr/rpc/1.0.0): lightweight persistent RPC streams.
 	limits.AddProtocolLimit(
 		ProtocolRPC,
 		rcmgr.BaseLimit{
@@ -88,7 +88,7 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 		rcmgr.BaseLimitIncrease{},
 	)
 
-	// Data plane (/bdr/stream/1.0.0): bulk piece transfers, gated by the
+	// Data plane (/tbr/stream/1.0.0): bulk piece transfers, gated by the
 	// server's streamSemaphore with extra headroom for bursts/cleanup.
 	globalDataStreams := max(maxConcurrentStreams*4, 32)
 	peerDataStreams := max(maxConcurrentStreams, 8)
@@ -126,7 +126,7 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 }
 
 // NewClientResourceManager builds a tightly bounded libp2p ResourceManager for
-// a non-listening BDR client that only dials its configured backup server.
+// a non-listening TBR client that only dials its configured backup server.
 func NewClientResourceManager(uploadThreads int) (network.ResourceManager, error) {
 	if uploadThreads <= 0 {
 		uploadThreads = 2

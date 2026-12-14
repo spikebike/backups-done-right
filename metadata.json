@@ -3,7 +3,7 @@
   "description": "A design and planning studio for a peer-to-peer backup system.",
   "requestFramePermissions": [
     {
-      "path": "/home/bill/git/backups-done-right",
+      "path": "/home/bill/git/troc-backup",
       "permissions": ["read", "write"]
     }
   ]

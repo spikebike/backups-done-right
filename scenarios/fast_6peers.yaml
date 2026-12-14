@@ -1,11 +1,11 @@
-# Fast automated BDR swarm scenario (~15-30 seconds total)
+# Fast automated TBR swarm scenario (~15-30 seconds total)
 # Run with: ./swarmtest -config scenarios/fast_6peers.yaml
 name: "fast-4-trusted-plus-2-untrusted"
 trusted_peers: 4
 untrusted_peers: 2
 files_per_client: 128
 file_size_bytes: 32768         # 32 KiB x 128 = 4 MiB/client (~5 sealed shards = 25 pieces/peer)
-protocol_prefix: "/bdr-fast/kad/1.0.0"
+protocol_prefix: "/tbr-fast/kad/1.0.0"
 
 erasure_coding:
   data_shards_n: 3             # 3 data + 2 parity = 5 pieces/shard

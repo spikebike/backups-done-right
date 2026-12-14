@@ -1,4 +1,4 @@
-# Backups Done Right - Example Server Configuration (server.yaml)
+# Troc Backup - Example Server Configuration (server.yaml)
 
 # 24-word recovery phrase for the server's identity (PeerID)
 # Generate one using 'p2p-backup gen-mnemonic'
@@ -44,7 +44,7 @@ storage:
   #   enabled: true
   #   endpoint: "s3.us-west-004.backblazeb2.com"
   #   region: "us-west-004"
-  #   bucket: "my-bdr-bucket"
+  #   bucket: "my-tbr-bucket"
   #   access_key: "YOUR_ACCESS_KEY_ID"
   #   secret_key: "YOUR_SECRET_ACCESS_KEY"
   #   use_ssl: true

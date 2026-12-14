@@ -1,6 +1,6 @@
 # Server Disaster Recovery Guide
 
-This guide explains how to recover a BDR server from scratch after a catastrophic hardware failure (lost OS disk, `server_state.db`, `server.yaml`, `server_blobs/`, `server_spool/`, and `server_queue/`) using **only your 24-word server recovery mnemonic** and the surviving peers in your swarm.
+This guide explains how to recover a TBR server from scratch after a catastrophic hardware failure (lost OS disk, `server_state.db`, `server.yaml`, `server_blobs/`, `server_spool/`, and `server_queue/`) using **only your 24-word server recovery mnemonic** and the surviving peers in your swarm.
 
 ---
 
@@ -16,7 +16,7 @@ For bare-metal server recovery to succeed, three things must be in place before 
 
 ## Step-by-Step Recovery Procedure
 
-### 1. Reinstall or Rebuild BDR on the Replacement Hardware
+### 1. Reinstall or Rebuild TBR on the Replacement Hardware
 
 Install Go `1.27.5+` and build the `server` binary (or copy your prebuilt binary onto the replacement machine):
 
@@ -27,8 +27,8 @@ go build -o server ./cmd/server
 Create a clean working directory for the recovered server:
 
 ```bash
-mkdir -p ~/bdr-server
-cd ~/bdr-server
+mkdir -p ~/tbr-server
+cd ~/tbr-server
 ```
 
 ### 2. Run `server init` with Your Recovery Phrase
@@ -46,7 +46,7 @@ Run `server init` and paste your 24-word recovery phrase when prompted (leaving 
 `server init` derives your original `PeerID`, P-384 key, `ML-DSA-87` key, and `MasterKey`, joins the DHT so surviving peers can discover your replacement machine even on a **new IP address or behind NAT**, and waits for a surviving peer to connect.
 
 When a peer connects, `server init` automatically:
-1. Downloads the newest special mirrored recovery shard over `/bdr/stream/2.0.0`.
+1. Downloads the newest special mirrored recovery shard over `/tbr/stream/2.0.0`.
 2. Unwraps per-peer encryption, verifies the 64-byte keyed BLAKE3 MAC, and decrypts the bundle with your `MasterKey`.
 3. Installs your recovered **`server.yaml`** (mode `0600`) and places **`server.db`** directly at the `storage.sqlite_path` configured inside `server.yaml` (mode `0600`), then exits.
 
@@ -87,7 +87,7 @@ Here is what happens automatically from the moment hardware fails until your ser
 
 ### 2. Passive Rescue & Zero-Knowledge Verification
 - When `server recover` starts, it derives the exact same P-384 `PeerID`, `ML-DSA-87` key, and `MasterKey` from your 24-word mnemonic.
-- As soon as a surviving peer connects over mutual TLS 1.3 + PQ-TLS (`ML-DSA-87` + `SecP384r1MLKEM1024`), your server calls `ListSpecialItems` on that peer, finds the highest-sequence mirrored recovery shard, and downloads it over `/bdr/stream/2.0.0`.
+- As soon as a surviving peer connects over mutual TLS 1.3 + PQ-TLS (`ML-DSA-87` + `SecP384r1MLKEM1024`), your server calls `ListSpecialItems` on that peer, finds the highest-sequence mirrored recovery shard, and downloads it over `/tbr/stream/2.0.0`.
 - Your server unwraps the per-peer XChaCha20 stream encryption layer (using `MasterKey` + the peer's public key + shard metadata — requiring zero local DB state), verifies the 64-byte keyed BLAKE3 MAC, decrypts the XChaCha20-Poly1305 AEAD bundle, and unpacks `server.db`, `server.yaml`, and `peers.json`. A malicious or corrupted peer cannot forge or tamper with the bundle.
 
 ### 3. Startup Reconciliation on an Empty Disk
@@ -97,7 +97,7 @@ Here is what happens automatically from the moment hardware fails until your ser
 
 ### 4. Client Restores Work Immediately (On-Demand Reconstruction)
 - You do **not** have to wait for your local disk to refill before restoring client files.
-- Whenever a client requests a blob whose local shard is missing on disk, the server's `EnsureShardLocal` automatically fetches any $N$ of $N+K$ Reed-Solomon pieces from surviving peers over `/bdr/stream/2.0.0`, unwraps each piece's per-peer encryption, reconstructs the full shard in memory/disk, and serves the requested blobs to the client.
+- Whenever a client requests a blob whose local shard is missing on disk, the server's `EnsureShardLocal` automatically fetches any $N$ of $N+K$ Reed-Solomon pieces from surviving peers over `/tbr/stream/2.0.0`, unwraps each piece's per-peer encryption, reconstructs the full shard in memory/disk, and serves the requested blobs to the client.
 
 ### 5. Automatic Re-Hosting of Peer Pieces (Returning to Full Swarm Parity)
 - As surviving peers reconnect and challenge your reborn server for pieces it previously hosted, your server honestly replies `"not actively tracked"`.

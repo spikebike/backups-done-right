@@ -2,7 +2,7 @@
 
 **Created:** 2026-12-11  
 **Baseline:** Go `1.27.5` (`go.mod` pinned to `1.27.5`), `github.com/libp2p/go-libp2p v0.52.0`, `github.com/libp2p/go-libp2p-kad-dht v0.43.1`  
-**Purpose:** Track cryptographic, post-quantum (PQC), CNSA 2.0, and AI-guided threat recommendations for Backups Done Right (BDR) so each item can be discussed, prioritized, and implemented without anything getting dropped.
+**Purpose:** Track cryptographic, post-quantum (PQC), CNSA 2.0, and AI-guided threat recommendations for Troc Backup (TBR) so each item can be discussed, prioritized, and implemented without anything getting dropped.
 
 ---
 
@@ -19,16 +19,16 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
 
 ---
 
-## 2. Current BDR Cryptographic Audit
+## 2. Current TBR Cryptographic Audit
 
 | Layer | Current Implementation | Files | Assessment |
 | :--- | :--- | :--- | :--- |
 | **Data at Rest (Client → Shards)** | XChaCha20-Poly1305 (256-bit key from `mnemonic` or optional `crypto.shared_key`) + **keyed BLAKE3** convergent nonces (HKDF-derived) | `internal/crypto/crypto.go`, `internal/crypto/identity.go`, `cmd/client/main.go` | **Hardened (1.2 Done).** ~128-bit PQ confidentiality vs. Grover’s algorithm; eliminates unkeyed file-confirmation leakage while allowing opt-in cross-client deduplication via `crypto.shared_key`. |
-| **Transport Key Exchange (In-Transit)** | Outer `libp2p` TLS 1.3 (`X25519MLKEM768` / `P-384`) + **Inner Go 1.27.5 PQ-TLS 1.3 strictly enforcing `SecP384r1MLKEM1024` only** on `/bdr/rpc/2.0.0` & `/bdr/stream/2.0.0` | `internal/p2p/security.go`, `internal/p2p/pqtls.go` | **Hardened (1.1, 2.2, 3.1 Done — Zero Downgrade).** Inner TLS 1.3 rejects P-256, X25519, classical P-384, and ML-KEM-768; requires `SecP384r1MLKEM1024` on every BDR RPC and data stream. |
+| **Transport Key Exchange (In-Transit)** | Outer `libp2p` TLS 1.3 (`X25519MLKEM768` / `P-384`) + **Inner Go 1.27.5 PQ-TLS 1.3 strictly enforcing `SecP384r1MLKEM1024` only** on `/tbr/rpc/2.0.0` & `/tbr/stream/2.0.0` | `internal/p2p/security.go`, `internal/p2p/pqtls.go` | **Hardened (1.1, 2.2, 3.1 Done — Zero Downgrade).** Inner TLS 1.3 rejects P-256, X25519, classical P-384, and ML-KEM-768; requires `SecP384r1MLKEM1024` on every TBR RPC and data stream. |
 | **Ephemeral TLS Certificates** | Outer `go-libp2p@v0.52.0` (`elliptic.P256()`); **Inner PQ-TLS uses deterministic ML-DSA-87 certs** | `internal/p2p/pqtls.go`, upstream `go-libp2p` | **Mitigated (2.2 + 3.1 Done).** Even if an active quantum attacker breaks `go-libp2p`'s outer P-256 ephemeral cert, they cannot MITM or decrypt the inner `ML-DSA-87` + `SecP384r1MLKEM1024` session. |
 | **Long-Term Identities & Recovery Integrity** | **Hybrid ECDSA P-384 (outer PeerID) + ML-DSA-87 (inner PQ-TLS, pinned in config & SQLite)**; **64-byte keyed BLAKE3 MAC** for recovery shards | `internal/crypto/identity.go`, `internal/crypto/libp2p.go`, `internal/p2p/pqtls.go` | **Hardened (1.3, 2.1, 3.1 Done — Zero Downgrade).** Legacy Ed25519 & P-256 keys are strictly rejected; an attacker must break **both** ECDSA P-384 and ML-DSA-87 to impersonate a node. |
 | **Per-Peer Storage Encryption** | Streaming **XChaCha20** per peer (`DerivePeerKey` + deterministic piece nonce) with O(1) challenge seeking & zero-DB rescue | `internal/server/crypto.go`, `outbound_worker.go`, `engine.go`, `rescue.go`, `challenge_worker.go` | **Hardened (2.3 Done).** Exact 256 MB pieces, zero RAM spike; hides client blob boundaries, nonces, and zero-padding from remote peers and decorrelates mirrored shards across peers. |
-| **DoS / Resource Bounds** | Tuned `libp2p` `ResourceManager` (`NewServerResourceManager` / `NewClientResourceManager`); **`MaxRPCMessageSize = 8 MiB`** across all Cap'n Proto control planes; bounded `/bdr/stream/2.0.0` framing (`MaxBatchCount`, `MaxStreamItemSize`) + path traversal guards | `internal/p2p/security.go`, `internal/rpc/stream_io.go`, `internal/client/restorer.go`, `internal/server/peer_client.go` | **Hardened (1.4 & 3.4 Done).** All bulk transfers (client uploads/downloads + peer pushes/pulls) use `/bdr/stream/2.0.0`; Cap'n Proto control plane capped at 8 MiB and fuzz-tested. |
+| **DoS / Resource Bounds** | Tuned `libp2p` `ResourceManager` (`NewServerResourceManager` / `NewClientResourceManager`); **`MaxRPCMessageSize = 8 MiB`** across all Cap'n Proto control planes; bounded `/tbr/stream/2.0.0` framing (`MaxBatchCount`, `MaxStreamItemSize`) + path traversal guards | `internal/p2p/security.go`, `internal/rpc/stream_io.go`, `internal/client/restorer.go`, `internal/server/peer_client.go` | **Hardened (1.4 & 3.4 Done).** All bulk transfers (client uploads/downloads + peer pushes/pulls) use `/tbr/stream/2.0.0`; Cap'n Proto control plane capped at 8 MiB and fuzz-tested. |
 
 ---
 
@@ -40,7 +40,7 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
   * **Where:** `internal/p2p/security.go`, `cmd/server/main.go`, `cmd/client/main.go`, `cmd/dht-scanner/main.go`
   * **Action:** Pass `p2p.TLSOnlySecurity()` (`libp2p.Security(libp2ptls.ID, libp2ptls.New)`) explicitly in all `libp2p.New(...)` calls so TCP connections cannot be downgraded to classical X25519 Noise.
   * **Benefit:** Guarantees Go hybrid post-quantum TLS 1.3 key exchange (`X25519MLKEM768` / `SecP384r1MLKEM1024`) on *all* QUIC and TCP connections.
-  * **Compatibility note:** Verify all BDR nodes (and any public IPFS DHT bootstrap peers, if public DHT stays enabled) speak `/tls/1.0.0` (standard in modern `go-libp2p`).
+  * **Compatibility note:** Verify all TBR nodes (and any public IPFS DHT bootstrap peers, if public DHT stays enabled) speak `/tls/1.0.0` (standard in modern `go-libp2p`).
 
 - [x] **1.2 Switch Convergent Nonces from Unkeyed to Keyed BLAKE3 (+ Optional Shared Dedup Key)**
   * **Where:** `internal/crypto/crypto.go` (`DeriveNonceKey`, `KeyedNonce`, `GenerateSharedKeyHex`, `DeriveSharedKey`, `Encrypt`, `EncryptTo`), `internal/config/config.go`, `cmd/client/main.go`, `docs/CLIENT_CONFIG.md`, `docs/CLIENT_COMMANDS.md`
@@ -54,7 +54,7 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
 
 - [x] **1.4 Replace `rcmgr.InfiniteLimits` with Tuned `libp2p` Resource Limits**
   * **Where:** `internal/p2p/security.go` (`NewServerResourceManager`, `NewClientResourceManager`), `cmd/server/main.go`, `cmd/client/main.go`, `cmd/dht-scanner/main.go`
-  * **Action:** Replaced `rcmgr.InfiniteLimits` with autoscaled server limits (including `SetDefaultServiceLimits` and protocol/per-peer caps for `/bdr/rpc/1.0.0` and `/bdr/stream/1.0.0`) and tightly bounded client limits.
+  * **Action:** Replaced `rcmgr.InfiniteLimits` with autoscaled server limits (including `SetDefaultServiceLimits` and protocol/per-peer caps for `/tbr/rpc/1.0.0` and `/tbr/stream/1.0.0`) and tightly bounded client limits.
   * **Benefit:** Directly mitigates automated/AI-driven connection floods, stream exhaustion, and OOM attacks.
 
 ---
@@ -90,7 +90,7 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
   * **Where:** `internal/crypto/identity.go`, `internal/crypto/libp2p.go`, `internal/p2p/pqtls.go`, `internal/server/db.go`, `internal/server/queries.go`, `internal/server/peer_client.go`, `internal/server/data_stream.go`, `internal/client/capnp_client.go`, `cmd/server/main.go`, `cmd/client/main.go`
   * **Action:**
     1. Deterministically derived an **ML-DSA-87** (FIPS 204) keypair and self-signed X.509 cert from the BIP-39 mnemonic via HKDF-BLAKE3 using Go 1.27.5 stdlib `crypto/mldsa` (zero external dependencies) with a 64-char hex BLAKE3-256 fingerprint (`PQKeyFingerprint`).
-    2. Built an isolated inner Go TLS 1.3 wrapper (`internal/p2p/pqtls.go`) on bumped protocol IDs `/bdr/rpc/2.0.0` and `/bdr/stream/2.0.0` strictly enforcing `MinVersion == MaxVersion == TLS 1.3`, `CurvePreferences == [SecP384r1MLKEM1024]`, and mutual **ML-DSA-87** certificates (rejecting P-256, Ed25519, RSA, ML-DSA-44/65, classical ECDHE, and ML-KEM-768).
+    2. Built an isolated inner Go TLS 1.3 wrapper (`internal/p2p/pqtls.go`) on bumped protocol IDs `/tbr/rpc/2.0.0` and `/tbr/stream/2.0.0` strictly enforcing `MinVersion == MaxVersion == TLS 1.3`, `CurvePreferences == [SecP384r1MLKEM1024]`, and mutual **ML-DSA-87** certificates (rejecting P-256, Ed25519, RSA, ML-DSA-44/65, classical ECDHE, and ML-KEM-768).
     3. Dropped legacy Ed25519 & P-256 identity acceptance in `internal/crypto/libp2p.go` so outer connections strictly require ECDSA P-384 PeerIDs.
     4. Required `expected_server_pq_key` on clients (`client.yaml`), added optional `admin_pq_public_key` (`server.yaml`), and bound `pq_public_key` in SQLite `peers`/`clients` (`VerifyOrBindPQKey`) to prevent post-handshake key substitution.
   * **Migration Path:** All PQ-TLS logic is isolated in `internal/p2p/pqtls.go` with zero `api/schema.capnp` or storage engine changes—easy to remove when `go-libp2p` natively ships `ML-DSA-87` + `SecP384r1MLKEM1024`.
@@ -98,8 +98,8 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
 - [x] **3.2 Private DHT Option, Hourly Swarm Estimation & Subnet Diversity for RS Placement**
   * **Where:** `internal/server/discovery.go`, `internal/server/subnet.go`, `internal/server/outbound_worker.go`, `internal/config/config.go`, `cmd/server/main.go`, `cmd/bootstrap/main.go`, `docs/SERVER_CONFIG.md`
   * **Action:**
-    1. Raised `FindPeers` limit to `1000`, deduplicated unique PeerIDs, and added an always-on **hourly BDR swarm population estimate log** (so operators can track growth toward the ~300–500 peer private-DHT cutover threshold).
-    2. Added optional `discovery.protocol_prefix` (defaults to empty = public IPFS DHT; when set, e.g., `"/bdr/kad/1.0.0"`, runs an isolated private Kademlia DHT using `bootstrap_peers`).
+    1. Raised `FindPeers` limit to `1000`, deduplicated unique PeerIDs, and added an always-on **hourly TBR swarm population estimate log** (so operators can track growth toward the ~300–500 peer private-DHT cutover threshold).
+    2. Added optional `discovery.protocol_prefix` (defaults to empty = public IPFS DHT; when set, e.g., `"/tbr/kad/1.0.0"`, runs an isolated private Kademlia DHT using `bootstrap_peers`).
     3. Added `cmd/bootstrap/main.go`, a minimal dedicated DHT bootstrap server (`ModeServer`, IPv4+IPv6 TCP/QUIC, TLS-only, bounded `rcmgr`, optional Circuit Relay v2 for DCUtR hole punching, DNS multiaddr examples).
     4. Added `/24` IPv4 & `/48` IPv6 subnet diversity in `OutboundWorker` (`internal/server/subnet.go`): automatically exempts loopback & private LAN/Docker IPs, uses soft preference by default (never blocks small/lab test clusters), and supports opt-in `network.require_subnet_diversity: true` for strict production Sybil defense.
 
@@ -110,13 +110,13 @@ Recent industry shifts—Chrome distrusting ECDSA P-256 CAs (effective March 202
     2. Added a **5-tier graduated trust ramp** (`trust_tier` 0→4: 1 GiB → 4 GiB → 16 GiB → 64 GiB → Full over 14 days and 150 consecutive challenge passes) enforced in `OutboundWorker` for DHT-adopted peers while keeping manually configured peers unrestricted. Cryptographic mismatches immediately demote to Tier 0 and quarantine after 3 failures; unavailability resets streaks and steps down a tier.
     3. Switched `ChallengeWorker` from a fixed 1-minute ticker to a crypto-jittered 30s–90s timer and replaced `math/rand` challenge offsets with `crypto/rand`.
 
-- [x] **3.4 Unified `/bdr/stream/2.0.0` Bulk Transport, 8 MiB Cap'n Proto Cap, Path Traversal Guards & Native Fuzz Testing**
+- [x] **3.4 Unified `/tbr/stream/2.0.0` Bulk Transport, 8 MiB Cap'n Proto Cap, Path Traversal Guards & Native Fuzz Testing**
   * **Where:** `internal/p2p/security.go`, `internal/rpc/stream_io.go`, `internal/rpc/stream_io_fuzz_test.go`, `internal/server/data_stream.go`, `internal/server/peer_client.go`, `internal/server/stream_download_test.go`, `internal/client/capnp_client.go`, `internal/client/restorer.go`, `internal/client/restorer_test.go`, `cmd/server/main.go`
   * **Action:**
-    1. Migrated client `DownloadItems` restores onto the raw binary PQ-TLS `/bdr/stream/2.0.0` transport (`OpCodePull` + `FlagTypeClientBlob`, authorized via `authorizeClientRead` without blocking full-quota clients), unifying 100% of bulk transfers (client uploads/downloads and peer pushes/pulls) onto `/bdr/stream/2.0.0`.
+    1. Migrated client `DownloadItems` restores onto the raw binary PQ-TLS `/tbr/stream/2.0.0` transport (`OpCodePull` + `FlagTypeClientBlob`, authorized via `authorizeClientRead` without blocking full-quota clients), unifying 100% of bulk transfers (client uploads/downloads and peer pushes/pulls) onto `/tbr/stream/2.0.0`.
     2. Reduced Cap'n Proto `MaxMessageSize` and `TraverseLimit` from `512 MB` down to **`8 MiB`** (`p2p.MaxRPCMessageSize`) across `cmd/server`, `internal/server/peer_client.go`, and `internal/client/capnp_client.go`.
     3. Hardened `internal/rpc/stream_io.go` against malicious batch counts (`MaxBatchCount = 10000`) and `uint64->int64` item size overflows (`MaxStreamItemSize = 512 MiB`), and added `ResolveRestorePath` in `internal/client/restorer.go` to strictly block `..` / backslash / NUL-byte path traversal escapes.
-    4. Added Go native fuzz tests (`FuzzStreamBatchReceive`, `FuzzCapnpDecoderBounded`, `FuzzResolveRestorePath`) and live E2E verification (`TestClientStreamDownloadAndOversizedCapnpRejection`) proving 10 MiB restores succeed over `/bdr/stream/2.0.0` while >8 MiB Cap'n Proto frames and untrusted pulls are rejected.
+    4. Added Go native fuzz tests (`FuzzStreamBatchReceive`, `FuzzCapnpDecoderBounded`, `FuzzResolveRestorePath`) and live E2E verification (`TestClientStreamDownloadAndOversizedCapnpRejection`) proving 10 MiB restores succeed over `/tbr/stream/2.0.0` while >8 MiB Cap'n Proto frames and untrusted pulls are rejected.
 
 ---
 
@@ -133,7 +133,7 @@ Use this section to capture decisions as we discuss each item:
 | 2.1 Crypto-agile identities / P-384 | **Done** (deterministic FIPS 186-5 P-384 default + `identity_key_type` legacy `"ed25519"` opt-in + Peerstore/protobuf key agility; P-384↔P-384 & P-384↔Ed25519 E2E verified) | Tier 2 |
 | 2.2 Custom TLS transport vs. upstream `go-libp2p` | **Done (Option B)** — Pinned `go 1.27.5`, upgraded `go-libp2p` → `v0.52.0`, `kad-dht` → `v0.43.1`, `quic-go` → `v0.64.1`; added PQ hybrid TLS 1.3 + QUIC P-384 verification tests; tracking upstream for P-384 ephemeral cert | Tier 2 |
 | 2.3 Per-peer piece obfuscation (`DerivePeerKey`) | **Done** (zero-overhead streaming XChaCha20 per peer + O(1) challenge sampling + zero-DB rescue unwrap; E2E verified over live TLS 1.3 libp2p) | Tier 2 |
-| 3.1 Hybrid ML-DSA-87 + P-384 PQ-TLS auth | **Done** (`internal/p2p/pqtls.go` strict `ML-DSA-87` + `SecP384r1MLKEM1024`-only inner TLS 1.3 on `/bdr/*/2.0.0`, Ed25519/P-256 dropped, DB + config PQ pinning; downgrade tests verified) | Tier 3 |
+| 3.1 Hybrid ML-DSA-87 + P-384 PQ-TLS auth | **Done** (`internal/p2p/pqtls.go` strict `ML-DSA-87` + `SecP384r1MLKEM1024`-only inner TLS 1.3 on `/tbr/*/2.0.0`, Ed25519/P-256 dropped, DB + config PQ pinning; downgrade tests verified) | Tier 3 |
 | 3.2 Private DHT + subnet placement diversity | **Done** (hourly swarm-size log w/ limit 1000, opt-in `discovery.protocol_prefix`, `cmd/bootstrap` VPS binary, soft-by-default `/24`+`/48` subnet diversity w/ LAN exemption + `require_subnet_diversity`) | Tier 3 |
 | 3.3 Unpredictable adoption & graduated trust | **Done** (3-stage crypto-randomized adoption w/ surprise 32-byte checks, 5-tier 14-day DHT trust quota ramp w/ demotion & quarantine, jittered `ChallengeWorker` + `crypto/rand` offsets) | Tier 3 |
-| 3.4 Fuzzing, `/bdr/stream/2.0.0` downloads & 8 MiB Cap'n Proto cap | **Done** (client `DownloadItems` migrated to `/bdr/stream/2.0.0`, Cap'n Proto `MaxMessageSize`/`TraverseLimit` reduced 512 MB → 8 MiB, `stream_io.go` overflow/count bounds, `ResolveRestorePath` traversal guard, 3 native Go fuzzers verified) | Tier 3 |
+| 3.4 Fuzzing, `/tbr/stream/2.0.0` downloads & 8 MiB Cap'n Proto cap | **Done** (client `DownloadItems` migrated to `/tbr/stream/2.0.0`, Cap'n Proto `MaxMessageSize`/`TraverseLimit` reduced 512 MB → 8 MiB, `stream_io.go` overflow/count bounds, `ResolveRestorePath` traversal guard, 3 native Go fuzzers verified) | Tier 3 |

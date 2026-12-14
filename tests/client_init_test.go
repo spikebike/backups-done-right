@@ -33,8 +33,8 @@ func TestClientInitPendingTrustedDHTAndAutoRecovery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1. Start a private DHT bootstrap node + a real BDR server on loopback TCP.
-	const dhtPrefix = "/bdr-init-test/kad/1.0.0"
+	// 1. Start a private DHT bootstrap node + a real TBR server on loopback TCP.
+	const dhtPrefix = "/tbr-init-test/kad/1.0.0"
 
 	mBoot, _ := crypto.GenerateMnemonic()
 	idBoot, _ := crypto.DeriveIdentity(mBoot, true)

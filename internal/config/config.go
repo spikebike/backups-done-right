@@ -123,7 +123,7 @@ type ServerConfig struct {
 
 	Discovery struct {
 		Enabled        bool     `yaml:"enabled"`
-		ProtocolPrefix string   `yaml:"protocol_prefix"` // Optional private DHT prefix (e.g. "/bdr/kad/1.0.0"); empty uses the public IPFS DHT
+		ProtocolPrefix string   `yaml:"protocol_prefix"` // Optional private DHT prefix (e.g. "/tbr/kad/1.0.0"); empty uses the public IPFS DHT
 		BootstrapPeers []string `yaml:"bootstrap_peers"`
 	} `yaml:"discovery"`
 

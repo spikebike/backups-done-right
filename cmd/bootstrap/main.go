@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	peerSnapshotKey     = "/bdr-bootstrap/peers"
+	peerSnapshotKey     = "/tbr-bootstrap/peers"
 	maxSavedPeers       = 256
 	persistenceInterval = time.Hour
 )
@@ -168,9 +168,9 @@ func parseBootstrapAddrs(rawList string, selfID peer.ID) []peer.AddrInfo {
 
 func main() {
 	keygen := flag.Bool("keygen", false, "Generate a new 24-word mnemonic and print the bootstrap PeerID")
-	mnemonicFlag := flag.String("mnemonic", "", "24-word recovery mnemonic (or set BDR_BOOTSTRAP_MNEMONIC env var)")
+	mnemonicFlag := flag.String("mnemonic", "", "24-word recovery mnemonic (or set TBR_BOOTSTRAP_MNEMONIC env var)")
 	port := flag.String("port", "4001", "TCP/UDP port to listen on (IPv4 and IPv6)")
-	protocolPrefix := flag.String("protocol-prefix", "/bdr/kad/1.0.0", "Private Kademlia DHT protocol prefix")
+	protocolPrefix := flag.String("protocol-prefix", "/tbr/kad/1.0.0", "Private Kademlia DHT protocol prefix")
 	stateDB := flag.String("state-db", "bootstrap_state.db", "SQLite path to persist Kademlia routing table & provider records across restarts (empty to disable)")
 	enableRelay := flag.Bool("relay", true, "Enable AutoNAT + signaling-only Circuit Relay v2 NAT introductions (128 KiB / 2 min limit) for DCUtR hole punching")
 	bootstrapAddrs := flag.String("bootstrap", "", "Optional comma-separated multiaddrs of sibling bootstrap nodes")
@@ -191,7 +191,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to derive PeerID: %v", err)
 		}
-		fmt.Println("=== NEW BDR BOOTSTRAP IDENTITY GENERATED ===")
+		fmt.Println("=== NEW TBR BOOTSTRAP IDENTITY GENERATED ===")
 		fmt.Printf("Mnemonic: %s\n\n", m)
 		fmt.Printf("Peer ID: %s\n", pid.String())
 		fmt.Printf("Example DNS multiaddr (IPv4 QUIC): /dns4/boot1.example.org/udp/%s/quic-v1/p2p/%s\n", *port, pid.String())
@@ -202,10 +202,10 @@ func main() {
 
 	mnemonic := strings.TrimSpace(*mnemonicFlag)
 	if mnemonic == "" {
-		mnemonic = strings.TrimSpace(os.Getenv("BDR_BOOTSTRAP_MNEMONIC"))
+		mnemonic = strings.TrimSpace(os.Getenv("TBR_BOOTSTRAP_MNEMONIC"))
 	}
 	if mnemonic == "" {
-		log.Fatal("Mnemonic is required: pass -mnemonic or set BDR_BOOTSTRAP_MNEMONIC (run with -keygen to generate one)")
+		log.Fatal("Mnemonic is required: pass -mnemonic or set TBR_BOOTSTRAP_MNEMONIC (run with -keygen to generate one)")
 	}
 
 	id, err := crypto.DeriveIdentity(mnemonic, true)
@@ -382,7 +382,7 @@ func main() {
 		wg.Wait()
 	}
 
-	log.Printf("BDR Bootstrap Node started (protocol_prefix=%q, nat_intro_relay=%t, verbose=%t)", *protocolPrefix, *enableRelay, *verbose)
+	log.Printf("TBR Bootstrap Node started (protocol_prefix=%q, nat_intro_relay=%t, verbose=%t)", *protocolPrefix, *enableRelay, *verbose)
 	log.Printf("Peer ID: %s", h.ID().String())
 	for _, addr := range h.Addrs() {
 		log.Printf("  - %s/p2p/%s", addr.String(), h.ID().String())
@@ -409,7 +409,7 @@ func main() {
 				log.Printf("Bootstrap Stats: connected_peers=%d routing_table=%d saved_peers=%d", connected, rtSize, savedCount)
 			}
 		case sig := <-sigCh:
-			log.Printf("Received %v, flushing DHT peer table and shutting down BDR bootstrap node...", sig)
+			log.Printf("Received %v, flushing DHT peer table and shutting down TBR bootstrap node...", sig)
 			if savedCount, err := savePeerSnapshot(ctx, dhtDS, h, kademliaDHT); err != nil {
 				log.Printf("Warning: failed to save peer snapshot on shutdown: %v", err)
 			} else if savedCount > 0 {

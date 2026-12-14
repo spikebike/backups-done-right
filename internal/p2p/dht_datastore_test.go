@@ -98,7 +98,7 @@ func TestDHTRoutingTablePersistsAcrossRestart(t *testing.T) {
 	defer cancel()
 
 	dbPath := filepath.Join(t.TempDir(), "rt_persist.db")
-	const testPrefix = protocol.ID("/bdr/kad/test-persist/1.0.0")
+	const testPrefix = protocol.ID("/tbr/kad/test-persist/1.0.0")
 	// go-libp2p-kad-dht saves routing table snapshots once RT size >= minRTRefreshThreshold (10).
 	const numPeers = 10
 

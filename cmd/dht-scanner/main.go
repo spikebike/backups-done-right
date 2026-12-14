@@ -15,7 +15,7 @@ import (
 	"p2p-backup/internal/p2p"
 )
 
-const DiscoveryServiceTag = "bdr-v1.0"
+const DiscoveryServiceTag = "tbr-v1.0"
 
 func main() {
 	bootstrapFlag := flag.String("bootstrap", "", "Optional multiaddr of a peer to bootstrap from")

@@ -12,7 +12,7 @@ The server uses a highly optimized, dual-plane architecture for distributing and
         │                                               │
         │               (Raw libp2p QUIC)               │
         └───────────────────────────────────────────────┘
-                     /bdr/stream/1.0.0 (Data Plane)
+                     /tbr/stream/1.0.0 (Data Plane)
 ```
 
 ### 1. The Control Plane (Cap'n Proto)
@@ -25,7 +25,7 @@ To keep multiplexed connections highly responsive, all negotiation happens "out 
 
 ### 2. The Data Plane (Raw Stream)
 
-Once the Control Plane negotiation is complete, the actual bulk transfer shifts to a dedicated raw byte stream over libp2p (`/bdr/stream/1.0.0`). This completely bypasses the Cap'n Proto deserializer.
+Once the Control Plane negotiation is complete, the actual bulk transfer shifts to a dedicated raw byte stream over libp2p (`/tbr/stream/1.0.0`). This completely bypasses the Cap'n Proto deserializer.
 
 1. **Protocol Framing**: The sender initiates a stream and writes a simple binary header structure:
    - **Batch Header** (8 bytes): Contains the `Count` of items in the batch (4 bytes) and `Reserved` padding (4 bytes).
@@ -37,7 +37,7 @@ Once the Control Plane negotiation is complete, the actual bulk transfer shifts 
 
 ## Unified Push/Pull Mechanism
 
-The `/bdr/stream/1.0.0` protocol handles both uploading (Push) and downloading (Pull):
+The `/tbr/stream/1.0.0` protocol handles both uploading (Push) and downloading (Pull):
 
 - **Push (`OpCodePush`, 0x01)**: Sender provides the data payload immediately following the header. Used for standard outbound piece distribution.
 - **Pull (`OpCodePull`, 0x02)**: Sender provides an empty payload in the request. The receiver locates the requested piece locally, and replies by acting as the sender of a Push batch on the exact same stream, sending the data back. Used by the `RepairWorker` and `GCWorker` to recover missing pieces.

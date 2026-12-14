@@ -84,7 +84,7 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 
 	// If we connected over a limited Circuit Relay v2 NAT introduction, wait
 	// briefly for DCUtR hole punching (or reverse direct dial) to establish a
-	// direct P2P connection before opening BDR RPC/data streams.
+	// direct P2P connection before opening TBR RPC/data streams.
 	p2p.WaitForDirectConnection(ctx, e.Host, peerID, 5*time.Second)
 
 	stream, err := e.Host.NewStream(ctx, peerID, p2p.ProtocolRPC)
@@ -107,7 +107,7 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 	throttledStream := e.NewThrottledStream(ctx, pqConn)
 
 	decoder := capnp.NewDecoder(throttledStream)
-	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /bdr/stream/2.0.0)
+	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /tbr/stream/2.0.0)
 	encoder := capnp.NewEncoder(throttledStream)
 
 	codec := &customCodec{

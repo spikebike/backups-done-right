@@ -35,7 +35,7 @@ import (
 var ErrClientPendingApproval = errors.New("client registered as pending admin approval")
 
 // ServerProbeResult holds the verified cryptographic identity and dial address
-// discovered from a BDR server during `client init`.
+// discovered from a TBR server during `client init`.
 type ServerProbeResult struct {
 	PeerID           peer.ID
 	DialAddress      string // Value to write into client.yaml server.address
@@ -130,7 +130,7 @@ func ProbeServerIdentity(
 		return nil, fmt.Errorf("server did not present a valid ECDSA P-384 identity: %w", err)
 	}
 
-	// Open a PQ-TLS wrapped /bdr/rpc/2.0.0 stream to verify ML-DSA-87 + SecP384r1MLKEM1024
+	// Open a PQ-TLS wrapped /tbr/rpc/2.0.0 stream to verify ML-DSA-87 + SecP384r1MLKEM1024
 	// and retrieve the server's PQ key fingerprint (also triggers AuthorizeClient on the server).
 	s, err := p2pHost.NewStream(ctx, addrInfo.ID, p2p.ProtocolRPC)
 	if err != nil {
@@ -796,7 +796,7 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	newCfg.Storage.SQLitePath = opts.DBPath
 
 	// Probe server authorization & auto-recover special metadata bundle if present.
-	tmpDir, err := os.MkdirTemp("", "bdr-init-recover-*")
+	tmpDir, err := os.MkdirTemp("", "tbr-init-recover-*")
 	if err != nil {
 		return nil, err
 	}

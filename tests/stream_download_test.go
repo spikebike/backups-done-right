@@ -140,7 +140,7 @@ func TestClientStreamDownloadAndOversizedCapnpRejection(t *testing.T) {
 	}
 	defer rpcClient.Close()
 
-	smallBlob := []byte("hello streamed restore over /bdr/stream/2.0.0!")
+	smallBlob := []byte("hello streamed restore over /tbr/stream/2.0.0!")
 	bigBlob := make([]byte, 10*1024*1024) // 10 MiB > 8 MiB Cap'n Proto MaxMessageSize!
 	for i := range bigBlob {
 		bigBlob[i] = byte((i*17 + 3) & 0xff)
@@ -171,10 +171,10 @@ func TestClientStreamDownloadAndOversizedCapnpRejection(t *testing.T) {
 		t.Fatalf("UploadItemsStreamed: %v", err)
 	}
 
-	// 3. Download both blobs + 1 missing hash over /bdr/stream/2.0.0!
+	// 3. Download both blobs + 1 missing hash over /tbr/stream/2.0.0!
 	found, missing, err := rpcClient.DownloadItems(ctx, []string{smallHex, missingHex, bigHex})
 	if err != nil {
-		t.Fatalf("DownloadItems over /bdr/stream/2.0.0 failed: %v", err)
+		t.Fatalf("DownloadItems over /tbr/stream/2.0.0 failed: %v", err)
 	}
 	if len(missing) != 1 || missing[0] != missingHex {
 		t.Fatalf("expected missing=[%s], got %v", missingHex, missing)
@@ -193,7 +193,7 @@ func TestClientStreamDownloadAndOversizedCapnpRejection(t *testing.T) {
 		t.Fatalf("10 MiB bigBlob content mismatch")
 	}
 
-	// 4. Verify an untrusted client is rejected when attempting a client pull on /bdr/stream/2.0.0.
+	// 4. Verify an untrusted client is rejected when attempting a client pull on /tbr/stream/2.0.0.
 	badRM, _ := p2p.NewClientResourceManager(2)
 	badHost, err := libp2p.New(
 		libp2p.NoListenAddrs,
@@ -213,7 +213,7 @@ func TestClientStreamDownloadAndOversizedCapnpRejection(t *testing.T) {
 	defer badClient.Close()
 
 	if _, _, err := badClient.DownloadItems(ctx, []string{smallHex}); err == nil {
-		t.Fatalf("expected untrusted client DownloadItems over /bdr/stream/2.0.0 to be rejected")
+		t.Fatalf("expected untrusted client DownloadItems over /tbr/stream/2.0.0 to be rejected")
 	}
 
 	// 5. Verify Cap'n Proto decoder strictly rejects messages exceeding 8 MiB (p2p.MaxRPCMessageSize).

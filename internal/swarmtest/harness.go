@@ -47,7 +47,7 @@ func (c *boundedCodec) Decode() (*capnp.Message, error) {
 }
 func (c *boundedCodec) Close() error { return c.closer() }
 
-// PeerNode represents one live BDR server + optional paired BDR client in the swarm.
+// PeerNode represents one live TBR server + optional paired TBR client in the swarm.
 type PeerNode struct {
 	Name           string
 	Role           string // "trusted" or "untrusted"
@@ -69,7 +69,7 @@ type PeerNode struct {
 
 func (n *PeerNode) IsAlive() bool { return n.alive.Load() }
 
-// Cluster manages 1 private DHT bootstrap node + N live BDR server/client pairs.
+// Cluster manages 1 private DHT bootstrap node + N live TBR server/client pairs.
 type Cluster struct {
 	Cfg           *ScenarioConfig
 	BaseDir       string
@@ -182,8 +182,8 @@ func (c *Cluster) KillNode(n *PeerNode) {
 	}
 }
 
-// AddPeerNode launches a real BDR server node (and paired client identity when withClient=true),
-// attaches PQ-TLS /bdr/rpc/2.0.0 and /bdr/stream/2.0.0 handlers, and starts all background workers.
+// AddPeerNode launches a real TBR server node (and paired client identity when withClient=true),
+// attaches PQ-TLS /tbr/rpc/2.0.0 and /tbr/stream/2.0.0 handlers, and starts all background workers.
 func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, withClient bool) (*PeerNode, error) {
 	nodeDir := filepath.Join(c.BaseDir, name)
 	for _, sub := range []string{"blobs", "spool", "queue", "client_src"} {
@@ -272,7 +272,7 @@ func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, with
 	peerHandler := server.NewRPCHandler(engine, idSrv.PubKeyHex)
 	engine.LocalPeerNode = rpc.PeerNode(capnp.NewClient(peerHandler.NewServer()))
 
-	// Register PQ-TLS /bdr/rpc/2.0.0 and /bdr/stream/2.0.0 handlers (identical to cmd/server/main.go).
+	// Register PQ-TLS /tbr/rpc/2.0.0 and /tbr/stream/2.0.0 handlers (identical to cmd/server/main.go).
 	h.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
 		defer s.Close()
 		pubKeyHex, err := crypto.PubKeyHexForStream(h, s)
@@ -402,7 +402,7 @@ func (c *Cluster) ConnectMutuallyTrusted(ctx context.Context, peers []*PeerNode)
 
 // GenerateAndBackupFiles creates fileCount unique random files of fileSizeBytes
 // for node's paired client and backs them all up through the real client pipeline
-// (Crawler -> CryptoPool -> Uploader -> PQ-TLS /bdr/stream/2.0.0 -> Server Engine).
+// (Crawler -> CryptoPool -> Uploader -> PQ-TLS /tbr/stream/2.0.0 -> Server Engine).
 func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fileCount, fileSizeBytes int) error {
 	if node.ClientHost == nil || node.ClientIdentity == nil {
 		return fmt.Errorf("node %s has no paired client", node.Name)
@@ -422,7 +422,7 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 		node.OriginalFiles[relName] = buf
 	}
 
-	// 2. Run the real BDR client backup pipeline over PQ-TLS libp2p
+	// 2. Run the real TBR client backup pipeline over PQ-TLS libp2p
 	database, err := clientdb.InitClientDB(node.ClientDBPath)
 	if err != nil {
 		return fmt.Errorf("init client DB for %s: %w", node.Name, err)
@@ -497,7 +497,7 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 }
 
 // VerifyRestoreAllFiles restores every file backed up by node's paired client
-// into a fresh directory over PQ-TLS /bdr/stream/2.0.0 (forcing RS reconstruction
+// into a fresh directory over PQ-TLS /tbr/stream/2.0.0 (forcing RS reconstruction
 // from remote peers whenever local shard copies were purged) and compares every
 // single file byte-for-byte against OriginalFiles.
 func (c *Cluster) VerifyRestoreAllFiles(ctx context.Context, node *PeerNode) error {
@@ -557,7 +557,7 @@ func (c *Cluster) VerifyRestoreAllFiles(ctx context.Context, node *PeerNode) err
 //            and byte-verify EVERY file on every surviving client via RS recovery.
 func (c *Cluster) RunScenario(ctx context.Context) error {
 	cfg := c.Cfg
-	fmt.Fprintf(c.out, "Starting BDR Swarm Scenario %q\n", cfg.Name)
+	fmt.Fprintf(c.out, "Starting TBR Swarm Scenario %q\n", cfg.Name)
 	fmt.Fprintf(c.out, "  Bootstrap: %s (prefix=%s)\n", c.BootstrapAddr, cfg.ProtocolPrefix)
 	untrustedDesc := fmt.Sprintf("%d untrusted peers", cfg.UntrustedPeers)
 	if cfg.UntrustedWithClients && cfg.UntrustedPeers > 0 {

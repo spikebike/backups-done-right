@@ -447,7 +447,7 @@ func main() {
 			log.Printf("Public Key: %s", pubKeyHex)
 		}
 
-		// Bound Cap'n Proto control-plane messages to 8 MiB (bulk transfers use /bdr/stream/2.0.0)
+		// Bound Cap'n Proto control-plane messages to 8 MiB (bulk transfers use /tbr/stream/2.0.0)
 		decoder := capnp.NewDecoder(throttledStream)
 		decoder.MaxMessageSize = p2p.MaxRPCMessageSize
 		encoder := capnp.NewEncoder(throttledStream)
@@ -510,7 +510,7 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 	listenFlag := fs.String("listen", "0.0.0.0:8080", "Listen address (host:port)")
 	mnemFlag := fs.String("mnemonic", "", "24-word server recovery phrase (omit to prompt; leave blank to create a new server)")
 	bootFlag := fs.String("bootstrap", "", "Comma-separated DHT bootstrap multiaddrs (optional)")
-	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /bdr)")
+	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /tbr)")
 	peerFlag := fs.String("peer", "", "Optional comma-separated surviving peer multiaddrs to dial immediately during recovery")
 	noDHTFlag := fs.Bool("no-dht", false, "Disable DHT join during recovery")
 	freshFlag := fs.Bool("fresh", false, "Write a fresh server.yaml even when an existing mnemonic is provided (skip peer recovery)")
@@ -631,7 +631,7 @@ func runServerRecover(subArgs []string, defaultConfigPath string, topVerbose boo
 	cfgFlag := fs.String("config", defaultConfigPath, "Target server.yaml path when -in-place is set")
 	inPlaceFlag := fs.Bool("in-place", false, "Install recovered server.yaml and server.db directly into their configured paths")
 	bootFlag := fs.String("bootstrap", "", "Comma-separated DHT bootstrap multiaddrs (optional)")
-	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /bdr)")
+	prefixFlag := fs.String("protocol-prefix", "", "Optional private DHT protocol prefix (e.g. /tbr)")
 	peerFlag := fs.String("peer", "", "Optional comma-separated surviving peer multiaddrs to dial immediately")
 	noDHTFlag := fs.Bool("no-dht", false, "Disable DHT join during recovery")
 	verboseFlag := fs.Bool("v", topVerbose, "Enable verbose logging")

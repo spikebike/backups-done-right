@@ -1,15 +1,15 @@
 # Client Disaster Recovery Guide
 
-This guide explains how to recover your files onto a brand-new machine (for example, after losing a laptop or hard drive) using **only your 24-word client recovery phrase**, the `client` binary, and your BDR server's address or `PeerID`.
+This guide explains how to recover your files onto a brand-new machine (for example, after losing a laptop or hard drive) using **only your 24-word client recovery phrase**, the `client` binary, and your TBR server's address or `PeerID`.
 
 ---
 
 ## Prerequisites (Before a Disaster Happens)
 
-Because BDR enforces a strict zero-knowledge boundary, your server **never** sees your filenames, directory structure, file contents, or encryption keys. To recover after losing a client machine, you need:
+Because TBR enforces a strict zero-knowledge boundary, your server **never** sees your filenames, directory structure, file contents, or encryption keys. To recover after losing a client machine, you need:
 
 1. **Your 24-word Group recovery phrase and original host name** (for example, `my-laptop` or `web-01`) stored safely offline (paper, password manager, etc.). Together they deterministically derive that host's identity (`PeerID` + `ML-DSA-87` key), private `backup.db` `MasterKey`, and group `crypto.shared_key`. Without them, recovery is cryptographically impossible. *(Legacy `-standalone` clients initialized without a host name only need their 24-word mnemonic with `-standalone`.)*
-2. **Your BDR server's address or `PeerID`** (for example, `backup.example.com:8080`, `192.168.1.10:8080`, a libp2p multiaddr, or a bare libp2p `PeerID` resolvable via the DHT).
+2. **Your TBR server's address or `PeerID`** (for example, `backup.example.com:8080`, `192.168.1.10:8080`, a libp2p multiaddr, or a bare libp2p `PeerID` resolvable via the DHT).
 3. **At least one completed backup** — at the end of every backup, the client automatically checkpoints `backup.db`, bundles it with `client.yaml` (including any `crypto.shared_key`), encrypts and MAC-signs the bundle with your `MasterKey`, and uploads it to the server as a special recovery blob.
 
 ---
@@ -27,8 +27,8 @@ go build -o client ./cmd/client
 Create a working directory for the recovered client state:
 
 ```bash
-mkdir -p ~/bdr-client
-cd ~/bdr-client
+mkdir -p ~/tbr-client
+cd ~/tbr-client
 ```
 
 ### 2. Run `client init` and Enter Your Recovery Phrase
@@ -123,12 +123,12 @@ Here is what happens step by step when you run `client init` with an existing re
 
 ### 3. Zero-Knowledge Manifest Recovery (`backup.db` + `client.yaml`)
 - Because the server has zero knowledge of which special blob belongs to which client or which filenames exist, `client init` calls `ListSpecialItems` on the server (requiring an already-authorized client key) and scans special blobs newest-first.
-- For each candidate blob downloaded over PQ-TLS `/bdr/stream/2.0.0`, the client checks the **64-byte keyed BLAKE3 MAC** using your `MasterKey`. Blobs belonging to other clients (or corrupted/tampered blobs) fail the MAC check immediately and are skipped.
+- For each candidate blob downloaded over PQ-TLS `/tbr/stream/2.0.0`, the client checks the **64-byte keyed BLAKE3 MAC** using your `MasterKey`. Blobs belonging to other clients (or corrupted/tampered blobs) fail the MAC check immediately and are skipped.
 - On the first valid MAC match, the client decrypts the XChaCha20-Poly1305 ciphertext, decompresses the `tar.zst` archive safely (using `filepath.Base` to prevent path traversal), extracts **`backup.db`**, and merges non-connection settings (like `crypto.shared_key` and `backup_directories`) from the recovered `client.yaml`.
 
 ### 4. On-Demand File Restoration & Decryption
 - When you run `client restore`, the client queries your recovered `backup.db` for the ordered list of encrypted chunk hashes (`file_blobs`) for each requested file at the chosen backup ID.
-- It pulls those encrypted blobs in batches from the server over PQ-TLS `/bdr/stream/2.0.0`.
+- It pulls those encrypted blobs in batches from the server over PQ-TLS `/tbr/stream/2.0.0`.
 - If the server purged its local shard copy (`keep_local_copy: false`) or recently recovered from its own hardware failure, the server transparently reconstructs the shard from $N$ of $N+K$ Reed-Solomon pieces held by remote peers before streaming the blobs back to you.
 - The client verifies every downloaded chunk's BLAKE3 hash, decrypts each chunk locally with your `dataKey` (`MasterKey` or recovered `crypto.shared_key`), decompresses with Zstandard, reassembles the file strictly confined inside your destination directory (`ResolveRestorePath`), and restores original permissions and modification times.
 

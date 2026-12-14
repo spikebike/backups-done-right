@@ -273,7 +273,7 @@ func (s *sqlNullString) Scan(v any) error {
 
 // runBareMetalRecovery mimics `server -recover`: starts a bare libp2p node with
 // ONLY the 24-word mnemonic, joins the private DHT to advertise its new address,
-// and waits passively for any surviving peer to connect on /bdr/rpc/2.0.0 and
+// and waits passively for any surviving peer to connect on /tbr/rpc/2.0.0 and
 // provide the mirrored recovery shard via AttemptRescue.
 func (c *Cluster) runBareMetalRecovery(parentCtx context.Context, mnemonic, destDir string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)

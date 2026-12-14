@@ -133,7 +133,7 @@ func TestBitFlipCorruptedPeersRSRestoreAndQuarantine(t *testing.T) {
 		UntrustedPeers: 0,
 		FilesPerClient: 48,
 		FileSizeBytes:  48 * 1024, // 48 x 48 KiB = 2.25 MiB -> ~3-4 sealed shards at 768 KiB/shard
-		ProtocolPrefix: "/bdr-bitrot-test/kad/1.0.0",
+		ProtocolPrefix: "/tbr-bitrot-test/kad/1.0.0",
 	}
 	cfg.ErasureCoding.DataShardsN = 3
 	cfg.ErasureCoding.ParityShardsK = 2

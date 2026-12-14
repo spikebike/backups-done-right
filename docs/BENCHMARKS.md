@@ -1,6 +1,6 @@
 # Client Crypto Pipeline Benchmarks
 
-BDR includes a built-in zero-I/O benchmark (`client bench`) that exercises the exact `CryptoPool` pipeline (optional Zstandard compression, keyed BLAKE3 convergent nonce/dedup hash, full-file plaintext BLAKE3, XChaCha20-Poly1305 authenticated encryption, and encrypted ciphertext BLAKE3) entirely in RAM. Use it to tune `pipeline.crypto_threads` and distinguish client crypto CPU limits from disk I/O, SQLite, or network bottlenecks.
+TBR includes a built-in zero-I/O benchmark (`client bench`) that exercises the exact `CryptoPool` pipeline (optional Zstandard compression, keyed BLAKE3 convergent nonce/dedup hash, full-file plaintext BLAKE3, XChaCha20-Poly1305 authenticated encryption, and encrypted ciphertext BLAKE3) entirely in RAM. Use it to tune `pipeline.crypto_threads` and distinguish client crypto CPU limits from disk I/O, SQLite, or network bottlenecks.
 
 ---
 

@@ -101,7 +101,7 @@ func InitNewServer(opts NewServerInitOptions) (*NewServerInitResult, error) {
 
 func renderStarterServerYAML(mnemonic, listenAddr string, enableUPnP, discoveryEnabled bool, bootstrapPeers []string, protocolPrefix string, adoptionEnabled bool) string {
 	var b strings.Builder
-	b.WriteString("# BDR Zero-Knowledge P2P Backup Server Configuration\n")
+	b.WriteString("# TBR Zero-Knowledge P2P Backup Server Configuration\n")
 	b.WriteString("# Keep this file mode 0600: it contains your 24-word server recovery phrase.\n\n")
 	fmt.Fprintf(&b, "mnemonic: %q\n\n", mnemonic)
 	b.WriteString("# Add your admin client's keys after running 'client init':\n")
@@ -145,7 +145,7 @@ type RecoverServerOptions struct {
 	InstallInPlace    bool          // If true, installs recovered server.yaml at ConfigPath and server.db at its sqlite_path
 	EnableDHT         bool          // If true, joins DHT (public or private) so surviving peers can find a new IP/NAT
 	BootstrapPeers    []string      // Optional DHT bootstrap multiaddrs
-	DHTProtocolPrefix string        // Optional private DHT protocol prefix (e.g. "/bdr")
+	DHTProtocolPrefix string        // Optional private DHT protocol prefix (e.g. "/tbr")
 	DirectPeers       []string      // Optional surviving peer multiaddrs to dial actively for immediate rescue
 	EnableUPnP        bool          // Enable UPnP port mapping during recovery
 	DiscoveryInterval time.Duration // Optional override for DHT re-advertise interval (defaults to 5s in recovery)
@@ -224,7 +224,7 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 
 	var workDir string
 	if opts.InstallInPlace {
-		tmpDir, err := os.MkdirTemp("", "bdr-server-rescue-*")
+		tmpDir, err := os.MkdirTemp("", "tbr-server-rescue-*")
 		if err != nil {
 			return nil, fmt.Errorf("create temp rescue dir: %w", err)
 		}

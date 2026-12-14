@@ -1,7 +1,7 @@
 # Multi-Node Swarm Testing (`swarmtest`)
 
-`swarmtest` is a config-driven multi-node test runner and live observer for Backups Done Right (BDR). It launches a dedicated private Kademlia DHT bootstrap node alongside multiple real `(server, client)` pairs on localhost using the full production stack:
-- Real `libp2p` hosts with TLS 1.3-only outer transport and strict inner Go PQ-TLS 1.3 (`ML-DSA-87` + `SecP384r1MLKEM1024`) on `/bdr/rpc/2.0.0` and `/bdr/stream/2.0.0`
+`swarmtest` is a config-driven multi-node test runner and live observer for Troc Backup (TBR). It launches a dedicated private Kademlia DHT bootstrap node alongside multiple real `(server, client)` pairs on localhost using the full production stack:
+- Real `libp2p` hosts with TLS 1.3-only outer transport and strict inner Go PQ-TLS 1.3 (`ML-DSA-87` + `SecP384r1MLKEM1024`) on `/tbr/rpc/2.0.0` and `/tbr/stream/2.0.0`
 - Real per-peer SQLite databases, BlobStores, Reed-Solomon erasure coding, per-peer XChaCha20 stream obfuscation, 3-stage randomized adoption, Proof-of-Storage challenges, and the graduated trust ramp
 - Accelerated, YAML-configurable piece sizes, worker intervals, adoption windows, and trust-ramp tier timers so multi-week swarm behavior can be watched in seconds or minutes
 
@@ -67,7 +67,7 @@ Each scenario executes three automated phases:
 
 1. **Phase 1 — Trusted Peers Settling:** Spawns `trusted_peers` mutually trusted `(server, client)` pairs, generates `files_per_client` incompressible random files on each client, backs them all up through the real client pipeline, and waits until every sealed shard has replicated across all available trusted remote peers (intentionally stalling below `N+K` if `trusted_peers - 1 < N+K`).
 2. **Phase 2 — Untrusted Peers Join, Adopt & Ramp Trust:** Spawns `untrusted_peers` fresh nodes pointed only at the private DHT bootstrap node. Each trusted peer discovers them via the private DHT, runs 3-stage randomized adoption (two surprise 32-byte Proof-of-Storage checks + full retrieval), promotes them to **Tier 0** (probationary 4-piece cap), and ramps them through `trust_ramp.tiers` via Proof-of-Storage challenges until every sealed shard reaches `N+K` (100% replication).
-3. **Phase 3 — Peer Failure & RS Restore Verification:** Kills `kill_peers_before_restore` peers (up to `parity_shards_k`), then restores every file on every surviving trusted client over `/bdr/stream/2.0.0` (forcing Reed-Solomon reconstruction whenever `keep_local_copy: false` purged local shards) and verifies every file byte-for-byte against the original source data.
+3. **Phase 3 — Peer Failure & RS Restore Verification:** Kills `kill_peers_before_restore` peers (up to `parity_shards_k`), then restores every file on every surviving trusted client over `/tbr/stream/2.0.0` (forcing Reed-Solomon reconstruction whenever `keep_local_copy: false` purged local shards) and verifies every file byte-for-byte against the original source data.
 
 ---
 

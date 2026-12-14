@@ -1,6 +1,6 @@
 # Integration Testing
 
-The `backups-done-right` project uses Go's standard `testing` package to perform robust, isolated integration tests.
+The **Troc Backup** project uses Go's standard `testing` package to perform robust, isolated integration tests.
 
 ## Architecture of the Test
 

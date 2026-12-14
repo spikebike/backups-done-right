@@ -1,10 +1,10 @@
 # DHT Discovery and Automatic Adoption Pipeline
 
-The Backups Done Right (BDR) system utilizes a fully automated, trust-escalating peer discovery pipeline. This document outlines how nodes find each other on the Kademlia DHT, how they undergo rigorous testing, and how they are eventually promoted to a fully trusted status capable of participating in erasure-coded shard distribution.
+The Troc Backup (TBR) system utilizes a fully automated, trust-escalating peer discovery pipeline. This document outlines how nodes find each other on the Kademlia DHT, how they undergo rigorous testing, and how they are eventually promoted to a fully trusted status capable of participating in erasure-coded shard distribution.
 
 ## 1. DHT Discovery (`DiscoveryWorker`)
 - **Initialization:** Nodes with DHT discovery enabled join the libp2p Kademlia DHT. Nodes with public IP addresses (like VPS servers) can be configured to act as routing servers (`ModeAuto`), making the network resilient and discoverable.
-- **Advertisement & Search:** Every ~15 minutes, the worker advertises its presence on the DHT using the service tag `"bdr-v1.0"`. Concurrently, it actively searches for other peers advertising the same tag.
+- **Advertisement & Search:** Every ~15 minutes, the worker advertises its presence on the DHT using the service tag `"tbr-v1.0"`. Concurrently, it actively searches for other peers advertising the same tag.
 - **Connection & Lazy Registration:** When a new peer is found, the node attempts to connect and triggers a "lazy registration" via the Cap'n Proto `Announce` RPC.
 
 ## 2. Immediate Bidirectional Testing

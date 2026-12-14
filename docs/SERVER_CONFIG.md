@@ -67,8 +67,8 @@
 ## discovery
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `enabled` | bool | false | Enable DHT-based peer discovery (logs an hourly BDR swarm size estimate) |
-| `protocol_prefix` | string | — | Optional private DHT protocol prefix (e.g., `"/bdr/kad/1.0.0"`). When empty, joins the public IPFS DHT; when set, connects strictly to `bootstrap_peers` on an isolated private DHT. |
+| `enabled` | bool | false | Enable DHT-based peer discovery (logs an hourly TBR swarm size estimate) |
+| `protocol_prefix` | string | — | Optional private DHT protocol prefix (e.g., `"/tbr/kad/1.0.0"`). When empty, joins the public IPFS DHT; when set, connects strictly to `bootstrap_peers` on an isolated private DHT. |
 | `listen_address` | string | `0.0.0.0:8080` (UDP) | Address for DHT Kademlia queries |
 | `bootstrap_peers` | []string | — | List of multiaddrs (supports `/dns4/...`, `/dns6/...`, `/ip4/...`, `/ip6/...`) to seed the DHT from |
 | `automatic_adoption` | object | — | Configuration for testing new DHT-discovered peers |
@@ -100,7 +100,7 @@ Controls the graduated outbound storage quota ramp for DHT-adopted peers (`is_ma
 
 ## Recommended Settings by Machine Class
 
-Reed-Solomon encoding runs in parallel across CPU cores (both across sealed shards and inside `klauspost/reedsolomon`), while peer transfers and per-peer XChaCha20 encryption run concurrently across distinct destination peers up to `network.max_concurrent_streams`. Note that inbound and outbound `/bdr/stream/2.0.0` transfers share `max_concurrent_streams`, which also automatically scales the `libp2p` `ResourceManager` stream limits.
+Reed-Solomon encoding runs in parallel across CPU cores (both across sealed shards and inside `klauspost/reedsolomon`), while peer transfers and per-peer XChaCha20 encryption run concurrently across distinct destination peers up to `network.max_concurrent_streams`. Note that inbound and outbound `/tbr/stream/2.0.0` transfers share `max_concurrent_streams`, which also automatically scales the `libp2p` `ResourceManager` stream limits.
 
 | Parameter | Laptop / Slow Home Internet | Large Multi-Core File Server (10G–100G) |
 |-----------|-----------------------------|-----------------------------------------|
@@ -161,7 +161,7 @@ storage:
   s3:
     enabled: true
     endpoint: "s3.amazonaws.com"
-    bucket: "my-bdr-bucket"
+    bucket: "my-tbr-bucket"
     access_key: "AKIAIOSFODNN7EXAMPLE"
     secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
     use_ssl: true

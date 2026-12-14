@@ -47,7 +47,7 @@ func (a *LoggingRelayACL) AllowConnect(src peer.ID, srcAddr multiaddr.Multiaddr,
 	return true
 }
 
-// BootstrapNATOptions returns libp2p options for a publicly reachable BDR
+// BootstrapNATOptions returns libp2p options for a publicly reachable TBR
 // bootstrap node acting as an AutoNAT oracle and signaling-only Circuit Relay
 // v2 NAT introducer for peers behind NATs. Extra relayOpts (such as
 // relay.WithACL for verbose logging) are appended to EnableRelayService.
@@ -87,7 +87,7 @@ func (r *HostRef) Get() host.Host {
 	return *p
 }
 
-// ServerNATOptions returns libp2p NAT traversal options for a BDR backup
+// ServerNATOptions returns libp2p NAT traversal options for a TBR backup
 // server:
 //   - AutoNAT service + signaling-only Relay v2 service (auto-enabled only if
 //     this server is detected to be publicly reachable)
@@ -142,7 +142,7 @@ func ServerNATOptions(hostRef *HostRef, bootstrapAddrs []string, enableUPnP bool
 			}
 
 			// 2. Also offer currently connected swarm peers (e.g. publicly reachable
-			// BDR servers running Relay v2) so NAT introductions still work even if
+			// TBR servers running Relay v2) so NAT introductions still work even if
 			// bootstrap servers are temporarily offline.
 			if h := hostRef.Get(); h != nil {
 				for _, pid := range h.Network().Peers() {
@@ -188,7 +188,7 @@ func hasDirectConn(h host.Host, p peer.ID) bool {
 // WaitForDirectConnection checks if h already has a direct (non-limited)
 // connection to p. If only a limited Circuit Relay v2 introduction connection
 // is active, it waits up to maxWait for DCUtR hole punching (or reverse direct
-// dial) to establish a direct connection before opening BDR RPC/data streams.
+// dial) to establish a direct connection before opening TBR RPC/data streams.
 // Returns true if a direct connection is available.
 func WaitForDirectConnection(ctx context.Context, h host.Host, p peer.ID, maxWait time.Duration) bool {
 	if h == nil {

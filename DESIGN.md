@@ -63,7 +63,7 @@ Runs locally or remotely. Never sees plaintext data or client encryption keys.
 - **Peer Encryption**: Derives a unique encryption key for each peer dynamically using HKDF (HMAC-based Key Derivation Function) combining the Server's Master Key and the Peer's Public Key.
 - **Swarm Distribution (Out-of-Band Streaming)**: An Outbound Worker actively looks for peers under their storage quota who don't already have a piece for the given shard. To support high-bandwidth (100mbit to 400gbit) connections without exhausting RAM, the system decouples the **Control Plane** from the **Data Plane**:
   - **Control Plane (Cap'n Proto)**: The sender negotiates what pieces are needed via lightweight RPCs (`offerShards` and `prepareUpload`), keeping multiplexed streams responsive.
-  - **Data Plane (Raw libp2p `/bdr/data/1.0.0`)**: The sender initiates a dedicated raw byte stream. Data is piped natively from disk to socket using `io.CopyBuffer` in 4MB memory chunks. The receiver parses a small 41-byte header (`[OpCode][Checksum][Size]`) and streams the payload directly to a temporary file on disk using an `io.TeeReader` to generate the BLAKE3 hash on-the-fly. This guarantees the application never allocates a 256MB slice of memory, completely eliminating garbage collection spikes while fully saturating the network interface.
+  - **Data Plane (Raw libp2p `/tbr/data/1.0.0`)**: The sender initiates a dedicated raw byte stream. Data is piped natively from disk to socket using `io.CopyBuffer` in 4MB memory chunks. The receiver parses a small 41-byte header (`[OpCode][Checksum][Size]`) and streams the payload directly to a temporary file on disk using an `io.TeeReader` to generate the BLAKE3 hash on-the-fly. This guarantees the application never allocates a 256MB slice of memory, completely eliminating garbage collection spikes while fully saturating the network interface.
 - **Storage Strategy**: Can act as a "Hybrid NAS" (`keep_local_copy: true`) retaining the shard for fast local restores, or a "Pure Swarm Node" (`keep_local_copy: false`) which deletes the local shard once fully replicated to the P2P network.
 
 #### Server SQLite Schema
@@ -87,7 +87,7 @@ The system uses 24-word recovery mnemonics to deterministically derive all crypt
 ### Dynamic Discovery
 Peers and Clients are managed dynamically via the server's SQLite database. 
 - **Client Authorization**: When a client connects, the server extracts its public key. If the key is not in the `clients` table, it is registered as `pending` with zero quota. An Admin must explicitly `updateclient` to grant access.
-- **DHT Peer Discovery**: Nodes can optionally enable Kademlia-based discovery (service tag: `bdr-v1.0`). A background `DiscoveryWorker` automatically finds and connects to other members of the BDR swarm, triggering secure handshakes and "lazy registration" without manual `addpeer` calls. If automatic adoption is enabled, the nodes will immediately and bidirectionally initiate a rigorous adoption test phase involving full 256MB shard retrievals and continuous statistical sampling before promoting each other to 'trusted' status.
+- **DHT Peer Discovery**: Nodes can optionally enable Kademlia-based discovery (service tag: `tbr-v1.0`). A background `DiscoveryWorker` automatically finds and connects to other members of the TBR swarm, triggering secure handshakes and "lazy registration" without manual `addpeer` calls. If automatic adoption is enabled, the nodes will immediately and bidirectionally initiate a rigorous adoption test phase involving full 256MB shard retrievals and continuous statistical sampling before promoting each other to 'trusted' status.
 
 ### Connection Model
 - **QUIC Transport**: Every connection (Client-Server and Peer-Peer) uses the libp2p QUIC transport (UDP), enabling native stream multiplexing and superior NAT traversal.
@@ -213,7 +213,7 @@ storage:
   s3:
     enabled: false
     endpoint: "s3.amazonaws.com"
-    bucket: "my-bdr-bucket"
+    bucket: "my-tbr-bucket"
     access_key: "..."
     secret_key: "..."
     use_ssl: true

@@ -18,7 +18,7 @@ func TestBootstrapPeerSnapshotRoundTripSmallSwarm(t *testing.T) {
 	defer cancel()
 
 	dbPath := filepath.Join(t.TempDir(), "bootstrap.db")
-	const testPrefix = protocol.ID("/bdr/kad/test-boot/1.0.0")
+	const testPrefix = protocol.ID("/tbr/kad/test-boot/1.0.0")
 
 	// Start a small swarm (just 2 peers — below kad-dht's 10-peer threshold!)
 	peerHost, err := libp2p.New(

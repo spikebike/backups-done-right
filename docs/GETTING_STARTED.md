@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide walks through the simplest end-to-end BDR setup: **one server** (joining the DHT to discover and adopt peers automatically) and **one client** backing up a single directory.
+This guide walks through the simplest end-to-end TBR setup: **one server** (joining the DHT to discover and adopt peers automatically) and **one client** backing up a single directory.
 
 **Prerequisites:** Go `1.27.5+` installed.
 
@@ -22,8 +22,8 @@ go build -o client ./cmd/client
 Keep the server's state in its own dedicated directory outside any folder you plan to back up, and run `server init`:
 
 ```bash
-mkdir -p ~/bdr-server
-cd ~/bdr-server
+mkdir -p ~/tbr-server
+cd ~/tbr-server
 /path/to/repo/server init
 ```
 
@@ -37,7 +37,7 @@ Start the server:
 /path/to/repo/server -config server.yaml
 ```
 
-*(In another terminal inside `~/bdr-server`, you can run `/path/to/repo/server -config server.yaml identity` at any time to display the server's P-384 and ML-DSA-87 keys.)*
+*(In another terminal inside `~/tbr-server`, you can run `/path/to/repo/server -config server.yaml identity` at any time to display the server's P-384 and ML-DSA-87 keys.)*
 
 ---
 
@@ -46,8 +46,8 @@ Start the server:
 In a new terminal (on the same machine or on a laptop pointing at your server's IP), create a directory for your client config and local manifest database:
 
 ```bash
-mkdir -p ~/bdr-client
-cd ~/bdr-client
+mkdir -p ~/tbr-client
+cd ~/tbr-client
 /path/to/repo/client init
 ```
 
@@ -80,7 +80,7 @@ Once your first (admin) client is authorized in Step 4, you can add any number o
 
 ## 4. Tell the Server to Accept the Client
 
-Open `~/bdr-server/server.yaml` and add your client's keys from Step 3 (making this client both authorized to back up and able to manage the server):
+Open `~/tbr-server/server.yaml` and add your client's keys from Step 3 (making this client both authorized to back up and able to manage the server):
 
 ```yaml
 admin_public_key: "<Client P-384 Public Key from Step 3>"
@@ -93,7 +93,7 @@ Restart the server (`Ctrl+C`, then `/path/to/repo/server -config server.yaml`).
 
 ## 5. Back Up a Directory
 
-From `~/bdr-client`:
+From `~/tbr-client`:
 
 ```bash
 /path/to/repo/client backup /path/to/your/folder
@@ -105,7 +105,7 @@ From `~/bdr-client`:
 
 ## 6. Inspect Backups, Peers, and Test a Restore
 
-From `~/bdr-client`:
+From `~/tbr-client`:
 
 ```bash
 # View server status & shard replication progress

@@ -29,7 +29,7 @@ type PendingStreamMeta struct {
 	Size            uint64
 }
 
-// HandleUnifiedStream processes incoming PQ-TLS-wrapped raw data streams for /bdr/stream/2.0.0.
+// HandleUnifiedStream processes incoming PQ-TLS-wrapped raw data streams for /tbr/stream/2.0.0.
 func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	peerID := s.Conn().RemotePeer()
 	defer s.Close()

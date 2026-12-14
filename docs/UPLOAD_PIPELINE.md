@@ -44,7 +44,7 @@ Offer Pipeline workers consume `UploadJob` entries from `uploadChan` and accumul
 
 Upload Pump workers consume the filtered batches from `UploadPipelineChan`.
 
-1. **Stream** — Dynamically establish a raw libp2p QUIC stream (`/bdr/upload/1.0.0`) to the server, bypassing Cap'n Proto memory allocation overhead entirely. It precisely blasts only the required ciphertext bytes array sequentially over the network.
+1. **Stream** — Dynamically establish a raw libp2p QUIC stream (`/tbr/upload/1.0.0`) to the server, bypassing Cap'n Proto memory allocation overhead entirely. It precisely blasts only the required ciphertext bytes array sequentially over the network.
 2. **Release** — Call `Release()` on the uploaded jobs, returning the memory to the pre-allocated free-list.
 
 Because the Offer Phase and Upload Phase are handled by asynchronous goroutines, the client flawlessly hides network TTFB (time-to-first-byte) latency. It can saturate high-bandwidth links by continuously pipelining chunk bundles without blocking on a single rigid sequence.

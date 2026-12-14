@@ -30,7 +30,7 @@ func addPublicTestDNSAddr(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
 		out = append(out, a)
 		s := a.String()
 		if strings.HasPrefix(s, "/ip4/127.0.0.1/") {
-			out = append(out, multiaddr.StringCast("/dns/bdr-relay.internal"+strings.TrimPrefix(s, "/ip4/127.0.0.1")))
+			out = append(out, multiaddr.StringCast("/dns/tbr-relay.internal"+strings.TrimPrefix(s, "/ip4/127.0.0.1")))
 		}
 	}
 	return out
@@ -170,7 +170,7 @@ func TestNATIntroductionViaBootstrapRelayAndPQTLS(t *testing.T) {
 	t.Logf("NAT'd Peer A acquired circuit intro addr: %s", advertisedCircuit)
 
 	// Map synthetic .internal DNS back to 127.0.0.1 for local loopback dial by Peer B
-	dialCircuitAddr := multiaddr.StringCast(strings.Replace(advertisedCircuit.String(), "/dns/bdr-relay.internal/", "/ip4/127.0.0.1/", 1))
+	dialCircuitAddr := multiaddr.StringCast(strings.Replace(advertisedCircuit.String(), "/dns/tbr-relay.internal/", "/ip4/127.0.0.1/", 1))
 
 	// 3. Peer B dials Peer A strictly via the /p2p-circuit NAT introduction address
 	rmB, _ := NewServerResourceManager(4)

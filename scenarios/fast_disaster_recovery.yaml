@@ -4,7 +4,7 @@ trusted_peers: 4
 untrusted_peers: 2
 files_per_client: 128
 file_size_bytes: 32768
-protocol_prefix: "/bdr-fast-recovery/kad/1.0.0"
+protocol_prefix: "/tbr-fast-recovery/kad/1.0.0"
 
 erasure_coding:
   data_shards_n: 3

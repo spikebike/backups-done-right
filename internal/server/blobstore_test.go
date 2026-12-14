@@ -186,7 +186,7 @@ func readS3PutBody(r *http.Request) ([]byte, error) {
 
 func TestS3BlobStoreAndLayeredFallback(t *testing.T) {
 	ctx := context.Background()
-	mock, srv := newMockS3Server("test-bdr-bucket")
+	mock, srv := newMockS3Server("test-tbr-bucket")
 	defer srv.Close()
 
 	s3Store, err := NewS3BlobStore(config.S3Config{
@@ -195,7 +195,7 @@ func TestS3BlobStoreAndLayeredFallback(t *testing.T) {
 		Region:    "us-west-004",
 		AccessKey: "testkey",
 		SecretKey: "testsecret",
-		Bucket:    "test-bdr-bucket",
+		Bucket:    "test-tbr-bucket",
 		UseSSL:    true, // overridden to false by http:// prefix
 	})
 	if err != nil {

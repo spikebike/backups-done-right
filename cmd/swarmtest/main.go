@@ -30,7 +30,7 @@ func main() {
 	dir := *workDir
 	autoTemp := false
 	if dir == "" {
-		dir, err = os.MkdirTemp("", "bdr-swarm-*")
+		dir, err = os.MkdirTemp("", "tbr-swarm-*")
 		if err != nil {
 			log.Fatalf("Failed to create temp workdir: %v", err)
 		}

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	DiscoveryServiceTag    = "bdr-v1.0"
+	DiscoveryServiceTag    = "tbr-v1.0"
 	DiscoveryFindLimit     = 1000
 	SwarmEstimateInterval  = time.Hour
 	DHTPersistenceInterval = time.Hour
@@ -27,7 +27,7 @@ const (
 
 // StartDiscoveryWorker initializes the DHT (public IPFS DHT by default, or an
 // isolated private DHT when DHTProtocolPrefix is configured) and periodically
-// advertises, discovers peers, and logs an hourly BDR swarm size estimate.
+// advertises, discovers peers, and logs an hourly TBR swarm size estimate.
 func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 	privatePrefix := strings.TrimSpace(e.DHTProtocolPrefix)
 	isPrivate := privatePrefix != ""
@@ -55,7 +55,7 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 		}
 	}
 
-	// Seed DHT bootstrapping with configured bootstrap peers AND recently-seen BDR
+	// Seed DHT bootstrapping with configured bootstrap peers AND recently-seen TBR
 	// peers from SQLite so nodes can still rejoin a private DHT even if bootstrap
 	// servers are temporarily unreachable.
 	dhtOpts = append(dhtOpts, dht.BootstrapPeersFunc(func() []peer.AddrInfo {
@@ -155,7 +155,7 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 					log.Printf("DiscoveryWorker: Scan complete. Found self: %t, Found unique others: %d", foundSelf, foundOthers)
 				}
 
-				// Always log an hourly BDR swarm population estimate (independent of -v)
+				// Always log an hourly TBR swarm population estimate (independent of -v)
 				// so operators can track growth toward the private-DHT transition threshold.
 				if lastEstimateLog.IsZero() || time.Since(lastEstimateLog) >= SwarmEstimateInterval {
 					var knownDBPeers int
@@ -166,14 +166,14 @@ func (e *Engine) StartDiscoveryWorker(ctx context.Context) {
 					if isPrivate {
 						netSize, nsErr := kademliaDHT.NetworkSize()
 						if nsErr == nil {
-							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d, dht_network_size=%d)",
+							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_tbr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d, dht_network_size=%d)",
 								privatePrefix, DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize, netSize)
 						} else {
-							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
+							log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=private prefix=%s tag=%s estimated_tbr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
 								privatePrefix, DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize)
 						}
 					} else {
-						log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=public tag=%s estimated_bdr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
+						log.Printf("DiscoveryWorker: [Hourly Swarm Estimate] mode=public tag=%s estimated_tbr_peers=%d (found_others=%d, known_db_peers=%d, dht_routing_table=%d)",
 							DiscoveryServiceTag, len(uniquePeers), foundOthers, knownDBPeers, rtSize)
 					}
 					lastEstimateLog = time.Now()
@@ -266,7 +266,7 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 					}
 					_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET ip_address = ? WHERE id = ?", newAddr, id)
 
-					// Re-dial with full info from DHT and open /bdr/rpc/2.0.0 so a
+					// Re-dial with full info from DHT and open /tbr/rpc/2.0.0 so a
 					// recovering peer receives our PeerNode capability for AttemptRescue.
 					if err := e.Host.Connect(ctx, newInfo); err == nil {
 						if e.Verbose {
@@ -303,7 +303,7 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 
 // collectBootstrapPeers returns deduplicated AddrInfos from configured
 // bootstrap_peers (plus default IPFS bootstrappers in public mode) and recent
-// non-blocked peers from BDR's SQLite peers table.
+// non-blocked peers from TBR's SQLite peers table.
 func (e *Engine) collectBootstrapPeers(isPrivate bool) []peer.AddrInfo {
 	byID := make(map[peer.ID]peer.AddrInfo)
 	addAddrInfo := func(pi peer.AddrInfo) {
@@ -336,7 +336,7 @@ func (e *Engine) collectBootstrapPeers(isPrivate bool) []peer.AddrInfo {
 		}
 	}
 
-	// Include up to 32 most recently seen non-blocked BDR peers from SQLite as
+	// Include up to 32 most recently seen non-blocked TBR peers from SQLite as
 	// resilient fallback bootstrappers if primary bootstrap nodes are offline.
 	if e.DB != nil {
 		rows, err := e.DB.Query(`

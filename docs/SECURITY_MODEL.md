@@ -1,12 +1,12 @@
 # Security Model & Key Hierarchy
 
-BDR enforces a strict **zero-knowledge boundary** between clients (trusted), your BDR server (zero-knowledge aggregator), and remote P2P swarm peers (untrusted storage exchange), while letting operators choose where to sit on the **deduplication vs. privacy** spectrum.
+TBR enforces a strict **zero-knowledge boundary** between clients (trusted), your TBR server (zero-knowledge aggregator), and remote P2P swarm peers (untrusted storage exchange), while letting operators choose where to sit on the **deduplication vs. privacy** spectrum.
 
 ---
 
 ## Key Hierarchy
 
-A single BDR server supports one server identity, one server admin key, and an **arbitrary number** of independent client groups (1 to 100s of hosts each) or standalone users:
+A single TBR server supports one server identity, one server admin key, and an **arbitrary number** of independent client groups (1 to 100s of hosts each) or standalone users:
 
 ```
 Server 24-word Mnemonic (server.yaml)
@@ -37,7 +37,7 @@ Standalone 1-Host 24-word Mnemonic (optional — for individual users wanting fu
 |---|---|---|
 | **Host A & Host B** *(same Group Mnemonic)* | Deduplicate identical chunks across the group (`crypto.shared_key`); back up, prune, and restore their **own** files and `backup.db`. *(Because they share the group dedup key, a host that already possesses a plaintext chunk could probe `OfferItems` to test if that chunk exists in the group.)* | **Cannot** read, list, download, decrypt, or delete each other's files or `backup.db` (distinct P-384/`ML-DSA-87` identities, distinct `backup.db` `MasterKey`s, and server-side `blob_owners` enforcement on `ListAllItems`, `ListSpecialItems`, `DownloadItems`, and `DeleteItems`). **Cannot** impersonate each other or recover the Group Mnemonic. |
 | **Host C** *(different Group or Standalone Mnemonic)* | Full isolation for its own backups. | Zero deduplication or visibility with Host A/B's group. |
-| **BDR Server** *(Zero-Knowledge)* | Sees each client's public key (`clients`), which encrypted blob hashes each host owns (`blob_owners`), and the compressed+encrypted blob sizes and timestamps (`blobs`). | **Never** receives any Group Mnemonic, `host_key`, `MasterKey`, or `crypto.shared_key`. **Cannot** read filenames, directory paths, plaintext hashes, or file contents. |
+| **TBR Server** *(Zero-Knowledge)* | Sees each client's public key (`clients`), which encrypted blob hashes each host owns (`blob_owners`), and the compressed+encrypted blob sizes and timestamps (`blobs`). | **Never** receives any Group Mnemonic, `host_key`, `MasterKey`, or `crypto.shared_key`. **Cannot** read filenames, directory paths, plaintext hashes, or file contents. |
 | **Remote P2P Swarm Peers** *(Untrusted)* | Store fixed-size 256 MB Reed-Solomon pieces wrapped in per-peer XChaCha20 encryption (over TLS 1.3 + inner PQ-TLS 1.3 `ML-DSA-87` / `SecP384r1MLKEM1024`). | **Cannot** see plaintext, filenames, blob boundaries, blob counts, blob sizes, or cross-client deduplication patterns. |
 
 ---

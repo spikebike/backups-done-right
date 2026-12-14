@@ -10,7 +10,7 @@ import (
 	"p2p-backup/internal/server"
 )
 
-// ScenarioConfig defines a fully config-driven multi-node BDR swarm simulation
+// ScenarioConfig defines a fully config-driven multi-node TBR swarm simulation
 // with zero hardcoded piece sizes, adoption timers, or trust-ramp schedules.
 type ScenarioConfig struct {
 	Name                 string `yaml:"name"`
@@ -84,7 +84,7 @@ func LoadScenarioConfig(path string) (*ScenarioConfig, error) {
 // ApplyDefaults fills any unset fields with coherent defaults.
 func (c *ScenarioConfig) ApplyDefaults() {
 	if c.Name == "" {
-		c.Name = "bdr-swarm-scenario"
+		c.Name = "tbr-swarm-scenario"
 	}
 	if c.TrustedPeers < 0 {
 		c.TrustedPeers = 0
@@ -105,7 +105,7 @@ func (c *ScenarioConfig) ApplyDefaults() {
 		c.FileSizeBytes = 32 * 1024
 	}
 	if c.ProtocolPrefix == "" {
-		c.ProtocolPrefix = "/bdr-swarmtest/kad/1.0.0"
+		c.ProtocolPrefix = "/tbr-swarmtest/kad/1.0.0"
 	}
 	if c.ErasureCoding.DataShardsN <= 0 {
 		c.ErasureCoding.DataShardsN = 3

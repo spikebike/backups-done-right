@@ -101,7 +101,7 @@ func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr str
 	}
 
 	decoder := capnp.NewDecoder(pqConn)
-	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /bdr/stream/2.0.0)
+	decoder.MaxMessageSize = p2p.MaxRPCMessageSize // 8 MiB control-plane limit (bulk transfers use /tbr/stream/2.0.0)
 	encoder := capnp.NewEncoder(pqConn)
 
 	codec := &customCodec{
@@ -388,7 +388,7 @@ func (c *CapnpRPCClient) GetStatus(ctx context.Context) (rpc.StatusInfo, error) 
 	}, nil
 }
 
-// DownloadItems retrieves client blobs over the raw binary /bdr/stream/2.0.0
+// DownloadItems retrieves client blobs over the raw binary /tbr/stream/2.0.0
 // transport (PQ-TLS wrapped) rather than Cap'n Proto RPC so restores have zero
 // RPC framing overhead and work cleanly with an 8 MiB Cap'n Proto message cap.
 func (c *CapnpRPCClient) DownloadItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {

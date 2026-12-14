@@ -14,7 +14,7 @@ const (
 	FlagTypePeerShard  byte = 0x01
 	FlagTypeClientBlob byte = 0x02
 
-	// MaxBatchCount caps the number of items accepted in a single /bdr/stream/2.0.0
+	// MaxBatchCount caps the number of items accepted in a single /tbr/stream/2.0.0
 	// batch to prevent unbounded loops or FD exhaustion from malicious peers.
 	MaxBatchCount uint32 = 10000
 
