@@ -79,6 +79,7 @@ type Engine struct {
 	RepairInterval       time.Duration
 	SealIdleDuration     time.Duration
 	MaxOpenShardDuration time.Duration
+	StreamIdleTimeout    time.Duration // Keep-alive idle timeout on /tbr/stream/2.0.0 (default 60s)
 	// Bandwidth Throttling
 	UploadLimiter   *rate.Limiter
 	DownloadLimiter *rate.Limiter

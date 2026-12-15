@@ -21,6 +21,12 @@ const (
 	// upload), while Header.Hash carries the upload correlation token.
 	FlagTrailingHash byte = 0x10
 
+	// BatchFlagKeepAlive (in BatchHeader.Reserved) instructs the server to keep
+	// the PQ-TLS /tbr/stream/2.0.0 stream open after sending the batch ACK so
+	// subsequent batches reuse the existing ML-DSA-87 / ML-KEM-1024 session
+	// without paying a full PQ-TLS handshake per batch.
+	BatchFlagKeepAlive uint32 = 1 << 0
+
 	// MaxBatchCount caps the number of items accepted in a single /tbr/stream/2.0.0
 	// batch to prevent unbounded loops or FD exhaustion from malicious peers.
 	MaxBatchCount uint32 = 10000
@@ -106,11 +112,15 @@ func NewStreamSender(w io.Writer) *StreamSender {
 }
 
 func (s *StreamSender) SendBatch(ctx context.Context, items []StreamItem) error {
-	return s.SendBatchWithBuffer(ctx, items, nil)
+	return s.SendBatchWithOptions(ctx, items, nil, 0)
 }
 
 func (s *StreamSender) SendBatchWithBuffer(ctx context.Context, items []StreamItem, buf []byte) error {
-	batch := BatchHeader{Count: uint32(len(items))}
+	return s.SendBatchWithOptions(ctx, items, buf, 0)
+}
+
+func (s *StreamSender) SendBatchWithOptions(ctx context.Context, items []StreamItem, buf []byte, batchFlags uint32) error {
+	batch := BatchHeader{Count: uint32(len(items)), Reserved: batchFlags}
 	if _, err := batch.WriteTo(s.Writer); err != nil {
 		return fmt.Errorf("write batch header: %w", err)
 	}
@@ -178,15 +188,21 @@ func NewStreamReceiver(r io.Reader) *StreamReceiver {
 	return &StreamReceiver{Reader: r}
 }
 
-func (s *StreamReceiver) ReceiveBatch(ctx context.Context, handler func(header StreamItemHeader, r io.Reader) error) error {
+// ReadBatchHeader reads and validates the 8-byte BatchHeader from the stream.
+func (s *StreamReceiver) ReadBatchHeader() (BatchHeader, error) {
 	batch := BatchHeader{}
 	if _, err := batch.ReadFrom(s.Reader); err != nil {
-		return fmt.Errorf("read batch header: %w", err)
+		return batch, err
 	}
 	if batch.Count > MaxBatchCount {
-		return fmt.Errorf("batch count %d exceeds maximum %d", batch.Count, MaxBatchCount)
+		return batch, fmt.Errorf("batch count %d exceeds maximum %d", batch.Count, MaxBatchCount)
 	}
+	return batch, nil
+}
 
+// ReceiveBatchItems reads exactly batch.Count items from the stream after
+// ReadBatchHeader has succeeded.
+func (s *StreamReceiver) ReceiveBatchItems(ctx context.Context, batch BatchHeader, handler func(header StreamItemHeader, r io.Reader) error) error {
 	for i := uint32(0); i < batch.Count; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -215,4 +231,12 @@ func (s *StreamReceiver) ReceiveBatch(ctx context.Context, handler func(header S
 		}
 	}
 	return nil
+}
+
+func (s *StreamReceiver) ReceiveBatch(ctx context.Context, handler func(header StreamItemHeader, r io.Reader) error) error {
+	batch, err := s.ReadBatchHeader()
+	if err != nil {
+		return fmt.Errorf("read batch header: %w", err)
+	}
+	return s.ReceiveBatchItems(ctx, batch, handler)
 }

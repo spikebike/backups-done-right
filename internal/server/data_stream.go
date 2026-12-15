@@ -3,13 +3,16 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -56,14 +59,49 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 		return
 	}
 
-	// Acquire concurrency semaphore slot
+	receiver := rpc.NewStreamReceiver(pqConn)
+	idleTimeout := e.StreamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 60 * time.Second
+	}
+
+	// Loop over batches on the same already-handshaked PQ-TLS session when the
+	// caller sets BatchFlagKeepAlive. One-shot callers (flags == 0) exit after
+	// a single batch, and idle keep-alive streams do NOT hold streamSemaphore.
+	for batchNum := 0; ; batchNum++ {
+		if batchNum > 0 {
+			_ = pqConn.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
+		batchHdr, hdrErr := receiver.ReadBatchHeader()
+		if hdrErr != nil {
+			if batchNum > 0 {
+				// Clean client close or idle timeout on keep-alive stream.
+				return
+			}
+			if !errors.Is(hdrErr, io.EOF) {
+				log.Printf("UnifiedStream: failed to read batch header from %s: %v", peerID, hdrErr)
+				_, _ = pqConn.Write([]byte{1})
+			}
+			return
+		}
+		if batchNum > 0 {
+			_ = pqConn.SetReadDeadline(time.Time{})
+		}
+
+		keepAlive := e.handleUnifiedBatch(ctx, peerID, pubKeyHex, pqConn, receiver, batchHdr)
+		if !keepAlive {
+			return
+		}
+	}
+}
+
+func (e *Engine) handleUnifiedBatch(ctx context.Context, peerID peer.ID, pubKeyHex string, pqConn *tls.Conn, receiver *rpc.StreamReceiver, batchHdr rpc.BatchHeader) bool {
+	// Acquire concurrency semaphore slot only while actively processing a batch.
 	e.streamSemaphore <- struct{}{}
 	defer func() { <-e.streamSemaphore }()
 
-	receiver := rpc.NewStreamReceiver(pqConn)
-
 	if e.Verbose {
-		log.Printf("UnifiedStream: receiving batch from %s", peerID)
+		log.Printf("UnifiedStream: receiving batch (%d items) from %s", batchHdr.Count, peerID)
 	}
 
 	var responseItems []rpc.StreamItem
@@ -79,7 +117,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 		}
 	}()
 
-	err = receiver.ReceiveBatch(ctx, func(header rpc.StreamItemHeader, r io.Reader) error {
+	err := receiver.ReceiveBatchItems(ctx, batchHdr, func(header rpc.StreamItemHeader, r io.Reader) error {
 		checksumHex := hex.EncodeToString(header.Hash[:])
 
 		switch header.OpCode {
@@ -188,7 +226,7 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 
 	// Always send a final status byte if it's a push (no response batch needed an ACK)
 	// or if we had an error.
-	pqConn.Write([]byte{status})
+	_, ackErr := pqConn.Write([]byte{status})
 
 	if totalInboundBytes > 0 {
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET inbound_bytes = inbound_bytes + ? WHERE public_key = ?", totalInboundBytes, pubKeyHex)
@@ -196,6 +234,8 @@ func (e *Engine) HandleUnifiedStream(s network.Stream) {
 	if totalOutboundBytes > 0 {
 		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET outbound_bytes = outbound_bytes + ? WHERE public_key = ?", totalOutboundBytes, pubKeyHex)
 	}
+
+	return ackErr == nil && status == 0 && (batchHdr.Reserved&rpc.BatchFlagKeepAlive) != 0
 }
 
 // authorizeClientRead verifies that pubKeyHex is an authorized trusted client
