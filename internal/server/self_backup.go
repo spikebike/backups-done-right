@@ -194,7 +194,7 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 		log.Printf("SelfBackupWorker: failed to insert blob: %v", err)
 		return
 	}
-	_, _ = e.DB.ExecContext(ctx, "INSERT OR IGNORE INTO blob_owners (blob_hash, client_public_key) VALUES (?, 'system-self-backup')", blobHashHex)
+	_, _ = e.DB.ExecContext(ctx, "INSERT OR IGNORE INTO blob_owners (blob_hash, client_id) VALUES (?, ?)", blobHashHex, OwnerIDSystemSelfBackup)
 
 	_, err = e.DB.ExecContext(ctx, "INSERT INTO blob_locations (blob_hash, shard_id, piece_index, offset, length, sequence) VALUES (?, ?, 0, 0, ?, 0)", blobHashHex, shardID, len(ciphertext))
 	if err != nil {

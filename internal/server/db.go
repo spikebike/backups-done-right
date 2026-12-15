@@ -45,14 +45,12 @@ func InitDB(dbPath string) (*sql.DB, error) {
 
 	CREATE TABLE IF NOT EXISTS blob_owners (
 		blob_hash TEXT NOT NULL,
-		client_public_key TEXT NOT NULL,
+		client_id INTEGER NOT NULL,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		deleted_at DATETIME,
-		PRIMARY KEY (blob_hash, client_public_key),
+		PRIMARY KEY (blob_hash, client_id),
 		FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
 	);
-
-	CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_public_key);
 
 	CREATE TABLE IF NOT EXISTS blob_locations (
 		blob_hash TEXT NOT NULL,
@@ -205,6 +203,48 @@ func InitDB(dbPath string) (*sql.DB, error) {
 			log.Println("Migration successful.")
 		}
 	}
+
+	// Migrate legacy blob_owners (client_public_key TEXT -> client_id INTEGER) to avoid
+	// storing 240-char P-384 hex keys twice per chunk (composite PK + secondary index).
+	var hasLegacyOwnerPK int
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('blob_owners') WHERE name = 'client_public_key'").Scan(&hasLegacyOwnerPK)
+	if hasLegacyOwnerPK > 0 {
+		log.Println("Migrating blob_owners schema (client_public_key -> client_id)...")
+		_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
+		ownerMig := `
+			CREATE TABLE blob_owners_new (
+				blob_hash TEXT NOT NULL,
+				client_id INTEGER NOT NULL,
+				created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+				deleted_at DATETIME,
+				PRIMARY KEY (blob_hash, client_id),
+				FOREIGN KEY(blob_hash) REFERENCES blobs(hash) ON DELETE CASCADE
+			);
+			INSERT OR IGNORE INTO blob_owners_new (blob_hash, client_id, created_at, deleted_at)
+			SELECT bo.blob_hash,
+			       CASE
+			           WHEN bo.client_public_key = 'system-self-backup' THEN 0
+			           WHEN bo.client_public_key = 'insecure-local-client' THEN -1
+			           ELSE c.id
+			       END,
+			       bo.created_at,
+			       bo.deleted_at
+			FROM blob_owners bo
+			LEFT JOIN clients c ON c.public_key = bo.client_public_key
+			WHERE bo.client_public_key IN ('system-self-backup', 'insecure-local-client') OR c.id IS NOT NULL;
+			DROP TABLE blob_owners;
+			ALTER TABLE blob_owners_new RENAME TO blob_owners;
+			CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_id);
+		`
+		if _, err := db.Exec(ownerMig); err != nil {
+			log.Printf("blob_owners migration failed: %v", err)
+		} else {
+			log.Println("blob_owners migration successful.")
+		}
+	}
+
+	// Ensure index exists after any legacy blob_owners migration completes.
+	_, _ = db.Exec("CREATE INDEX IF NOT EXISTS idx_blob_owners_client ON blob_owners(client_id)")
 
 	// Ensure columns exist for legacy databases.
 	_, _ = db.Exec("ALTER TABLE blob_locations ADD COLUMN piece_index INTEGER NOT NULL DEFAULT 0")

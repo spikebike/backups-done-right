@@ -213,7 +213,7 @@ func TestAppendOnlyModeAndAdminUndelete(t *testing.T) {
 		t.Fatalf("DeleteItems A: %v", err)
 	}
 	// Backdate oldDeletedA's soft-delete by 10 days to test --since filtering.
-	if _, err := srvDB.Exec(`UPDATE blob_owners SET deleted_at = datetime('now', '-10 days') WHERE blob_hash = ? AND client_public_key = ?`, oldDeletedA.Meta.Hash, desktopAPK); err != nil {
+	if _, err := srvDB.Exec(`UPDATE blob_owners SET deleted_at = datetime('now', '-10 days') WHERE blob_hash = ? AND client_id = ?`, oldDeletedA.Meta.Hash, desktopAID); err != nil {
 		t.Fatalf("backdate oldDeletedA: %v", err)
 	}
 

@@ -1411,14 +1411,19 @@ func (e *Engine) GetItemsForClient(ctx context.Context, clientPubKey string, has
 	if clientPubKey == "" {
 		return nil, hashes, nil
 	}
+	clientID, hasOwnerID, _ := resolveBlobOwnerID(ctx, e.DB, clientPubKey)
 	var allowed []string
 	var denied []string
 	for _, h := range hashes {
 		var ownerCount int
 		_ = e.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ?", h).Scan(&ownerCount)
 		if ownerCount > 0 {
+			if !hasOwnerID {
+				denied = append(denied, h)
+				continue
+			}
 			var isOwner bool
-			_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_public_key = ? AND deleted_at IS NULL)", h, clientPubKey).Scan(&isOwner)
+			_ = e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM blob_owners WHERE blob_hash = ? AND client_id = ? AND deleted_at IS NULL)", h, clientID).Scan(&isOwner)
 			if !isOwner {
 				denied = append(denied, h)
 				continue
@@ -1549,25 +1554,60 @@ func (e *Engine) GetItems(ctx context.Context, hashes []string) ([]rpc.ItemData,
 	return found, missing, nil
 }
 
+// Reserved blob_owners.client_id values for non-client internal/test owners so
+// they never pollute the clients table (positive IDs reference clients.id).
+const (
+	OwnerIDSystemSelfBackup int64 = 0
+	OwnerIDInsecureLocal    int64 = -1
+)
+
 type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type sqlRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// resolveBlobOwnerID maps a caller public key to its compact integer client_id
+// for blob_owners (avoiding repeating 240-char P-384 hex keys per blob).
+func resolveBlobOwnerID(ctx context.Context, q sqlRowQuerier, clientPubKey string) (int64, bool, error) {
+	switch clientPubKey {
+	case "", "system-gc":
+		return 0, false, nil
+	case "system-self-backup":
+		return OwnerIDSystemSelfBackup, true, nil
+	case "insecure-local-client":
+		return OwnerIDInsecureLocal, true, nil
+	}
+	var id int64
+	err := q.QueryRowContext(ctx, "SELECT id FROM clients WHERE public_key = ?", clientPubKey).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
 }
 
 // recordBlobOwnerExec idempotently records clientPubKey as an active owner of
 // hash (resurrecting any previously soft-deleted ownership row) and synchronizes
 // blobs.ref_count from active blob_owners (clearing blobs.deleted_at).
 func recordBlobOwnerExec(ctx context.Context, exec sqlExecer, hash, clientPubKey string) error {
-	if clientPubKey == "" || clientPubKey == "system-gc" {
-		return nil
-	}
-	if _, err := exec.ExecContext(ctx, `
-		INSERT INTO blob_owners (blob_hash, client_public_key, deleted_at)
-		VALUES (?, ?, NULL)
-		ON CONFLICT(blob_hash, client_public_key) DO UPDATE SET deleted_at = NULL
-	`, hash, clientPubKey); err != nil {
+	clientID, ok, err := resolveBlobOwnerID(ctx, exec, clientPubKey)
+	if err != nil || !ok {
 		return err
 	}
-	_, err := exec.ExecContext(ctx, `
+	if _, err := exec.ExecContext(ctx, `
+		INSERT INTO blob_owners (blob_hash, client_id, deleted_at)
+		VALUES (?, ?, NULL)
+		ON CONFLICT(blob_hash, client_id) DO UPDATE SET deleted_at = NULL
+	`, hash, clientID); err != nil {
+		return err
+	}
+	_, err = exec.ExecContext(ctx, `
 		UPDATE blobs
 		SET ref_count = (SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ? AND deleted_at IS NULL),
 		    deleted_at = NULL
@@ -1606,6 +1646,11 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 	}
 	defer tx.Rollback()
 
+	clientID, ok, err := resolveBlobOwnerID(ctx, tx, clientPubKey)
+	if err != nil || !ok {
+		return err
+	}
+
 	for _, h := range hashes {
 		// Ransomware protection: clients may never delete special recovery blobs
 		// (`special = 1`, i.e., backup.db bundles or server self-backups) via DeleteItems.
@@ -1617,8 +1662,8 @@ func (e *Engine) DeleteItems(ctx context.Context, clientPubKey string, hashes []
 		}
 
 		res, err := tx.ExecContext(ctx,
-			"UPDATE blob_owners SET deleted_at = CURRENT_TIMESTAMP WHERE blob_hash = ? AND client_public_key = ? AND deleted_at IS NULL",
-			h, clientPubKey,
+			"UPDATE blob_owners SET deleted_at = CURRENT_TIMESTAMP WHERE blob_hash = ? AND client_id = ? AND deleted_at IS NULL",
+			h, clientID,
 		)
 		if err != nil {
 			return err
@@ -1661,8 +1706,8 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 		return 0, fmt.Errorf("invalid client ID")
 	}
 
-	var targetPubKey string
-	if err := e.DB.QueryRowContext(ctx, "SELECT public_key FROM clients WHERE id = ?", clientID).Scan(&targetPubKey); err != nil {
+	var exists int
+	if err := e.DB.QueryRowContext(ctx, "SELECT 1 FROM clients WHERE id = ?", clientID).Scan(&exists); err != nil {
 		if err == sql.ErrNoRows {
 			return 0, fmt.Errorf("client ID %d not found", clientID)
 		}
@@ -1683,19 +1728,19 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 		rows, err = tx.QueryContext(ctx, `
 			SELECT o.blob_hash
 			FROM blob_owners o
-			WHERE o.client_public_key = ?
+			WHERE o.client_id = ?
 			  AND o.deleted_at IS NOT NULL
 			  AND o.deleted_at >= datetime('now', '-' || ? || ' seconds')
 			  AND EXISTS (SELECT 1 FROM blob_locations bl WHERE bl.blob_hash = o.blob_hash)
-		`, targetPubKey, sinceSeconds)
+		`, clientID, sinceSeconds)
 	} else {
 		rows, err = tx.QueryContext(ctx, `
 			SELECT o.blob_hash
 			FROM blob_owners o
-			WHERE o.client_public_key = ?
+			WHERE o.client_id = ?
 			  AND o.deleted_at IS NOT NULL
 			  AND EXISTS (SELECT 1 FROM blob_locations bl WHERE bl.blob_hash = o.blob_hash)
-		`, targetPubKey)
+		`, clientID)
 	}
 	if err != nil {
 		return 0, err
@@ -1715,8 +1760,8 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 
 	for _, h := range hashes {
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE blob_owners SET deleted_at = NULL WHERE blob_hash = ? AND client_public_key = ?",
-			h, targetPubKey,
+			"UPDATE blob_owners SET deleted_at = NULL WHERE blob_hash = ? AND client_id = ?",
+			h, clientID,
 		); err != nil {
 			return 0, err
 		}
@@ -1741,15 +1786,16 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 // another client's blobs, and filtering special = 0 prevents `prune` from deleting
 // special recovery metadata bundles or server self-backups.
 func (e *Engine) ListAllItems(ctx context.Context, clientPubKey string) ([]string, error) {
-	if clientPubKey == "" {
-		return nil, nil
+	clientID, ok, err := resolveBlobOwnerID(ctx, e.DB, clientPubKey)
+	if err != nil || !ok {
+		return nil, err
 	}
 	rows, err := e.DB.QueryContext(ctx, `
 		SELECT b.hash
 		FROM blob_owners o
 		JOIN blobs b ON b.hash = o.blob_hash
-		WHERE o.client_public_key = ? AND o.deleted_at IS NULL AND b.special = 0 AND b.deleted_at IS NULL
-	`, clientPubKey)
+		WHERE o.client_id = ? AND o.deleted_at IS NULL AND b.special = 0 AND b.deleted_at IS NULL
+	`, clientID)
 	if err != nil {
 		return nil, err
 	}
@@ -1772,16 +1818,17 @@ func (e *Engine) ListSpecialItems(ctx context.Context, pubKey string) ([]rpc.Met
 	e.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM clients WHERE public_key = ?)", pubKey).Scan(&isClient)
 
 	if isClient || pubKey == "insecure-local-client" {
+		clientID, _, _ := resolveBlobOwnerID(ctx, e.DB, pubKey)
 		rows, err := e.DB.QueryContext(ctx, `
 			SELECT b.hash, b.size, b.special
 			FROM blobs b
 			WHERE b.special = 1 AND b.deleted_at IS NULL
 			  AND (
-				EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash AND o.client_public_key = ? AND o.deleted_at IS NULL)
+				EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash AND o.client_id = ? AND o.deleted_at IS NULL)
 				OR NOT EXISTS (SELECT 1 FROM blob_owners o WHERE o.blob_hash = b.hash)
 			  )
 			ORDER BY b.created_at ASC, b.rowid ASC
-		`, pubKey)
+		`, clientID)
 		if err != nil {
 			return nil, err
 		}

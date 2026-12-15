@@ -202,3 +202,77 @@ func TestMultiClientListAllItemsAndRefcountedDelete(t *testing.T) {
 		t.Fatalf("expected default KeepMetadataMinutes = 43200 (30 days), got %d", eng.KeepMetadataMinutes)
 	}
 }
+
+func TestBlobOwnersSchemaUsesClientIDAndMigratesLegacyDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.db")
+
+	// 1. Seed a legacy SQLite DB using client_public_key TEXT in blob_owners.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	legacyDDL := `
+		CREATE TABLE clients (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			public_key TEXT UNIQUE NOT NULL,
+			status TEXT NOT NULL DEFAULT 'trusted'
+		);
+		CREATE TABLE blobs (
+			hash TEXT PRIMARY KEY,
+			size INTEGER NOT NULL,
+			special BOOLEAN NOT NULL DEFAULT 0,
+			ref_count INTEGER NOT NULL DEFAULT 1,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			deleted_at DATETIME
+		);
+		CREATE TABLE blob_owners (
+			blob_hash TEXT NOT NULL,
+			client_public_key TEXT NOT NULL,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			deleted_at DATETIME,
+			PRIMARY KEY (blob_hash, client_public_key)
+		);
+		CREATE INDEX idx_blob_owners_client ON blob_owners(client_public_key);
+		INSERT INTO clients (id, public_key, status) VALUES (7, 'deadbeef-client-pk', 'trusted');
+		INSERT INTO blobs (hash, size, special) VALUES ('h_client', 100, 0), ('h_sys', 200, 1), ('h_local', 50, 0);
+		INSERT INTO blob_owners (blob_hash, client_public_key, deleted_at) VALUES
+			('h_client', 'deadbeef-client-pk', NULL),
+			('h_sys', 'system-self-backup', NULL),
+			('h_local', 'insecure-local-client', '2026-01-01 00:00:00');
+	`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		rawDB.Close()
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	rawDB.Close()
+
+	// 2. InitDB must cleanly migrate blob_owners to integer client_id.
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB on legacy db: %v", err)
+	}
+	defer db.Close()
+
+	var hasOldCol, hasNewCol int
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('blob_owners') WHERE name = 'client_public_key'").Scan(&hasOldCol)
+	_ = db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('blob_owners') WHERE name = 'client_id'").Scan(&hasNewCol)
+	if hasOldCol != 0 || hasNewCol != 1 {
+		t.Fatalf("unexpected blob_owners columns: has client_public_key=%d, has client_id=%d", hasOldCol, hasNewCol)
+	}
+
+	checkOwner := func(hash string, wantID int64, wantDeleted bool) {
+		t.Helper()
+		var gotID int64
+		var delAt sql.NullString
+		if err := db.QueryRow("SELECT client_id, deleted_at FROM blob_owners WHERE blob_hash = ?", hash).Scan(&gotID, &delAt); err != nil {
+			t.Fatalf("query migrated owner for %s: %v", hash, err)
+		}
+		if gotID != wantID || delAt.Valid != wantDeleted {
+			t.Fatalf("migrated owner for %s = (client_id=%d, deleted=%v), want (%d, %v)", hash, gotID, delAt.Valid, wantID, wantDeleted)
+		}
+	}
+	checkOwner("h_client", 7, false)
+	checkOwner("h_sys", OwnerIDSystemSelfBackup, false)
+	checkOwner("h_local", OwnerIDInsecureLocal, true)
+}
