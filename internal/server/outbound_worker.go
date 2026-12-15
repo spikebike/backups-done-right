@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	crypto_rand "crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
@@ -146,13 +147,6 @@ func (e *Engine) syncMirroredShards(ctx context.Context) {
 				Sequence:        s.seq,
 				TotalPieces:     s.total,
 			}
-
-			// Hash full shard (including padding and per-peer encryption)
-			hashHex, err := e.hashPieceForPeer(ctx, job, size, peer.pubKeyHex)
-			if err != nil {
-				continue
-			}
-			job.HashHex = hashHex
 
 			// SYMMETRY FIX: Increment quota before starting the upload
 			e.DB.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = outbound_storage_size + ? WHERE id = ?", size, peer.id)
@@ -456,7 +450,15 @@ func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []Qu
 		return
 	}
 
-	// Compute per-peer encrypted wire hashes for any jobs assigned in processQueue.
+	// Single-pass network path: stream each piece from disk ONCE through
+	// XChaCha20 + BLAKE3 and append the 32-byte digest as a trailing footer
+	// (eliminates the double disk read, double XChaCha20 pass, and OfferItems RPC).
+	if e.Host != nil {
+		e.performSinglePassUploadBatch(ctx, peerID, peerPubKey, jobs)
+		return
+	}
+
+	// Mock/in-memory fallback when e.Host == nil (unit tests without libp2p host).
 	var hashedJobs []QueueJob
 	for _, job := range jobs {
 		if job.HashHex == "" {
@@ -523,6 +525,117 @@ func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []Qu
 	}
 
 	e.finalizeUploads(ctx, peerID, peerPubKey, notNeededJobs)
+}
+
+func (e *Engine) performSinglePassUploadBatch(ctx context.Context, peerID int64, peerPubKey string, jobs []QueueJob) {
+	client, err := e.GetOrDialPeer(ctx, peerID)
+	if err != nil {
+		e.failJobs(ctx, peerID, jobs)
+		log.Printf("OutboundWorker: batch dial failed for peer %d", peerID)
+		return
+	}
+	defer client.Close()
+
+	var (
+		readyJobs      []QueueJob
+		meta           []rpc.Metadata
+		streamItems    []rpc.StreamItem
+		openFiles      []io.Closer
+		computedHashes = make([][32]byte, len(jobs))
+	)
+	defer func() {
+		for _, f := range openFiles {
+			if f != nil {
+				f.Close()
+			}
+		}
+	}()
+
+	for i, job := range jobs {
+		var f io.ReadCloser
+		var openErr error
+		if job.FilePath != "" {
+			f, openErr = os.Open(job.FilePath)
+		} else {
+			f, openErr = e.BlobStore.Get(ctx, job.ShardKey)
+		}
+		if openErr != nil {
+			log.Printf("OutboundWorker: failed to open shard piece %s: %v", job.FilePath, openErr)
+			e.failJob(ctx, peerID, job)
+			continue
+		}
+
+		var reader io.Reader = &PadReader{Reader: f, TotalSize: job.Size}
+		if e.peerEncryptionEnabled() {
+			encReader, encErr := NewPeerCipherReader(reader, e.MasterKey, peerPubKey, job.ParentShardHash, job.Sequence, job.PieceIndex)
+			if encErr != nil {
+				f.Close()
+				log.Printf("OutboundWorker: failed to init per-peer cipher for shard %d piece %d: %v", job.ShardID, job.PieceIndex, encErr)
+				e.failJob(ctx, peerID, job)
+				continue
+			}
+			reader = encReader
+		}
+
+		var uploadToken [32]byte
+		if _, rerr := crypto_rand.Read(uploadToken[:]); rerr != nil {
+			f.Close()
+			e.failJob(ctx, peerID, job)
+			continue
+		}
+
+		openFiles = append(openFiles, f)
+		readyJobs = append(readyJobs, job)
+		meta = append(meta, rpc.Metadata{
+			Hash:            hex.EncodeToString(uploadToken[:]),
+			Size:            job.Size,
+			Type:            1, // 1 = PeerShard
+			IsSpecial:       job.IsMirrored,
+			PieceIndex:      job.PieceIndex,
+			ParentShardHash: job.ParentShardHash,
+			SequenceNumber:  job.Sequence,
+			TotalPieces:     job.TotalPieces,
+		})
+		streamItems = append(streamItems, rpc.StreamItem{
+			Header: rpc.StreamItemHeader{
+				OpCode: rpc.OpCodePush,
+				Hash:   uploadToken,
+				Size:   uint64(job.Size),
+				Flags:  rpc.FlagTypePeerShard | rpc.FlagTrailingHash,
+			},
+			Data:         reader,
+			ComputedHash: &computedHashes[i],
+		})
+	}
+
+	if len(readyJobs) == 0 {
+		return
+	}
+
+	if err := client.PrepareUpload(ctx, meta); err != nil {
+		e.RemoveActivePeer(peerID)
+		e.failJobs(ctx, peerID, readyJobs)
+		log.Printf("OutboundWorker: PrepareUpload failed for peer %d: %v", peerID, err)
+		return
+	}
+
+	e.streamSemaphore <- struct{}{}
+	pushErr := e.PushPieceBatched(ctx, peerID, streamItems)
+	<-e.streamSemaphore
+
+	if pushErr != nil {
+		log.Printf("OutboundWorker: single-pass batched push failed for peer %d: %v", peerID, pushErr)
+		for _, j := range readyJobs {
+			e.failJob(ctx, peerID, j)
+			e.RecordChallengeResult(ctx, peerID, j.ShardID, j.PieceIndex, "unavailable")
+		}
+		return
+	}
+
+	for idx := range readyJobs {
+		readyJobs[idx].HashHex = hex.EncodeToString(streamItems[idx].ComputedHash[:])
+	}
+	e.finalizeUploads(ctx, peerID, peerPubKey, readyJobs)
 }
 
 func (e *Engine) negotiateUpload(ctx context.Context, client *CapnpPeerClient, jobs []QueueJob) ([]QueueJob, []QueueJob, []QueueJob, error) {

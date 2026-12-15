@@ -9,8 +9,72 @@ import (
 	"testing"
 
 	capnp "capnproto.org/go/capnp/v3"
+	"lukechampine.com/blake3"
 	"p2p-backup/internal/p2p"
 )
+
+func TestStreamTrailingHashRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	payload1 := []byte("single-pass piece payload one")
+	payload2 := []byte("second piece in same batch")
+	want1 := blake3.Sum256(payload1)
+	want2 := blake3.Sum256(payload2)
+
+	var got1, got2 [32]byte
+	var token1, token2 [32]byte
+	token1[0] = 0xAA
+	token2[0] = 0xBB
+
+	var wire bytes.Buffer
+	sender := NewStreamSender(&wire)
+	err := sender.SendBatch(ctx, []StreamItem{
+		{
+			Header:       StreamItemHeader{OpCode: OpCodePush, Hash: token1, Size: uint64(len(payload1)), Flags: FlagTypePeerShard | FlagTrailingHash},
+			Data:         bytes.NewReader(payload1),
+			ComputedHash: &got1,
+		},
+		{
+			Header:       StreamItemHeader{OpCode: OpCodePush, Hash: token2, Size: uint64(len(payload2)), Flags: FlagTypePeerShard | FlagTrailingHash},
+			Data:         bytes.NewReader(payload2),
+			ComputedHash: &got2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendBatch: %v", err)
+	}
+	if got1 != want1 || got2 != want2 {
+		t.Fatalf("ComputedHash mismatch")
+	}
+
+	var received [][]byte
+	var footers [][32]byte
+	recv := NewStreamReceiver(&wire)
+	err = recv.ReceiveBatch(ctx, func(h StreamItemHeader, r io.Reader) error {
+		if h.Flags&FlagTrailingHash == 0 {
+			t.Fatalf("expected FlagTrailingHash set")
+		}
+		data := make([]byte, h.Size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return err
+		}
+		var footer [32]byte
+		if _, err := io.ReadFull(r, footer[:]); err != nil {
+			return err
+		}
+		received = append(received, data)
+		footers = append(footers, footer)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReceiveBatch: %v", err)
+	}
+	if len(received) != 2 || !bytes.Equal(received[0], payload1) || !bytes.Equal(received[1], payload2) {
+		t.Fatalf("received payloads mismatch")
+	}
+	if footers[0] != want1 || footers[1] != want2 {
+		t.Fatalf("received trailing hashes mismatch")
+	}
+}
 
 func TestStreamBatchLimitsRejectOversizedHeaders(t *testing.T) {
 	ctx := context.Background()

@@ -218,9 +218,12 @@ func (e *Engine) authorizeClientRead(ctx context.Context, pubKeyHex string) erro
 	return nil
 }
 
-func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, size uint64, flags byte) error {
+func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, headerHashHex string, size uint64, flags byte) error {
+	itemType := flags & rpc.FlagTypeMask
+	hasTrailingHash := flags&rpc.FlagTrailingHash != 0
+
 	// 1. Quota & Auth Check (if applicable)
-	if flags == rpc.FlagTypeClientBlob {
+	if itemType == rpc.FlagTypeClientBlob {
 		if err := e.AuthorizeAndCheckQuota(context.Background(), pubKeyHex, int64(size)); err != nil {
 			return fmt.Errorf("auth/quota check failed: %w", err)
 		}
@@ -230,7 +233,7 @@ func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, 
 	defer e.StreamBufferPool.Put(buf)
 
 	// FAST PATH: In-memory buffering for Client Blobs (usually 4MB) to eliminate double Disk I/O
-	if flags == rpc.FlagTypeClientBlob && size <= uint64(len(buf)) {
+	if itemType == rpc.FlagTypeClientBlob && !hasTrailingHash && size <= uint64(len(buf)) {
 		written, err := io.ReadFull(s, buf[:size])
 		if err != nil && err != io.ErrUnexpectedEOF {
 			return fmt.Errorf("stream read failed: %w", err)
@@ -242,20 +245,19 @@ func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, 
 		hasher := blake3.New(32, nil)
 		hasher.Write(buf[:size])
 		actualHash := hex.EncodeToString(hasher.Sum(nil))
-		if actualHash != checksumHex {
-			return fmt.Errorf("checksum mismatch: got %s, expected %s", actualHash, checksumHex)
+		if actualHash != headerHashHex {
+			return fmt.Errorf("checksum mismatch: got %s, expected %s", actualHash, headerHashHex)
 		}
 
 		r := bytes.NewReader(buf[:size])
-		return e.IngestItemsStreamed(context.Background(), pubKeyHex, checksumHex, size, r)
+		return e.IngestItemsStreamed(context.Background(), pubKeyHex, headerHashHex, size, r)
 	}
 
-	// FALLBACK (Original logic for 256MB Peer Shards):
-	// 2. Stream to temporary file
+	// Stream to temporary file (Peer Shards and oversized Client Blobs)
 	if err := os.MkdirAll(e.SpoolDir, 0755); err != nil {
 		return fmt.Errorf("failed to create spool dir: %w", err)
 	}
-	tmpPath := filepath.Join(e.SpoolDir, fmt.Sprintf("tmp_%s", checksumHex))
+	tmpPath := filepath.Join(e.SpoolDir, fmt.Sprintf("tmp_%s", headerHashHex))
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		return fmt.Errorf("failed to create tmp file: %w", err)
@@ -266,12 +268,7 @@ func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, 
 
 	written, err := io.CopyBuffer(f, io.LimitReader(tee, int64(size)), buf)
 	f.Close()
-	// Drain the remaining data for this item if copy failed but size is known
 	if err != nil {
-		remaining := int64(size) - written
-		if remaining > 0 {
-			io.CopyN(io.Discard, s, remaining)
-		}
 		os.Remove(tmpPath)
 		return fmt.Errorf("stream copy failed: %w", err)
 	}
@@ -281,33 +278,54 @@ func (e *Engine) handleIncomingPush(s io.Reader, pubKeyHex, checksumHex string, 
 		return fmt.Errorf("incomplete transfer: got %d, expected %d", written, size)
 	}
 
+	expectedHash := headerHashHex
+	if hasTrailingHash {
+		var footer [32]byte
+		if _, err := io.ReadFull(s, footer[:]); err != nil {
+			os.Remove(tmpPath)
+			return fmt.Errorf("failed to read trailing hash: %w", err)
+		}
+		expectedHash = hex.EncodeToString(footer[:])
+	}
+
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
-	if actualHash != checksumHex {
+	if actualHash != expectedHash {
 		os.Remove(tmpPath)
-		return fmt.Errorf("checksum mismatch: got %s, expected %s", actualHash, checksumHex)
+		return fmt.Errorf("checksum mismatch: got %s, expected %s", actualHash, expectedHash)
 	}
 
 	// 3. Routing based on type
-	if flags == rpc.FlagTypePeerShard {
-		return e.finalizePeerShard(checksumHex, size, tmpPath)
-	} else if flags == rpc.FlagTypeClientBlob {
-		return e.finalizeClientBlob(pubKeyHex, checksumHex, size, tmpPath)
+	if itemType == rpc.FlagTypePeerShard {
+		return e.finalizePeerShard(pubKeyHex, headerHashHex, actualHash, size, tmpPath)
+	} else if itemType == rpc.FlagTypeClientBlob {
+		return e.finalizeClientBlob(pubKeyHex, actualHash, size, tmpPath)
 	}
 
 	os.Remove(tmpPath)
 	return fmt.Errorf("unknown flags 0x%02x", flags)
 }
 
-func (e *Engine) finalizePeerShard(checksumHex string, size uint64, tmpPath string) error {
-	metaVal, ok := e.pendingInboundStreams.LoadAndDelete(checksumHex)
+func (e *Engine) finalizePeerShard(callerPubKeyHex, pendingKeyHex, contentHashHex string, size uint64, tmpPath string) error {
+	metaVal, ok := e.pendingInboundStreams.LoadAndDelete(pendingKeyHex)
 	if !ok {
 		os.Remove(tmpPath)
-		return fmt.Errorf("no pending metadata for shard %s", checksumHex)
+		return fmt.Errorf("no pending metadata for shard %s", pendingKeyHex)
 	}
 	meta := metaVal.(PendingStreamMeta)
 
 	ctx := context.Background()
-	
+	if callerPubKeyHex != "" {
+		callerID, err := e.GetPeerIDByPubKey(ctx, callerPubKeyHex)
+		if err != nil || callerID != meta.PeerID {
+			os.Remove(tmpPath)
+			return fmt.Errorf("pending shard metadata peer mismatch for %s", pendingKeyHex)
+		}
+	}
+	if meta.Size > 0 && meta.Size != size {
+		os.Remove(tmpPath)
+		return fmt.Errorf("shard size mismatch for %s: expected %d, got %d", pendingKeyHex, meta.Size, size)
+	}
+
 	f, err := os.Open(tmpPath)
 	if err != nil {
 		os.Remove(tmpPath)
@@ -315,7 +333,7 @@ func (e *Engine) finalizePeerShard(checksumHex string, size uint64, tmpPath stri
 	}
 	defer f.Close()
 
-	if err := e.BlobStore.Put(ctx, "peer_"+checksumHex, f, int64(size)); err != nil {
+	if err := e.BlobStore.Put(ctx, "peer_"+contentHashHex, f, int64(size)); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("failed to put shard in blob store: %w", err)
 	}
@@ -332,7 +350,7 @@ func (e *Engine) finalizePeerShard(checksumHex string, size uint64, tmpPath stri
 		`INSERT INTO hosted_shards (hash, size, peer_id, is_special, piece_index, parent_shard_hash, sequence, total_pieces, ref_count)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
 		 ON CONFLICT(hash, peer_id) DO UPDATE SET ref_count = ref_count + 1`,
-		checksumHex, size, meta.PeerID, meta.IsSpecial, meta.PieceIndex, meta.ParentShardHash, meta.SequenceNumber, meta.TotalPieces)
+		contentHashHex, size, meta.PeerID, meta.IsSpecial, meta.PieceIndex, meta.ParentShardHash, meta.SequenceNumber, meta.TotalPieces)
 
 	if err != nil {
 		return err

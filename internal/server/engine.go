@@ -2142,7 +2142,8 @@ func (e *Engine) encodeStandardShard(ctx context.Context, shardID int64) {
 	}
 }
 
-// PreparePeerUpload records metadata for shards that a peer is about to push via a stream.
+// PreparePeerUpload validates peer storage limits and records metadata for
+// shards that a peer is about to push via /tbr/stream/2.0.0.
 func (e *Engine) PreparePeerUpload(ctx context.Context, pubKeyHex string, items []rpc.Metadata) error {
 	var peerID int64
 	err := e.DB.QueryRowContext(ctx, "SELECT id FROM peers WHERE public_key = ?", pubKeyHex).Scan(&peerID)
@@ -2150,8 +2151,22 @@ func (e *Engine) PreparePeerUpload(ctx context.Context, pubKeyHex string, items 
 		return fmt.Errorf("unregistered peer rejected: %w", err)
 	}
 
+	var totalSize int64
 	for _, m := range items {
-		// Record metadata for subsequent push streams
+		if m.Size < 0 || uint64(m.Size) > rpc.MaxStreamItemSize {
+			return fmt.Errorf("invalid piece size %d", m.Size)
+		}
+		totalSize += m.Size
+	}
+	if err := e.checkPeerQuota(ctx, pubKeyHex, totalSize); err != nil {
+		return err
+	}
+	if err := e.CheckGlobalStorageLimit(ctx, totalSize); err != nil {
+		return err
+	}
+
+	for _, m := range items {
+		// Record metadata for subsequent push streams (keyed by upload token or pre-computed piece hash)
 		e.pendingInboundStreams.Store(m.Hash, PendingStreamMeta{
 			PeerID:          peerID,
 			IsSpecial:       m.IsSpecial,

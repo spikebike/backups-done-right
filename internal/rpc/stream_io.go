@@ -5,14 +5,21 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"lukechampine.com/blake3"
 )
 
 const (
 	OpCodePush byte = 0x01
 	OpCodePull byte = 0x02
 
+	FlagTypeMask       byte = 0x0F
 	FlagTypePeerShard  byte = 0x01
 	FlagTypeClientBlob byte = 0x02
+	// FlagTrailingHash indicates the item payload is immediately followed by a
+	// 32-byte BLAKE3 digest computed on the fly during streaming (single-pass
+	// upload), while Header.Hash carries the upload correlation token.
+	FlagTrailingHash byte = 0x10
 
 	// MaxBatchCount caps the number of items accepted in a single /tbr/stream/2.0.0
 	// batch to prevent unbounded loops or FD exhaustion from malicious peers.
@@ -84,8 +91,9 @@ func (h *BatchHeader) ReadFrom(r io.Reader) (int64, error) {
 
 // StreamItem represents a single item and its data in a batch.
 type StreamItem struct {
-	Header StreamItemHeader
-	Data   io.Reader
+	Header       StreamItemHeader
+	Data         io.Reader
+	ComputedHash *[32]byte // Optional: when FlagTrailingHash is set, receives the BLAKE3 digest computed while streaming
 }
 
 // StreamSender handles writing a batch of items to a stream.
@@ -115,25 +123,47 @@ func (s *StreamSender) SendBatchWithBuffer(ctx context.Context, items []StreamIt
 		if item.Header.Size > MaxStreamItemSize {
 			return fmt.Errorf("item size %d exceeds maximum %d", item.Header.Size, MaxStreamItemSize)
 		}
-		if item.Header.Size == 0 {
-			continue
-		}
-		if item.Data == nil {
-			return fmt.Errorf("nil item reader for non-zero size %d", item.Header.Size)
+
+		trailingHash := item.Header.Flags&FlagTrailingHash != 0
+		var hasher *blake3.Hasher
+		if trailingHash {
+			hasher = blake3.New(32, nil)
 		}
 
-		var n int64
-		var err error
-		if buf != nil {
-			n, err = io.CopyBuffer(s.Writer, item.Data, buf)
-		} else {
-			n, err = io.Copy(s.Writer, item.Data)
+		if item.Header.Size > 0 {
+			if item.Data == nil {
+				return fmt.Errorf("nil item reader for non-zero size %d", item.Header.Size)
+			}
+
+			src := item.Data
+			if hasher != nil {
+				src = io.TeeReader(src, hasher)
+			}
+
+			var n int64
+			var err error
+			if buf != nil {
+				n, err = io.CopyBuffer(s.Writer, src, buf)
+			} else {
+				n, err = io.Copy(s.Writer, src)
+			}
+
+			if err != nil {
+				return fmt.Errorf("write item data: %w", err)
+			} else if uint64(n) != item.Header.Size {
+				return fmt.Errorf("short write: sent %d but expected %d", n, item.Header.Size)
+			}
 		}
 
-		if err != nil {
-			return fmt.Errorf("write item data: %w", err)
-		} else if uint64(n) != item.Header.Size {
-			return fmt.Errorf("short write: sent %d but expected %d", n, item.Header.Size)
+		if hasher != nil {
+			var digest [32]byte
+			copy(digest[:], hasher.Sum(nil))
+			if item.ComputedHash != nil {
+				*item.ComputedHash = digest
+			}
+			if _, err := s.Writer.Write(digest[:]); err != nil {
+				return fmt.Errorf("write trailing hash: %w", err)
+			}
 		}
 	}
 	return nil
@@ -169,8 +199,12 @@ func (s *StreamReceiver) ReceiveBatch(ctx context.Context, handler func(header S
 			return fmt.Errorf("item %d size %d exceeds maximum %d", i, header.Size, MaxStreamItemSize)
 		}
 
-		// Create a limited reader for this item's data to ensure the handler doesn't over-read
-		lr := io.LimitReader(s.Reader, int64(header.Size))
+		// Create a limited reader for this item's data (+ 32-byte trailing BLAKE3 footer when FlagTrailingHash is set)
+		limit := int64(header.Size)
+		if header.Flags&FlagTrailingHash != 0 {
+			limit += 32
+		}
+		lr := io.LimitReader(s.Reader, limit)
 		if err := handler(header, lr); err != nil {
 			return fmt.Errorf("handle item %d: %w", i, err)
 		}
