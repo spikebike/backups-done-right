@@ -223,7 +223,11 @@ func (c *Cluster) AddPeerNode(parentCtx context.Context, name, role string, with
 	}
 
 	listenAddr := fmt.Sprintf("%s/p2p/%s", h.Addrs()[0].String(), h.ID().String())
-	shardSize := int64(c.Cfg.ErasureCoding.DataShardsN) * c.Cfg.ErasureCoding.PieceSizeBytes
+	c.mu.Lock()
+	peerIndex := len(c.Nodes)
+	c.mu.Unlock()
+	pieceSize := c.Cfg.PieceSizeForPeer(peerIndex)
+	shardSize := int64(c.Cfg.ErasureCoding.DataShardsN) * pieceSize
 
 	nodeCtx, nodeCancel := context.WithCancel(parentCtx)
 
@@ -491,6 +495,14 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 	close(dbJobChan)
 	<-dbWriterDone
 
+	// Optionally seal any partial open shard immediately so sub-shard backups
+	// (including mixed 64/128/256 MiB tests) enter RS encoding right away.
+	if c.Cfg.Phases.SealAfterBackup {
+		if _, err := node.Engine.SealActiveShard(ctx); err != nil {
+			return fmt.Errorf("seal active shard on %s: %w", node.Name, err)
+		}
+	}
+
 	// Wait for any async RS encoding spawned by shard sealing on the server
 	node.Engine.Wait()
 	return nil
@@ -567,10 +579,14 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 	if cfg.TrustRamp.MinTrustTier > 0 {
 		tierSuffix = fmt.Sprintf(" | min_trust_tier=T%d", cfg.TrustRamp.MinTrustTier)
 	}
-	fmt.Fprintf(c.out, "  Topology:  %d trusted pairs + %s | RS=%d+%d (%d pieces/shard, %d KiB/piece)%s\n",
+	pieceDesc := fmt.Sprintf("%d KiB/piece", cfg.ErasureCoding.PieceSizeBytes/1024)
+	if len(cfg.ErasureCoding.PeerPieceSizesMB) > 0 {
+		pieceDesc = fmt.Sprintf("mixed MiB/piece=%v", cfg.ErasureCoding.PeerPieceSizesMB)
+	}
+	fmt.Fprintf(c.out, "  Topology:  %d trusted pairs + %s | RS=%d+%d (%d pieces/shard, %s)%s\n",
 		cfg.TrustedPeers, untrustedDesc,
 		cfg.ErasureCoding.DataShardsN, cfg.ErasureCoding.ParityShardsK,
-		cfg.TotalPiecesPerShard(), cfg.ErasureCoding.PieceSizeBytes/1024, tierSuffix)
+		cfg.TotalPiecesPerShard(), pieceDesc, tierSuffix)
 
 	// --- PHASE 1: Trusted Peer Pairs (optional when testing all-untrusted swarms) ---
 	trustedNodes := make([]*PeerNode, 0, cfg.TrustedPeers)
@@ -714,6 +730,21 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 			killed++
 		}
 		c.Snapshot(ctx, "Phase 3: Post-Failure Swarm State").PrintTable(c.out)
+
+		if cfg.Phases.PurgeLocalBeforeRestore {
+			fmt.Fprintf(c.out, "  Purging local shard_* files in blobs/ & queue/ on surviving nodes to force 100%% remote RS reconstruction...\n")
+			for _, n := range clientNodes {
+				if !n.IsAlive() {
+					continue
+				}
+				for _, sub := range []string{"blobs", "queue"} {
+					matches, _ := filepath.Glob(filepath.Join(n.Dir, sub, "shard_*"))
+					for _, m := range matches {
+						_ = os.Remove(m)
+					}
+				}
+			}
+		}
 
 		for _, n := range clientNodes {
 			if !n.IsAlive() {

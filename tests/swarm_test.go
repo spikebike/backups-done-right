@@ -90,3 +90,30 @@ func TestSwarmAll6UntrustedPeersTrustRamp(t *testing.T) {
 	}
 	t.Log(logBuf.String())
 }
+
+func TestSwarmMixedPieceSizes64_128_256MiB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-node mixed-piece-size swarm E2E test in -short mode")
+	}
+
+	cfg, err := swarmtest.LoadScenarioConfig(filepath.Join("..", "scenarios", "mixed_piece_sizes_7peers.yaml"))
+	if err != nil {
+		t.Fatalf("LoadScenarioConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	cluster, err := swarmtest.NewCluster(ctx, cfg, t.TempDir(), &logBuf)
+	if err != nil {
+		t.Fatalf("NewCluster: %v", err)
+	}
+	defer cluster.Close()
+
+	if err := cluster.RunScenario(ctx); err != nil {
+		t.Log(logBuf.String())
+		t.Fatalf("Mixed piece size RunScenario failed: %v", err)
+	}
+	t.Log(logBuf.String())
+}

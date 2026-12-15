@@ -1,0 +1,39 @@
+# Mixed piece sizes test: 7 mutually trusted peers with 4+2 Reed-Solomon (full 6/6 replication!)
+#   p1, p4:      64 MiB pieces (256 MiB shards)
+#   p2, p5, p7: 128 MiB pieces (512 MiB shards)
+#   p3, p6:     256 MiB pieces (1024 MiB shards)
+# Killing the last 2 peers (p7=128 MiB, p6=256 MiB) leaves surviving 64, 128, and 256 MiB peers
+# to reconstruct 100% of their files over PQ-TLS from their remaining 4 remote pieces.
+# Run with: ./bin/swarmtest -config scenarios/mixed_piece_sizes_7peers.yaml
+name: "mixed-piece-sizes-64-128-256mib-7-trusted"
+trusted_peers: 7
+untrusted_peers: 0
+files_per_client: 16
+file_size_bytes: 1048576       # 1 MiB x 16 = 16 MiB/client (sealed immediately -> real 64/128/256 MiB pieces)
+protocol_prefix: "/tbr-mixed-pieces/kad/1.0.0"
+
+erasure_coding:
+  data_shards_n: 4             # 4 data + 2 parity = 6 pieces/shard (needs 7 total peers for 6/6 full replication)
+  parity_shards_k: 2
+  piece_size_bytes: 134217728  # 128 MiB fallback default
+  peer_piece_sizes_mb: [64, 128, 256, 64, 128, 256, 128]
+  challenges_per_piece: 8
+  keep_local_copy: false
+
+adoption:
+  enabled: false
+
+workers:
+  outbound_interval_seconds: 1
+  challenge_interval_seconds: 1
+  discovery_interval_seconds: 5
+  repair_interval_seconds: 15
+
+phases:
+  phase1_settle_timeout_seconds: 180
+  phase2_converge_timeout_seconds: 60
+  seal_after_backup: true
+  purge_local_before_restore: false # keep_local_copy=false automatically purges local copies once 6/6 completes!
+  kill_peers_before_restore: 2      # Kill 2 peers (p7=128 MiB, p6=256 MiB) -> exact 4-of-6 RS recovery across 64/128/256 MiB survivors!
+  status_interval_seconds: 3
+  verbose_nodes: false

@@ -25,6 +25,7 @@ type ScenarioConfig struct {
 		DataShardsN        int   `yaml:"data_shards_n"`
 		ParityShardsK      int   `yaml:"parity_shards_k"`
 		PieceSizeBytes     int64 `yaml:"piece_size_bytes"`
+		PeerPieceSizesMB   []int `yaml:"peer_piece_sizes_mb"` // Optional per-peer piece size overrides in MiB (indexed by spawn order)
 		ChallengesPerPiece int   `yaml:"challenges_per_piece"`
 		KeepLocalCopy      bool  `yaml:"keep_local_copy"`
 	} `yaml:"erasure_coding"`
@@ -52,6 +53,8 @@ type ScenarioConfig struct {
 	Phases struct {
 		Phase1SettleTimeoutSeconds   int  `yaml:"phase1_settle_timeout_seconds"`
 		Phase2ConvergeTimeoutSeconds int  `yaml:"phase2_converge_timeout_seconds"`
+		SealAfterBackup              bool `yaml:"seal_after_backup"`          // Immediately seal each node's open partial shard after backup
+		PurgeLocalBeforeRestore      bool `yaml:"purge_local_before_restore"` // Delete local shard_* files in blobs/ & queue/ before Phase 3 restore to prove pure remote RS recovery
 		KillPeersBeforeRestore       int  `yaml:"kill_peers_before_restore"`
 		StatusIntervalSeconds        int  `yaml:"status_interval_seconds"`
 		VerboseNodes                 bool `yaml:"verbose_nodes"`
@@ -188,4 +191,13 @@ func (c *ScenarioConfig) TrustTierRules() []server.TrustTierRule {
 // TotalPiecesPerShard returns N + K.
 func (c *ScenarioConfig) TotalPiecesPerShard() int {
 	return c.ErasureCoding.DataShardsN + c.ErasureCoding.ParityShardsK
+}
+
+// PieceSizeForPeer returns the piece size in bytes for the 0-indexed peer
+// spawn order, honoring ErasureCoding.PeerPieceSizesMB when provided.
+func (c *ScenarioConfig) PieceSizeForPeer(index int) int64 {
+	if index >= 0 && index < len(c.ErasureCoding.PeerPieceSizesMB) && c.ErasureCoding.PeerPieceSizesMB[index] > 0 {
+		return int64(c.ErasureCoding.PeerPieceSizesMB[index]) * 1024 * 1024
+	}
+	return c.ErasureCoding.PieceSizeBytes
 }
