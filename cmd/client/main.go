@@ -1015,6 +1015,7 @@ func main() {
 		stateManager := client.NewStateManager(database, dbJobChan, archiveChan, verbose)
 
 		cryptoPool := client.NewCryptoPool(dataKey, cryptoThreads, uploadChan, archiveChan, verbose, enableCompression, stats, batchSize, uploaderThreads)
+		cryptoPool.SetBlockSize(blockSize)
 
 		if verbose {
 			log.Println("Pipeline components initialized. Starting threads...")

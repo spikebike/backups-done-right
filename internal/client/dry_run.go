@@ -123,6 +123,7 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	}
 
 	cryptoPool := NewCryptoPool(opts.DataKey, cryptoThreads, uploadChan, archiveChan, opts.Verbose, opts.EnableCompression, nil, batchSize, offerThreads)
+	cryptoPool.SetBlockSize(blockSize)
 
 	// Drain archiveChan in memory (never writes to SQLite) to map files -> chunk hashes.
 	type dryFileRecord struct {

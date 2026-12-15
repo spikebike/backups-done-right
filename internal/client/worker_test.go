@@ -153,3 +153,97 @@ func TestCryptoPoolMixedLargeAndSmallFilesConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestCryptoPoolLazyCipherBufsBoundedCacheAndCustomBlockSize(t *testing.T) {
+	dir := t.TempDir()
+	key := crypto.Hash([]byte("lazy-pool-bounded-cache-test-key"))
+
+	// 1. NewCryptoPool must allocate 0 ciphertext buffers upfront (no 400+ MiB startup spike).
+	uploadChan := make(chan UploadJob, 128)
+	archiveChan := make(chan FileArchive, 16)
+	jobChan := make(chan FileJob, 16)
+	pool := NewCryptoPool(key, 8, uploadChan, archiveChan, false, false, nil, 100, 4)
+	if alloc := pool.cipherAllocated.Load(); alloc != 0 {
+		t.Fatalf("expected 0 upfront ciphertext buffer allocations, got %d", alloc)
+	}
+
+	// 2. Custom block_size_bytes (256 KiB) + bounded session cache (max 4 entries).
+	const customBlockSize = 256 * 1024
+	pool.SetBlockSize(customBlockSize)
+	pool.SetMaxSessionCache(4)
+
+	// Write a 2.5 MiB file (10 full 256 KiB chunks, all unique) so it exceeds
+	// both LargeFileThreshold (1 MiB) and maxSessionCache (4).
+	const fileSize = 10 * customBlockSize
+	data := make([]byte, fileSize)
+	for i := range data {
+		data[i] = byte((i*17 + (i>>18)*53) & 0xff)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "custom.bin"), data, 0644); err != nil {
+		t.Fatalf("write custom.bin: %v", err)
+	}
+
+	pool.Start(jobChan)
+	var upWG sync.WaitGroup
+	uploadedCount := 0
+	upWG.Add(1)
+	go func() {
+		defer upWG.Done()
+		for job := range uploadChan {
+			uploadedCount++
+			if job.Release != nil {
+				job.Release()
+			}
+		}
+	}()
+
+	var gotArchive FileArchive
+	var arWG sync.WaitGroup
+	arWG.Add(1)
+	go func() {
+		defer arWG.Done()
+		for a := range archiveChan {
+			gotArchive = a
+		}
+	}()
+
+	jobChan <- FileJob{DirPath: dir, FileName: "custom.bin", BackupID: 1}
+	close(jobChan)
+	pool.Wait()
+	close(uploadChan)
+	close(archiveChan)
+	upWG.Wait()
+	arWG.Wait()
+
+	if len(gotArchive.Chunks) != 10 {
+		t.Fatalf("expected 10 chunks at 256 KiB block_size_bytes, got %d", len(gotArchive.Chunks))
+	}
+	if uploadedCount != 10 {
+		t.Fatalf("expected 10 uploaded chunks, got %d", uploadedCount)
+	}
+	// Session cache must stay strictly bounded at <= 4 entries.
+	if n := pool.sessionCache.len(); n > 4 {
+		t.Fatalf("expected bounded sessionCache <= 4 entries, got %d", n)
+	}
+	// Lazy allocation must only allocate what was actually needed (<= 10, nowhere near poolSize ~554!).
+	if alloc := pool.cipherAllocated.Load(); alloc == 0 || alloc > 10 {
+		t.Fatalf("expected lazy cipherBuf allocation in [1, 10], got %d", alloc)
+	}
+
+	// 3. Direct cache check: an in-flight entry must NEVER be evicted by completed entries.
+	cache := newSessionDedupCache(2)
+	inFlight, loaded := cache.lookupOrClaim("in-flight-key")
+	if loaded {
+		t.Fatal("expected fresh claim for in-flight-key")
+	}
+	for i := 0; i < 6; i++ {
+		k := fmt.Sprintf("done-%d", i)
+		e, _ := cache.lookupOrClaim(k)
+		cache.complete(k, e, "enc-"+k)
+	}
+	got, stillPresent := cache.lookupOrClaim("in-flight-key")
+	if !stillPresent || got != inFlight {
+		t.Fatalf("in-flight entry was evicted before completion!")
+	}
+	cache.complete("in-flight-key", inFlight, "enc-in-flight")
+}

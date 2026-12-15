@@ -20,10 +20,14 @@ import (
 const (
 	// defaultBlockSize is the default 4MB chunk size for file splitting.
 	defaultBlockSize = 4 * 1024 * 1024
-	// defaultLargeFileThreshold is the minimum file size (16 MiB = 4 chunks)
+	// defaultLargeFileChunks is the chunk count threshold (4 chunks = 16 MiB at 4 MiB blocks)
 	// above which CryptoPool fans chunks out across its shared chunk worker pool
 	// instead of processing the file serially on a single core.
-	defaultLargeFileThreshold = 4 * defaultBlockSize
+	defaultLargeFileChunks = 4
+	// defaultMaxSessionCache caps completed chunk entries kept in memory for
+	// intra-session deduplication (131,072 entries ≈ 16 MiB RAM, covering 512 GiB
+	// of unique 4 MiB chunks while keeping memory flat on petabyte-scale backups).
+	defaultMaxSessionCache = 131072
 	// cipherOverhead is the nonce (24 bytes) + Poly1305 tag (16 bytes).
 	cipherOverhead = crypto.NonceSizeX + 16
 )
@@ -63,6 +67,78 @@ type sessionHashEntry struct {
 	encHashHex string
 	err        error
 	done       chan struct{}
+}
+
+// sessionDedupCache provides concurrency-safe in-flight and recent-chunk session
+// deduplication with a strict O(1) FIFO eviction cap on completed entries.
+// In-flight entries are never evicted until they complete or fail.
+type sessionDedupCache struct {
+	mu         sync.Mutex
+	entries    map[string]*sessionHashEntry
+	ring       []string
+	pos        int
+	maxEntries int
+}
+
+func newSessionDedupCache(maxEntries int) *sessionDedupCache {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxSessionCache
+	}
+	return &sessionDedupCache{
+		entries:    make(map[string]*sessionHashEntry),
+		ring:       make([]string, maxEntries),
+		maxEntries: maxEntries,
+	}
+}
+
+func (c *sessionDedupCache) lookupOrClaim(key string) (*sessionHashEntry, bool) {
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return existing, true
+	}
+	entry := &sessionHashEntry{done: make(chan struct{})}
+	c.entries[key] = entry
+	c.mu.Unlock()
+	return entry, false
+}
+
+func (c *sessionDedupCache) complete(key string, entry *sessionHashEntry, encHashHex string) {
+	entry.encHashHex = encHashHex
+	close(entry.done)
+
+	c.mu.Lock()
+	if oldKey := c.ring[c.pos]; oldKey != "" && oldKey != key {
+		if oldEntry, ok := c.entries[oldKey]; ok {
+			// Only evict completed entries; never evict an in-flight entry.
+			select {
+			case <-oldEntry.done:
+				delete(c.entries, oldKey)
+			default:
+			}
+		}
+	}
+	c.ring[c.pos] = key
+	c.pos = (c.pos + 1) % c.maxEntries
+	c.mu.Unlock()
+}
+
+func (c *sessionDedupCache) fail(key string, entry *sessionHashEntry, err error) {
+	entry.err = err
+	close(entry.done)
+
+	c.mu.Lock()
+	if c.entries[key] == entry {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *sessionDedupCache) len() int {
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
 }
 
 type chunkWorkItem struct {
@@ -107,7 +183,8 @@ func (s *largeFileState) recordError(err error) {
 type CryptoPool struct {
 	Key                []byte
 	NumWorkers         int
-	LargeFileThreshold int64 // Files strictly larger than this fan chunks across chunk workers (default 16 MiB)
+	BlockSize          int   // Chunk size in bytes (defaults to 4 MiB; configured via SetBlockSize)
+	LargeFileThreshold int64 // Files strictly larger than this fan chunks across chunk workers (default 4 * BlockSize)
 	UploadChan         chan<- UploadJob
 	ArchiveChan        chan<- FileArchive
 	Verbose            bool
@@ -117,46 +194,89 @@ type CryptoPool struct {
 	chunkWG            sync.WaitGroup
 	chunkJobChan       chan chunkWorkItem
 	encryptor          *crypto.ChunkEncryptor
-	sessionUploads     sync.Map    // Track hashes already queued in this session (keyedChunkHashHex -> encHashHex)
-	cipherBufs         chan []byte // Pre-allocated free-list of reusable ciphertext buffers
-	rawChunkPool       sync.Pool   // Reusable raw chunk read buffers
+	sessionCache       *sessionDedupCache
+	cipherSem          chan struct{} // Caps total in-flight ciphertext buffers without upfront allocation
+	cipherFree         chan []byte   // Lazy reusable free-list of ciphertext buffers
+	cipherBufCap       int
+	cipherAllocated    atomic.Int64 // Count of lazily allocated ciphertext buffers (observability/tests)
+	rawChunkPool       sync.Pool    // Reusable raw chunk read buffers
 }
 
 func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, archiveChan chan<- FileArchive, verbose bool, compress bool, stats *BackupStats, batchSize int, numUploaders int) *CryptoPool {
 	if numWorkers <= 0 {
 		numWorkers = 1
 	}
-	// Pool size must be large enough to handle:
-	// 1. Chunks in the upload pipeline (chan cap)
-	// 2. Chunks being processed concurrently by file workers + chunk workers (numWorkers * 2)
-	// 3. Chunks being hoarded in uploader batches (numUploaders * batchSize)
+	// Pool capacity must accommodate:
+	// 1. Chunks buffered in UploadChan (cap(uploadChan))
+	// 2. Chunks concurrently encrypted by file workers + chunk workers (numWorkers * 2)
+	// 3. Chunks held in uploader batches (numUploaders * batchSize)
+	// Buffers are allocated LAZILY on demand, so idle or small incremental backups
+	// allocate 0 MiB upfront instead of hundreds of MiB.
 	poolSize := cap(uploadChan) + (numWorkers * 2) + (numUploaders * batchSize) + 10
-	if poolSize < 100 {
-		poolSize = 100
-	}
-	cipherBufs := make(chan []byte, poolSize)
-	for i := 0; i < poolSize; i++ {
-		cipherBufs <- make([]byte, 0, defaultBlockSize+cipherOverhead+1024)
+	if poolSize < 16 {
+		poolSize = 16
 	}
 	enc, _ := crypto.NewChunkEncryptor(key)
 
-	return &CryptoPool{
-		Key:                key,
-		NumWorkers:         numWorkers,
-		LargeFileThreshold: defaultLargeFileThreshold,
-		UploadChan:         uploadChan,
-		ArchiveChan:        archiveChan,
-		Verbose:            verbose,
-		Compress:           compress,
-		Stats:              stats,
-		encryptor:          enc,
-		cipherBufs:         cipherBufs,
-		rawChunkPool: sync.Pool{
-			New: func() any {
-				return make([]byte, defaultBlockSize)
-			},
+	p := &CryptoPool{
+		Key:          key,
+		NumWorkers:   numWorkers,
+		UploadChan:   uploadChan,
+		ArchiveChan:  archiveChan,
+		Verbose:      verbose,
+		Compress:     compress,
+		Stats:        stats,
+		encryptor:    enc,
+		sessionCache: newSessionDedupCache(defaultMaxSessionCache),
+		cipherSem:    make(chan struct{}, poolSize),
+		cipherFree:   make(chan []byte, poolSize),
+	}
+	p.SetBlockSize(defaultBlockSize)
+	return p
+}
+
+// SetBlockSize configures the chunk size used for file splitting and buffer sizing.
+// Must be called before Start(). Non-positive values fall back to defaultBlockSize (4 MiB).
+func (p *CryptoPool) SetBlockSize(blockSize int) {
+	if blockSize <= 0 {
+		blockSize = defaultBlockSize
+	}
+	p.BlockSize = blockSize
+	p.LargeFileThreshold = int64(defaultLargeFileChunks) * int64(blockSize)
+	p.cipherBufCap = blockSize + cipherOverhead + 1024
+	bs := blockSize
+	p.rawChunkPool = sync.Pool{
+		New: func() any {
+			return make([]byte, bs)
 		},
 	}
+}
+
+// SetMaxSessionCache caps the number of completed chunk hashes retained in
+// memory for intra-session deduplication. Must be called before Start().
+func (p *CryptoPool) SetMaxSessionCache(maxEntries int) {
+	p.sessionCache = newSessionDedupCache(maxEntries)
+}
+
+func (p *CryptoPool) acquireCipherBuf() []byte {
+	p.cipherSem <- struct{}{}
+	select {
+	case buf := <-p.cipherFree:
+		return buf[:0]
+	default:
+		p.cipherAllocated.Add(1)
+		return make([]byte, 0, p.cipherBufCap)
+	}
+}
+
+func (p *CryptoPool) releaseCipherBuf(buf []byte) {
+	if buf != nil && cap(buf) <= p.cipherBufCap*2 {
+		select {
+		case p.cipherFree <- buf[:0]:
+		default:
+		}
+	}
+	<-p.cipherSem
 }
 
 // Start launches the worker goroutines (plus shared chunk-crypto workers for
@@ -215,7 +335,7 @@ func (p *CryptoPool) worker(jobChan <-chan FileJob, wg *sync.WaitGroup, workerID
 		}
 		defer zstdEncoder.Close()
 		// Worker-local compression buffer, reused across all chunks/files.
-		compressBuf = make([]byte, 0, defaultBlockSize)
+		compressBuf = make([]byte, 0, p.BlockSize)
 	}
 
 	for job := range jobChan {
@@ -243,7 +363,7 @@ func (p *CryptoPool) chunkWorker(workerID int) {
 			return
 		}
 		defer zstdEncoder.Close()
-		compressBuf = make([]byte, 0, defaultBlockSize)
+		compressBuf = make([]byte, 0, p.BlockSize)
 	}
 
 	for item := range p.chunkJobChan {
@@ -283,27 +403,26 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		plainHashHex = hex.EncodeToString(crypto.Hash(chunk))
 	}
 
-	// Check session deduplication — fast in-memory cache to prevent concurrent processing of the same chunk
+	// Check bounded session deduplication cache (prevents duplicate concurrent
+	// encryption while capping RAM flat even on petabyte-scale backups).
 	var encHashHex string
 	ciphertextSize := len(chunk) + cipherOverhead
 
-	entry := &sessionHashEntry{done: make(chan struct{})}
-	actualEntry, loaded := p.sessionUploads.LoadOrStore(plainHashHex, entry)
+	entry, loaded := p.sessionCache.lookupOrClaim(plainHashHex)
 	if loaded {
-		// Another worker is processing this hash — wait for it to finish encrypting
-		e := actualEntry.(*sessionHashEntry)
+		// Another worker is processing (or recently finished) this hash
 		select {
-		case <-e.done:
-			if e.err != nil {
-				return ChunkArchive{}, e.err
+		case <-entry.done:
+			if entry.err != nil {
+				return ChunkArchive{}, entry.err
 			}
-			encHashHex = e.encHashHex
+			encHashHex = entry.encHashHex
 		case <-time.After(5 * time.Minute):
 			return ChunkArchive{}, fmt.Errorf("timeout waiting for concurrent worker to process hash %s", plainHashHex)
 		}
 	} else {
 		// We own this hash for this session — encrypt it using the pre-computed keyed nonce
-		cipherBuf := <-p.cipherBufs
+		cipherBuf := p.acquireCipherBuf()
 		var ciphertext []byte
 		var encErr error
 		if p.encryptor != nil {
@@ -312,30 +431,28 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 			ciphertext, encErr = crypto.EncryptTo(p.Key, chunk, cipherBuf)
 		}
 		if encErr != nil {
-			entry.err = fmt.Errorf("encryption error: %w", encErr)
-			close(entry.done)
-			p.cipherBufs <- cipherBuf[:0]
-			p.sessionUploads.Delete(plainHashHex)
-			return ChunkArchive{}, entry.err
+			err := fmt.Errorf("encryption error: %w", encErr)
+			p.releaseCipherBuf(cipherBuf)
+			p.sessionCache.fail(plainHashHex, entry, err)
+			return ChunkArchive{}, err
 		}
 
 		// Hash ciphertext chunk
 		encHash := crypto.Hash(ciphertext)
 		encHashHex = hex.EncodeToString(encHash)
 
-		// Update session cache with actual encHashHex and signal waiting workers
-		entry.encHashHex = encHashHex
-		close(entry.done)
+		// Publish result to waiters and record in bounded eviction ring
+		p.sessionCache.complete(plainHashHex, entry, encHashHex)
 
 		// Queue for upload (In-Memory) — uploader calls Release to return buffer
-		bufs := p.cipherBufs // capture for closure
+		pool := p
 		p.UploadChan <- UploadJob{
 			Hash:      encHashHex,
 			Size:      int64(ciphertextSize),
 			Data:      ciphertext,
 			IsSpecial: false,
 			Release: func() {
-				bufs <- cipherBuf[:0]
+				pool.releaseCipherBuf(ciphertext)
 			},
 		}
 	}
@@ -401,7 +518,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 
 	threshold := p.LargeFileThreshold
 	if threshold <= 0 {
-		threshold = defaultLargeFileThreshold
+		threshold = int64(defaultLargeFileChunks) * int64(p.BlockSize)
 	}
 
 	// 4. Process in 4MB blocks:
@@ -451,7 +568,11 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 }
 
 func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive) error {
-	estChunks := int((fileSize + defaultBlockSize - 1) / defaultBlockSize)
+	blockSize := int64(p.BlockSize)
+	if blockSize <= 0 {
+		blockSize = defaultBlockSize
+	}
+	estChunks := int((fileSize + blockSize - 1) / blockSize)
 	if estChunks < 0 {
 		estChunks = 0
 	}
