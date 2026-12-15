@@ -19,6 +19,7 @@ import (
 	"github.com/klauspost/reedsolomon"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"golang.org/x/time/rate"
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/crypto"
@@ -79,9 +80,14 @@ type Engine struct {
 	UploadLimiter   *rate.Limiter
 	DownloadLimiter *rate.Limiter
 	// Discovery & Placement
-	BootstrapPeers         []string
-	DHTProtocolPrefix      string
-	RequireSubnetDiversity bool
+	BootstrapPeers             []string
+	DHTProtocolPrefix          string
+	PeerMinRTTMs               float64
+	PeerPreferLowestRTT        bool
+	PeerSubnetIPv4Bits         int
+	PeerSubnetIPv6Bits         int
+	PeerRequireSubnetDiversity bool
+	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
 	// Peer Management
 	LocalPeerNode         rpc.PeerNode
 	ActivePeers           map[int64]rpc.PeerNode
@@ -150,9 +156,14 @@ type EngineConfig struct {
 	ChallengeInterval       time.Duration
 	DiscoveryInterval       time.Duration
 	RepairInterval          time.Duration
-	BootstrapPeers          []string
-	DHTProtocolPrefix       string
-	RequireSubnetDiversity  bool
+	BootstrapPeers             []string
+	DHTProtocolPrefix          string
+	PeerMinRTTMs               float64
+	PeerPreferLowestRTT        bool
+	PeerSubnetIPv4Bits         int
+	PeerSubnetIPv6Bits         int
+	PeerRequireSubnetDiversity bool
+	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
 }
 
 // NewEngine creates a new server Engine from the provided configuration.
@@ -331,7 +342,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 		RepairInterval:             repairInterval,
 		BootstrapPeers:             cfg.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.DHTProtocolPrefix,
-		RequireSubnetDiversity:     cfg.RequireSubnetDiversity,
+		PeerMinRTTMs:               cfg.PeerMinRTTMs,
+		PeerPreferLowestRTT:        cfg.PeerPreferLowestRTT,
+		PeerSubnetIPv4Bits:         cfg.PeerSubnetIPv4Bits,
+		PeerSubnetIPv6Bits:         cfg.PeerSubnetIPv6Bits,
+		PeerRequireSubnetDiversity: cfg.PeerRequireSubnetDiversity,
+		PingPeerFunc:               cfg.PingPeerFunc,
 		pendingItems:               make(map[string]rpc.Metadata),
 		streamSemaphore:            make(chan struct{}, cfg.MaxConcurrentStreams),
 		StreamBufferPool: sync.Pool{

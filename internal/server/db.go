@@ -81,7 +81,9 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		total_shards INTEGER NOT NULL DEFAULT 0,
 		current_shards INTEGER NOT NULL DEFAULT 0,
 		is_manual INTEGER NOT NULL DEFAULT 0, -- 1 if explicitly added by user
-		source TEXT NOT NULL DEFAULT 'manual' -- 'manual' or 'dht'
+		source TEXT NOT NULL DEFAULT 'manual', -- 'manual' or 'dht'
+		rtt_ms REAL NOT NULL DEFAULT 0,
+		rejection_reason TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS clients (
@@ -228,6 +230,8 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_fail_count INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN offline_since DATETIME")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rtt_ms REAL NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rejection_reason TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
 	_, _ = db.Exec("ALTER TABLE outbound_pieces ADD COLUMN piece_hash TEXT NOT NULL DEFAULT ''")

@@ -17,7 +17,11 @@
 | `max_concurrent_streams` | int | Max number of concurrent out-of-band piece transfers (default 4) |
 | `max_upload_kbps` | int | Maximum outbound bandwidth in KB/s (default 0, unlimited) |
 | `max_download_kbps` | int | Maximum inbound bandwidth in KB/s (default 0, unlimited) |
-| `require_subnet_diversity` | bool | If true, strictly refuse placing two Reed-Solomon pieces of the same shard in the same public `/24` IPv4 or `/48` IPv6 subnet. Default `false` (soft preference: always prefers distinct public subnets when available, falls back in small/test swarms; loopback & LAN/RFC 1918 IPs are always exempt). |
+| `peer_min_rtt_ms` | float | Minimum ping RTT in milliseconds required before automatically adopting a DHT-discovered peer (default `4` — clears same rack/office/datacenter). Set to `0` to disable and allow peers on the local network. Manually added peers (`client addpeer`) always bypass all limits. |
+| `peer_prefer_lowest_rtt` | bool | When placing outbound shard pieces, prefer the lowest measured RTT among eligible peers above `peer_min_rtt_ms` (default `true`). RTT is seeded via libp2p ping and continuously updated via EWMA from `ChallengePiece` responses. |
+| `peer_subnet_ipv4_bits` | int | IPv4 CIDR prefix length for off-site subnet diversity during DHT adoption and shard placement (default `24`). Set to `0` to disable IPv4 subnet checks and allow local-network peers. Manually added peers always bypass. |
+| `peer_subnet_ipv6_bits` | int | IPv6 CIDR prefix length for off-site subnet diversity during DHT adoption and shard placement (default `60`). Set to `0` to disable IPv6 subnet checks and allow local-network peers. Manually added peers always bypass. |
+| `peer_require_subnet_diversity` | bool | If `true`, strictly refuse placing two Reed-Solomon pieces of the same shard onto DHT peers in the same subnet. Default `false` (soft preference during placement: prefers distinct subnets when available, falls back in small swarms; manually added peers always bypass). |
 
 ## erasure_coding
 | Parameter | Type | Default | Description |
@@ -107,7 +111,10 @@ Reed-Solomon encoding runs in parallel across CPU cores (both across sealed shar
 | `network.max_concurrent_streams` | `2`–`4` (default `4`) | `16`–`32` (scales across CPU cores & peers) |
 | `network.max_upload_kbps` | `1000`–`5000` (avoid saturating uplink) | `0` (unlimited) |
 | `network.max_download_kbps` | `0` (or cap to taste) | `0` (unlimited) |
-| `network.require_subnet_diversity` | `false` (soft preference) | `true` (strict `/24` IPv4 & `/48` IPv6 placement) |
+| `network.peer_min_rtt_ms` | `4` (skip same-building/LAN DHT peers; `0` to allow LAN) | `4`–`10` (strict off-site geographic separation) |
+| `network.peer_prefer_lowest_rtt` | `true` (fastest off-site peers first) | `true` (lowest RTT above `peer_min_rtt_ms`) |
+| `network.peer_subnet_ipv4_bits` / `ipv6_bits` | `24` / `60` (`0` to allow local network) | `24` / `60` (or `16` / `48` for broader diversity) |
+| `network.peer_require_subnet_diversity` | `false` (soft preference during placement) | `true` (strict subnet separation across shard pieces) |
 | `client.yaml` `pipeline.upload_threads` | `2` | `8`–`16` |
 
 > **100G Throughput Note:** Each single peer-to-peer stream carries per-peer XChaCha20 + inner PQ-TLS 1.3 + outer TLS 1.3 on one goroutine (~3–15 Gbps per core). To utilize a 10G–100G link, set `max_concurrent_streams: 16`–`32` and maintain enough peers (`10+`) so outbound batches fan out across many parallel streams and CPU cores simultaneously.
@@ -129,7 +136,11 @@ network:
   max_concurrent_streams: 32
   max_upload_kbps: 0        # unlimited
   max_download_kbps: 0      # unlimited
-  require_subnet_diversity: true
+  peer_min_rtt_ms: 4
+  peer_prefer_lowest_rtt: true
+  peer_subnet_ipv4_bits: 24
+  peer_subnet_ipv6_bits: 60
+  peer_require_subnet_diversity: true
 ```
 
 ## Example
@@ -139,6 +150,12 @@ admin_public_key: "6b3c...a2d4"
 
 network:
   listen_address: "0.0.0.0:8081"
+  # Off-site peer diversity for automatic DHT adoption (manual peers bypass all limits).
+  # Set to 0 to disable and allow peers on the local network.
+  peer_min_rtt_ms: 4
+  peer_prefer_lowest_rtt: true
+  peer_subnet_ipv4_bits: 24
+  peer_subnet_ipv6_bits: 60
 
 erasure_coding:
   data_shards_n: 2

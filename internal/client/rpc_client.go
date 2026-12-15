@@ -30,6 +30,8 @@ type PeerMeta struct {
 	ChallengesPassed    uint32
 	ConnectionsOk       uint32
 	IntegrityAttempts   uint32
+	RTTMs               float64
+	RejectionReason     string
 }
 
 // ClientMeta represents a client authorized to use the server.
@@ -198,6 +200,8 @@ func (m *MockRPCClient) ListPeers(ctx context.Context) ([]PeerMeta, error) {
 				ChallengesPassed:    p.ChallengesPassed,
 				ConnectionsOk:       p.ConnectionsOk,
 				IntegrityAttempts:   p.IntegrityAttempts,
+				RTTMs:               p.RTTMs,
+				RejectionReason:     p.RejectionReason,
 			})
 		}
 		return peers, nil

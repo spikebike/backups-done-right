@@ -655,7 +655,7 @@ func main() {
 
 		var active, pending []client.PeerMeta
 		for _, p := range peers {
-			if p.Source == "manual" {
+			if p.Source == "manual" || p.Status == "trusted" {
 				active = append(active, p)
 			} else {
 				pending = append(pending, p)
@@ -664,9 +664,9 @@ func main() {
 
 		header := func(title string) {
 			fmt.Printf("\n=== %s ===\n", title)
-			fmt.Printf("%-3s | %-20s | %-10s | %-10s | %-11s | %-12s | %-10s | %-10s | %-7s | %-7s | %-20s | %s\n",
-				"ID", "IP Address", "Status", "Source", "Inbound Pcs", "Outbound Pcs", "Inbound MB", "Outbound MB", "Uptime", "Pass%", "Contact", "Last Seen")
-			fmt.Println(strings.Repeat("-", 175))
+			fmt.Printf("%-3s | %-20s | %-10s | %-7s | %-8s | %-11s | %-12s | %-10s | %-10s | %-7s | %-7s | %-20s | %-19s | %s\n",
+				"ID", "IP Address", "Status", "Source", "RTT", "Inbound Pcs", "Outbound Pcs", "Inbound MB", "Outbound MB", "Uptime", "Pass%", "Contact", "Last Seen", "Reason")
+			fmt.Println(strings.Repeat("-", 195))
 		}
 
 		renderPeers := func(list []client.PeerMeta) {
@@ -678,13 +678,17 @@ func main() {
 				if p.IntegrityAttempts > 0 {
 					passPct = float64(p.ChallengesPassed) / float64(p.IntegrityAttempts) * 100
 				}
-				fmt.Printf("%-3d | %-20s | %-10s | %-10s | %-11d | %-12d | %10.2f | %10.2f | %5.1f%% | %5.1f%% | %-20s | %s\n",
-					p.ID, p.IPAddress, p.Status, p.Source,
+				rttStr := "-"
+				if p.RTTMs > 0 {
+					rttStr = fmt.Sprintf("%.1fms", p.RTTMs)
+				}
+				fmt.Printf("%-3d | %-20s | %-10s | %-7s | %-8s | %-11d | %-12d | %10.2f | %10.2f | %5.1f%% | %5.1f%% | %-20s | %-19s | %s\n",
+					p.ID, p.IPAddress, p.Status, p.Source, rttStr,
 					p.CurrentShards,
 					p.OutboundStorageSize/(256*1024*1024),
 					float64(p.InboundBytes)/(1024*1024),
 					float64(p.OutboundBytes)/(1024*1024),
-					uptimePct, passPct, p.ContactInfo, p.LastSeen)
+					uptimePct, passPct, p.ContactInfo, p.LastSeen, p.RejectionReason)
 			}
 			fmt.Println("==============================")
 		}
@@ -693,7 +697,7 @@ func main() {
 		renderPeers(active)
 
 		if len(pending) > 0 {
-			header("Pending Discovery (DHT)")
+			header("Discovered / Pending Peers (DHT)")
 			renderPeers(pending)
 		}
 

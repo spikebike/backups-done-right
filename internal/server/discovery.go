@@ -201,7 +201,7 @@ func (e *Engine) retryKnownPeers(ctx context.Context) {
 	// Query peers that haven't been seen recently or are not currently connected,
 	// prioritizing manually added or data-bearing peers (and enabling reborn
 	// peers in recovery mode to be discovered and dialed via the DHT).
-	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, first_seen, is_manual, current_shards FROM peers WHERE status != 'blocked'")
+	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, first_seen, is_manual, current_shards FROM peers WHERE status NOT IN ('blocked', 'rejected')")
 	if err != nil {
 		log.Printf("DiscoveryWorker: failed to query known peers for retry: %v", err)
 		return
@@ -342,7 +342,7 @@ func (e *Engine) collectBootstrapPeers(isPrivate bool) []peer.AddrInfo {
 		rows, err := e.DB.Query(`
 			SELECT ip_address, public_key
 			FROM peers
-			WHERE status != 'blocked' AND ip_address != ''
+			WHERE status NOT IN ('blocked', 'rejected') AND ip_address != ''
 			ORDER BY last_seen DESC
 			LIMIT 32
 		`)

@@ -5,7 +5,12 @@ The Troc Backup (TBR) system utilizes a fully automated, trust-escalating peer d
 ## 1. DHT Discovery (`DiscoveryWorker`)
 - **Initialization:** Nodes with DHT discovery enabled join the libp2p Kademlia DHT. Nodes with public IP addresses (like VPS servers) can be configured to act as routing servers (`ModeAuto`), making the network resilient and discoverable.
 - **Advertisement & Search:** Every ~15 minutes, the worker advertises its presence on the DHT using the service tag `"tbr-v1.0"`. Concurrently, it actively searches for other peers advertising the same tag.
-- **Connection & Lazy Registration:** When a new peer is found, the node attempts to connect and triggers a "lazy registration" via the Cap'n Proto `Announce` RPC.
+- **Connection & Lazy Registration:** When a new peer is found, the node attempts to connect, triggers a "lazy registration" via the Cap'n Proto `Announce` RPC, and measures baseline latency with libp2p ping (`/ipfs/ping/1.0.0`, minimum of 3 samples).
+- **Off-Site Diversity Gate (DHT Peers Only):** Before spending adoption bandwidth, automatic DHT adoption enforces the `network.peer_*` off-site rules (unless disabled by setting them to `0`):
+  - **Minimum RTT (`peer_min_rtt_ms`, default `4` ms):** Rejects peers closer than the threshold (e.g. same rack, office, or datacenter) with `status = 'rejected'` and reason `RTT too low (<measured>ms < <min>ms)`.
+  - **Subnet Diversity (`peer_subnet_ipv4_bits`, default `24`; `peer_subnet_ipv6_bits`, default `60`):** Rejects peers sharing a CIDR prefix with the local server or an existing trusted/testing peer with reason `Same subnet (<cidr>)`.
+  - **Manual Peer Bypass:** Peers added via `client addpeer` (`is_manual = 1`) bypass all RTT and subnet limits. Rejected DHT peers and their exact reasons are visible in `client listpeers`.
+  - **Ongoing RTT Tracking & Placement Preference:** Every passing `ChallengePiece` updates `peers.rtt_ms` via EWMA (`alpha = 0.25`). With `peer_prefer_lowest_rtt: true` (default), `OutboundWorker` ranks eligible peers by lowest RTT above `peer_min_rtt_ms` so backups favor fast nearby off-site peers.
 
 ## 2. Immediate Bidirectional Testing
 To prevent nodes from idling in a discovered state until their own periodic DHT scan fires, the system utilizes **Immediate Bidirectional Testing**. 

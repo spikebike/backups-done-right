@@ -74,20 +74,33 @@ type S3Config struct {
 	UseSSL    bool   `yaml:"use_ssl"`
 }
 
+// Default off-site peer diversity & RTT settings for production servers.
+// Set any numeric value to 0 in server.yaml to disable it (e.g. for local/LAN testing).
+const (
+	DefaultPeerMinRTTMs        = 4.0
+	DefaultPeerPreferLowestRTT = true
+	DefaultPeerSubnetIPv4Bits  = 24
+	DefaultPeerSubnetIPv6Bits  = 60
+)
+
 // ServerConfig represents the configuration for the zero-knowledge server node.
 type ServerConfig struct {
 	Mnemonic         string `yaml:"mnemonic"`            // 24-word recovery phrase
 	AdminPublicKey   string `yaml:"admin_public_key"`    // Authorized client P-384 public key (hex) for management
 	AdminPQPublicKey string `yaml:"admin_pq_public_key"` // Optional 64-char hex ML-DSA-87 fingerprint pinned for the admin client
-	ContactInfo    string `yaml:"contact_info"`     // Optional contact info (email, social, etc.)
-	Network struct {
-		ListenAddress          string `yaml:"listen_address"`
-		EnableUPnP             bool   `yaml:"enable_upnp"`
-		StandaloneMode         bool   `yaml:"standalone_mode"` // If true, no peers, no erasure coding, no challenges
-		MaxUploadKBPS          int    `yaml:"max_upload_kbps"`
-		MaxDownloadKBPS        int    `yaml:"max_download_kbps"`
-		MaxConcurrentStreams   int    `yaml:"max_concurrent_streams"`
-		RequireSubnetDiversity bool   `yaml:"require_subnet_diversity"` // If true, refuse placing two RS pieces of a shard in the same public /24 (IPv4) or /48 (IPv6); default false (soft preference)
+	ContactInfo      string `yaml:"contact_info"`        // Optional contact info (email, social, etc.)
+	Network          struct {
+		ListenAddress              string   `yaml:"listen_address"`
+		EnableUPnP                 bool     `yaml:"enable_upnp"`
+		StandaloneMode             bool     `yaml:"standalone_mode"` // If true, no peers, no erasure coding, no challenges
+		MaxUploadKBPS              int      `yaml:"max_upload_kbps"`
+		MaxDownloadKBPS            int      `yaml:"max_download_kbps"`
+		MaxConcurrentStreams       int      `yaml:"max_concurrent_streams"`
+		PeerMinRTTMs               *float64 `yaml:"peer_min_rtt_ms"`               // Minimum RTT in ms for automatic DHT adoption (default 4; 0 = disabled)
+		PeerPreferLowestRTT        *bool    `yaml:"peer_prefer_lowest_rtt"`        // Prefer lowest RTT (above peer_min_rtt_ms) when placing pieces (default true)
+		PeerSubnetIPv4Bits         *int     `yaml:"peer_subnet_ipv4_bits"`         // IPv4 prefix length for peer subnet diversity (default 24; 0 = disabled)
+		PeerSubnetIPv6Bits         *int     `yaml:"peer_subnet_ipv6_bits"`         // IPv6 prefix length for peer subnet diversity (default 60; 0 = disabled)
+		PeerRequireSubnetDiversity bool     `yaml:"peer_require_subnet_diversity"` // If true, refuse placing two RS pieces of a shard onto DHT peers in the same subnet; default false (soft preference)
 	} `yaml:"network"`
 
 	ErasureCoding struct {
@@ -179,4 +192,58 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// EffectivePeerMinRTTMs returns the configured minimum RTT (ms) for DHT peer
+// adoption, defaulting to DefaultPeerMinRTTMs when omitted in server.yaml.
+// An explicit 0 (or negative value) disables the check.
+func (c *ServerConfig) EffectivePeerMinRTTMs() float64 {
+	if c == nil || c.Network.PeerMinRTTMs == nil {
+		return DefaultPeerMinRTTMs
+	}
+	if *c.Network.PeerMinRTTMs <= 0 {
+		return 0
+	}
+	return *c.Network.PeerMinRTTMs
+}
+
+// EffectivePeerPreferLowestRTT returns whether outbound placement prefers the
+// lowest-RTT eligible peers above peer_min_rtt_ms (default true).
+func (c *ServerConfig) EffectivePeerPreferLowestRTT() bool {
+	if c == nil || c.Network.PeerPreferLowestRTT == nil {
+		return DefaultPeerPreferLowestRTT
+	}
+	return *c.Network.PeerPreferLowestRTT
+}
+
+// EffectivePeerSubnetIPv4Bits returns the IPv4 prefix length for peer subnet
+// diversity (default 24; explicit 0 disables IPv4 subnet checks).
+func (c *ServerConfig) EffectivePeerSubnetIPv4Bits() int {
+	if c == nil || c.Network.PeerSubnetIPv4Bits == nil {
+		return DefaultPeerSubnetIPv4Bits
+	}
+	v := *c.Network.PeerSubnetIPv4Bits
+	if v <= 0 {
+		return 0
+	}
+	if v > 32 {
+		return 32
+	}
+	return v
+}
+
+// EffectivePeerSubnetIPv6Bits returns the IPv6 prefix length for peer subnet
+// diversity (default 60; explicit 0 disables IPv6 subnet checks).
+func (c *ServerConfig) EffectivePeerSubnetIPv6Bits() int {
+	if c == nil || c.Network.PeerSubnetIPv6Bits == nil {
+		return DefaultPeerSubnetIPv6Bits
+	}
+	v := *c.Network.PeerSubnetIPv6Bits
+	if v <= 0 {
+		return 0
+	}
+	if v > 128 {
+		return 128
+	}
+	return v
 }

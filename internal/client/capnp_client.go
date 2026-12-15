@@ -316,6 +316,7 @@ func (c *CapnpRPCClient) ListPeers(ctx context.Context) ([]PeerMeta, error) {
 		lastSeen, _ := cp.LastSeen()
 		contact, _ := cp.ContactInfo()
 		source, _ := cp.Source()
+		rejectionReason, _ := cp.RejectionReason()
 		peers = append(peers, PeerMeta{
 			ID:                  int64(cp.Id()),
 			IPAddress:           addr,
@@ -336,6 +337,8 @@ func (c *CapnpRPCClient) ListPeers(ctx context.Context) ([]PeerMeta, error) {
 			ChallengesPassed:    cp.ChallengesPassed(),
 			ConnectionsOk:       cp.ConnectionsOk(),
 			IntegrityAttempts:   cp.IntegrityAttempts(),
+			RTTMs:               cp.RttMs(),
+			RejectionReason:     rejectionReason,
 		})
 	}
 	return peers, nil

@@ -169,7 +169,9 @@ func (e *Engine) verifyAdoptionChallengeStage(ctx context.Context, peerID int64)
 		return false, true, fmt.Errorf("invalid piece hash %q: %w", pieceHash, err)
 	}
 
+	challengeStart := time.Now()
 	received, err := client.ChallengePiece(ctx, hashBytes, uint64(offset))
+	challengeRTT := time.Since(challengeStart)
 	if err != nil {
 		return false, true, fmt.Errorf("ChallengePiece RPC failed: %w", err)
 	}
@@ -180,6 +182,7 @@ func (e *Engine) verifyAdoptionChallengeStage(ctx context.Context, peerID int64)
 	if !bytes.Equal(received, expectedData) {
 		return false, true, fmt.Errorf("proof-of-storage mismatch at offset %d for test piece %s", offset, pieceHash[:min(12, len(pieceHash))])
 	}
+	e.RecordPeerRTT(ctx, peerID, challengeRTT)
 	return true, true, nil
 }
 

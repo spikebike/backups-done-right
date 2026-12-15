@@ -267,6 +267,8 @@ func (a *backupServerAdapter) ListPeers(ctx context.Context, call rpc.BackupServ
 		cp.SetTotalShards(p.TotalShards)
 		cp.SetCurrentShards(p.CurrentShards)
 		cp.SetSource(p.Source)
+		cp.SetRttMs(p.RTTMs)
+		cp.SetRejectionReason(p.RejectionReason)
 	}
 	return nil
 }

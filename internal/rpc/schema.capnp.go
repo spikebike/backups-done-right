@@ -9,6 +9,7 @@ import (
 	schemas "capnproto.org/go/capnp/v3/schemas"
 	server "capnproto.org/go/capnp/v3/server"
 	context "context"
+	math "math"
 )
 
 type TransferMetadata capnp.Struct
@@ -415,12 +416,12 @@ type PeerInfo capnp.Struct
 const PeerInfo_TypeID = 0xbdf02a5900aaac37
 
 func NewPeerInfo(s *capnp.Segment) (PeerInfo, error) {
-	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 80, PointerCount: 7})
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8})
 	return PeerInfo(st), err
 }
 
 func NewRootPeerInfo(s *capnp.Segment) (PeerInfo, error) {
-	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 80, PointerCount: 7})
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8})
 	return PeerInfo(st), err
 }
 
@@ -678,12 +679,38 @@ func (s PeerInfo) SetOutboundBytes(v uint64) {
 	capnp.Struct(s).SetUint64(72, v)
 }
 
+func (s PeerInfo) RttMs() float64 {
+	return math.Float64frombits(capnp.Struct(s).Uint64(80))
+}
+
+func (s PeerInfo) SetRttMs(v float64) {
+	capnp.Struct(s).SetUint64(80, math.Float64bits(v))
+}
+
+func (s PeerInfo) RejectionReason() (string, error) {
+	p, err := capnp.Struct(s).Ptr(7)
+	return p.Text(), err
+}
+
+func (s PeerInfo) HasRejectionReason() bool {
+	return capnp.Struct(s).HasPtr(7)
+}
+
+func (s PeerInfo) RejectionReasonBytes() ([]byte, error) {
+	p, err := capnp.Struct(s).Ptr(7)
+	return p.TextBytes(), err
+}
+
+func (s PeerInfo) SetRejectionReason(v string) error {
+	return capnp.Struct(s).SetText(7, v)
+}
+
 // PeerInfo_List is a list of PeerInfo.
 type PeerInfo_List = capnp.StructList[PeerInfo]
 
 // NewPeerInfo creates a new list of PeerInfo.
 func NewPeerInfo_List(s *capnp.Segment, sz int32) (PeerInfo_List, error) {
-	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 80, PointerCount: 7}, sz)
+	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8}, sz)
 	return capnp.StructList[PeerInfo](l), err
 }
 

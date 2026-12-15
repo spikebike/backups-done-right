@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,7 +98,7 @@ func (e *Engine) syncMirroredShards(ctx context.Context) {
 			SELECT p.id, p.ip_address, p.public_key 
 			FROM peers p
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ? AND op.piece_index = 0
-			WHERE p.status != 'blocked'
+			WHERE p.status NOT IN ('blocked', 'rejected')
 			  AND (op.shard_id IS NULL OR (op.status != 'uploaded' AND op.status != 'pending'))
 		`
 		pRows, err := e.DB.QueryContext(ctx, query, s.id)
@@ -245,7 +246,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 
 	for _, job := range jobs {
 		query := `
-			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size
+			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size, p.rtt_ms
 			FROM peers p
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ?
 		`
@@ -263,7 +264,7 @@ func (e *Engine) processQueue(ctx context.Context) {
 			)
 		)
 		AND (op.shard_id IS NULL OR (op.status != 'uploaded' AND op.status != 'pending'))
-		AND p.status != 'blocked'
+		AND p.status NOT IN ('blocked', 'rejected')
 		ORDER BY p.last_seen DESC
 		`
 		limitBytes := e.UntrustedPeerUploadLimitMB * 1024 * 1024
@@ -300,11 +301,12 @@ func (e *Engine) processQueue(ctx context.Context) {
 			trustTier     int
 			maxStorageGB  int64
 			outboundBytes int64
+			rttMs         float64
 		}
 		var candidates []candidatePeer
 		for cRows.Next() {
 			var c candidatePeer
-			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes); err == nil {
+			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes, &c.rttMs); err == nil {
 				// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
 				if !job.IsMirrored && c.status == "trusted" {
 					effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
@@ -324,34 +326,64 @@ func (e *Engine) processQueue(ctx context.Context) {
 			continue
 		}
 
+		// When peer_prefer_lowest_rtt is enabled, rank candidates by lowest RTT
+		// above peer_min_rtt_ms first, then unknown RTT, then below-min-RTT peers
+		// (e.g. manually added LAN peers), preserving last_seen DESC on ties.
+		if e.PeerPreferLowestRTT {
+			rttTier := func(rtt float64) int {
+				if rtt > 0 && (e.PeerMinRTTMs <= 0 || rtt >= e.PeerMinRTTMs) {
+					return 0
+				}
+				if rtt <= 0 {
+					return 1
+				}
+				return 2
+			}
+			sort.SliceStable(candidates, func(i, j int) bool {
+				ti, tj := rttTier(candidates[i].rttMs), rttTier(candidates[j].rttMs)
+				if ti != tj {
+					return ti < tj
+				}
+				if ti == 0 {
+					return candidates[i].rttMs < candidates[j].rttMs
+				}
+				if ti == 2 {
+					return candidates[i].rttMs > candidates[j].rttMs
+				}
+				return false
+			})
+		}
+
 		var peerID int64
 		if job.IsMirrored {
 			peerID = candidates[0].id
 		} else {
-			// Gather public subnets (/24 IPv4, /48 IPv6) already holding a piece of this shard
+			// Gather subnets already holding a piece of this shard when subnet diversity is enabled.
 			usedSubnets := make(map[string]bool)
-			sRows, sErr := tx.QueryContext(ctx, `
-				SELECT p.ip_address
-				FROM outbound_pieces op
-				JOIN peers p ON op.peer_id = p.id
-				WHERE op.shard_id = ? AND op.status IN ('pending', 'uploaded')
-			`, job.ShardID)
-			if sErr == nil {
-				for sRows.Next() {
-					var existingAddr string
-					if err := sRows.Scan(&existingAddr); err == nil {
-						if key := PublicSubnetKey(existingAddr); key != "" {
-							usedSubnets[key] = true
+			if e.PeerSubnetIPv4Bits > 0 || e.PeerSubnetIPv6Bits > 0 {
+				sRows, sErr := tx.QueryContext(ctx, `
+					SELECT p.ip_address
+					FROM outbound_pieces op
+					JOIN peers p ON op.peer_id = p.id
+					WHERE op.shard_id = ? AND op.status IN ('pending', 'uploaded')
+				`, job.ShardID)
+				if sErr == nil {
+					for sRows.Next() {
+						var existingAddr string
+						if err := sRows.Scan(&existingAddr); err == nil {
+							if key := SubnetKey(existingAddr, e.PeerSubnetIPv4Bits, e.PeerSubnetIPv6Bits); key != "" {
+								usedSubnets[key] = true
+							}
 						}
 					}
+					sRows.Close()
 				}
-				sRows.Close()
 			}
 
-			// Strongly prefer a peer in a distinct public subnet (LAN/loopback peers return "" and are always allowed).
+			// Strongly prefer a peer in a distinct subnet (or disabled subnet family returning "").
 			selected := int64(0)
 			for _, c := range candidates {
-				subnet := PublicSubnetKey(c.ipAddr)
+				subnet := SubnetKey(c.ipAddr, e.PeerSubnetIPv4Bits, e.PeerSubnetIPv6Bits)
 				if subnet == "" || !usedSubnets[subnet] {
 					selected = c.id
 					break
@@ -359,16 +391,28 @@ func (e *Engine) processQueue(ctx context.Context) {
 			}
 
 			if selected == 0 {
-				if e.RequireSubnetDiversity {
+				if e.PeerRequireSubnetDiversity {
+					// Manually added peers always bypass strict subnet diversity restrictions.
+					for _, c := range candidates {
+						if c.isManual == 1 {
+							selected = c.id
+							break
+						}
+					}
+				}
+			}
+
+			if selected == 0 {
+				if e.PeerRequireSubnetDiversity {
 					if e.Verbose {
-						log.Printf("OutboundWorker: deferring shard %d piece %d (require_subnet_diversity=true, all %d eligible peers share existing public subnets)", job.ShardID, job.PieceIndex, len(candidates))
+						log.Printf("OutboundWorker: deferring shard %d piece %d (peer_require_subnet_diversity=true, all %d eligible DHT peers share existing subnets)", job.ShardID, job.PieceIndex, len(candidates))
 					}
 					continue
 				}
-				// Soft-preference fallback: use the top candidate so small swarms and test clusters still replicate.
+				// Soft-preference fallback: use the top candidate so small swarms still replicate.
 				selected = candidates[0].id
 				if e.Verbose {
-					log.Printf("OutboundWorker: soft subnet diversity fallback for shard %d piece %d (peer %d shares public subnet %s)", job.ShardID, job.PieceIndex, selected, PublicSubnetKey(candidates[0].ipAddr))
+					log.Printf("OutboundWorker: soft subnet diversity fallback for shard %d piece %d (peer %d shares subnet %s)", job.ShardID, job.PieceIndex, selected, SubnetKey(candidates[0].ipAddr, e.PeerSubnetIPv4Bits, e.PeerSubnetIPv6Bits))
 				}
 			}
 			peerID = selected

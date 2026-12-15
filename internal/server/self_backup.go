@@ -78,7 +78,7 @@ func (e *Engine) RunSelfBackup(ctx context.Context) {
 	}
 
 	// 3. Collect Peer discovery info
-	rows, err := e.DB.QueryContext(ctx, "SELECT public_key, ip_address, status FROM peers WHERE status != 'blocked'")
+	rows, err := e.DB.QueryContext(ctx, "SELECT public_key, ip_address, status FROM peers WHERE status NOT IN ('blocked', 'rejected')")
 	if err != nil {
 		log.Printf("SelfBackupWorker: failed to query peers: %v", err)
 		return

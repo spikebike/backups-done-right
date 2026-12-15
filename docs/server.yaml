@@ -16,6 +16,13 @@ network:
   max_upload_kbps: 10240   # 10 MB/s
   max_download_kbps: 10240 # 10 MB/s
   max_concurrent_streams: 10
+  # Off-site peer diversity for automatic DHT adoption (manually added peers bypass all limits).
+  # Set to 0 to disable and allow peers on the local network.
+  peer_min_rtt_ms: 4              # Reject DHT peers closer than 4ms (0 = disabled)
+  peer_prefer_lowest_rtt: true    # Prefer lowest RTT above peer_min_rtt_ms when placing pieces
+  peer_subnet_ipv4_bits: 24       # IPv4 prefix bits for subnet diversity (0 = disabled)
+  peer_subnet_ipv6_bits: 60       # IPv6 prefix bits for subnet diversity (0 = disabled)
+  peer_require_subnet_diversity: false # Strictly refuse placing two pieces of a shard on DHT peers in the same subnet
 
 erasure_coding:
   data_shards_n: 10

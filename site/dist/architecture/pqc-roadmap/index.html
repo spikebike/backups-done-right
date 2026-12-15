@@ -226,7 +226,7 @@
 <li>Raised <code dir="auto">FindPeers</code> limit to <code dir="auto">1000</code>, deduplicated unique PeerIDs, and added an always-on <strong>hourly TBR swarm population estimate log</strong> (so operators can track growth toward the ~300–500 peer private-DHT cutover threshold).</li>
 <li>Added optional <code dir="auto">discovery.protocol_prefix</code> (defaults to empty = public IPFS DHT; when set, e.g., <code dir="auto">"/tbr/kad/1.0.0"</code>, runs an isolated private Kademlia DHT using <code dir="auto">bootstrap_peers</code>).</li>
 <li>Added <code dir="auto">cmd/bootstrap/main.go</code>, a minimal dedicated DHT bootstrap server (<code dir="auto">ModeServer</code>, IPv4+IPv6 TCP/QUIC, TLS-only, bounded <code dir="auto">rcmgr</code>, optional Circuit Relay v2 for DCUtR hole punching, DNS multiaddr examples).</li>
-<li>Added <code dir="auto">/24</code> IPv4 &amp; <code dir="auto">/48</code> IPv6 subnet diversity in <code dir="auto">OutboundWorker</code> (<code dir="auto">internal/server/subnet.go</code>): automatically exempts loopback &amp; private LAN/Docker IPs, uses soft preference by default (never blocks small/lab test clusters), and supports opt-in <code dir="auto">network.require_subnet_diversity: true</code> for strict production Sybil defense.</li>
+<li>Added configurable IPv4/IPv6 subnet diversity (<code dir="auto">peer_subnet_ipv4_bits</code> default <code dir="auto">/24</code>, <code dir="auto">peer_subnet_ipv6_bits</code> default <code dir="auto">/60</code>) and RTT off-site gating (<code dir="auto">peer_min_rtt_ms</code> default <code dir="auto">4</code> ms via libp2p ping + <code dir="auto">ChallengePiece</code> EWMA, <code dir="auto">peer_prefer_lowest_rtt</code> default <code dir="auto">true</code>) in <code dir="auto">internal/server/subnet.go</code>, <code dir="auto">peer_management.go</code>, and <code dir="auto">outbound_worker.go</code>, with manual-peer bypass, explicit <code dir="auto">0</code> disable for local/LAN testing, <code dir="auto">peer_require_subnet_diversity</code> strict placement option, and <code dir="auto">RTT</code> + rejection <code dir="auto">Reason</code> visibility in <code dir="auto">client listpeers</code>.</li>
 </ol>
 </li>
 </ul>
@@ -312,8 +312,8 @@
 <td style="text-align: left">Tier 3</td>
 </tr>
 <tr>
-<td style="text-align: left">3.2 Private DHT + subnet placement diversity</td>
-<td style="text-align: left"><strong>Done</strong> (hourly swarm-size log w/ limit 1000, opt-in <code dir="auto">discovery.protocol_prefix</code>, <code dir="auto">cmd/bootstrap</code> VPS binary, soft-by-default <code dir="auto">/24</code>+<code dir="auto">/48</code> subnet diversity w/ LAN exemption + <code dir="auto">require_subnet_diversity</code>)</td>
+<td style="text-align: left">3.2 Private DHT + off-site RTT &amp; subnet diversity</td>
+<td style="text-align: left"><strong>Done</strong> (hourly swarm-size log w/ limit 1000, opt-in <code dir="auto">discovery.protocol_prefix</code>, <code dir="auto">cmd/bootstrap</code> VPS binary, configurable <code dir="auto">peer_min_rtt_ms</code> / <code dir="auto">peer_prefer_lowest_rtt</code> / <code dir="auto">peer_subnet_ipv4_bits</code> (<code dir="auto">/24</code>) / <code dir="auto">peer_subnet_ipv6_bits</code> (<code dir="auto">/60</code>) / <code dir="auto">peer_require_subnet_diversity</code> w/ manual-peer bypass &amp; <code dir="auto">listpeers</code> rejection reasons)</td>
 <td style="text-align: left">Tier 3</td>
 </tr>
 <tr>

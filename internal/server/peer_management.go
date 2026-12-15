@@ -112,12 +112,15 @@ func (e *Engine) AddPeer(ctx context.Context, address string) error {
 	})
 
 	query := `
-		INSERT INTO peers (ip_address, public_key, status, first_seen, last_seen, is_manual, source)
-		VALUES (?, ?, 'untrusted', CURRENT_TIMESTAMP, NULL, 1, 'manual')
+		INSERT INTO peers (ip_address, public_key, status, first_seen, last_seen, is_manual, source, rejection_reason)
+		VALUES (?, ?, 'untrusted', CURRENT_TIMESTAMP, NULL, 1, 'manual', '')
 		ON CONFLICT(public_key) DO UPDATE SET 
 			ip_address=excluded.ip_address,
 			is_manual=1,
-			source='manual'
+			source='manual',
+			status=CASE WHEN peers.status = 'rejected' THEN 'untrusted' ELSE peers.status END,
+			adoption_status=CASE WHEN peers.adoption_status = 'rejected' THEN 'none' ELSE peers.adoption_status END,
+			rejection_reason=''
 	`
 	_, err = e.DB.ExecContext(ctx, query, baseAddr.String(), pubKeyHex)
 	if err != nil {
@@ -139,6 +142,12 @@ func (e *Engine) AddPeer(ctx context.Context, address string) error {
 		return nil
 	}
 	client.Close() // Release the ref since we don't need it immediately
+
+	// Best-effort RTT measurement for display and lowest-RTT placement ranking
+	// (manual peers always bypass all RTT/subnet rejection limits).
+	if rtt, pingErr := e.MeasurePeerRTT(ctx, addrInfo.ID); pingErr == nil && rtt > 0 {
+		e.RecordPeerRTT(ctx, internalID, rtt)
+	}
 
 	// 4. Trigger Automatic Adoption if enabled
 	e.MaybeStartAdoption(ctx, internalID)
@@ -186,23 +195,81 @@ func (e *Engine) RegisterAndHandshakeDHT(ctx context.Context, info peer.AddrInfo
 	}
 	defer client.Close()
 
-	// 3. Trigger Automatic Adoption if enabled
-	e.MaybeStartAdoption(ctx, peerID)
+	// 3. Measure RTT via libp2p ping before evaluating automatic DHT adoption.
+	if rtt, pingErr := e.MeasurePeerRTT(ctx, info.ID); pingErr == nil && rtt > 0 {
+		e.RecordPeerRTT(ctx, peerID, rtt)
+	}
 
+	// 4. Trigger Automatic Adoption if enabled
+	e.MaybeStartAdoption(ctx, peerID)
 
 	return nil
 }
 
 // MaybeStartAdoption checks if adoption is enabled and the peer hasn't been tested yet,
-// then starts the adoption test in a background goroutine. Safe to call from multiple places
-// concurrently — uses an atomic DB update to prevent duplicate tests.
+// enforces off-site RTT and subnet diversity gates for DHT-discovered peers (manual peers
+// bypass all limitations), and starts the adoption test in a background goroutine.
+// Safe to call from multiple places concurrently — uses an atomic DB update to prevent duplicate tests.
 func (e *Engine) MaybeStartAdoption(ctx context.Context, peerID int64) {
 	if !e.AdoptionEnabled || e.AdoptionChallengePieces <= 0 {
 		return
 	}
 
-	// Atomic claim: only one goroutine can transition from 'none' to 'testing'
-	res, err := e.DB.ExecContext(ctx, "UPDATE peers SET adoption_status = 'testing' WHERE id = ? AND adoption_status = 'none'", peerID)
+	var (
+		isManual       int
+		source         string
+		ipAddr         string
+		pubKeyHex      string
+		rttMs          float64
+		status         string
+		adoptionStatus string
+	)
+	err := e.DB.QueryRowContext(ctx, `
+		SELECT is_manual, source, ip_address, public_key, rtt_ms, status, adoption_status
+		FROM peers
+		WHERE id = ?
+	`, peerID).Scan(&isManual, &source, &ipAddr, &pubKeyHex, &rttMs, &status, &adoptionStatus)
+	if err != nil {
+		return
+	}
+	if status == "trusted" || status == "blocked" || adoptionStatus == "testing" || adoptionStatus == "completed" {
+		return
+	}
+
+	// Only apply off-site RTT & subnet diversity gates to automatic DHT adoption;
+	// manually added peers bypass all limitations.
+	if isManual == 0 && source == "dht" {
+		var pid peer.ID
+		if p, perr := crypto.PeerIDFromPubKeyHex(pubKeyHex); perr == nil {
+			pid = p
+		}
+		if rttMs <= 0 && e.PeerMinRTTMs > 0 && (e.PingPeerFunc != nil || (e.Host != nil && pid != "")) {
+			if rtt, pingErr := e.MeasurePeerRTT(ctx, pid); pingErr == nil && rtt > 0 {
+				rttMs = e.RecordPeerRTT(ctx, peerID, rtt)
+			}
+		}
+		effectiveAddr := e.bestObservedPeerAddr(pid, ipAddr)
+		if reason := e.EvaluateDHTAdoptionEligibility(ctx, peerID, effectiveAddr, rttMs); reason != "" {
+			_, _ = e.DB.ExecContext(ctx, `
+				UPDATE peers
+				SET status = 'rejected',
+				    adoption_status = 'rejected',
+				    rejection_reason = ?
+				WHERE id = ? AND adoption_status IN ('none', 'rejected')
+			`, reason, peerID)
+			log.Printf("Adoption: Rejecting DHT peer %d (%s): %s", peerID, effectiveAddr, reason)
+			return
+		}
+	}
+
+	// Atomic claim: only one goroutine can transition from 'none'/'rejected' to 'testing'
+	res, err := e.DB.ExecContext(ctx, `
+		UPDATE peers
+		SET adoption_status = 'testing',
+		    status = CASE WHEN status = 'rejected' THEN 'discovered' ELSE status END,
+		    rejection_reason = ''
+		WHERE id = ? AND adoption_status IN ('none', 'rejected')
+	`, peerID)
 	if err != nil {
 		return
 	}
@@ -466,7 +533,7 @@ func (e *Engine) AddOrUpdatePeer(ctx context.Context, address, pubKeyHex string)
 }
 
 func (e *Engine) UpdatePeer(ctx context.Context, id int64, status string, maxStorageBytes int64) error {
-	_, err := e.DB.ExecContext(ctx, "UPDATE peers SET status = ?, max_storage_size = ? WHERE id = ?", status, maxStorageBytes/(1024*1024*1024), id)
+	_, err := e.DB.ExecContext(ctx, "UPDATE peers SET status = ?, max_storage_size = ?, rejection_reason = CASE WHEN ? != 'rejected' THEN '' ELSE rejection_reason END WHERE id = ?", status, maxStorageBytes/(1024*1024*1024), status, id)
 	return err
 }
 
@@ -533,12 +600,14 @@ type PeerDBInfo struct {
 	ChallengesPassed    uint32
 	ConnectionsOk       uint32
 	IntegrityAttempts   uint32
+	RTTMs               float64
+	RejectionReason     string
 }
 
 func (e *Engine) ListPeers(ctx context.Context) ([]PeerDBInfo, error) {
 	// Query all peers from the registry.
 	// We include peers we dial out to AND peers that dial in to us.
-	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, status, first_seen, COALESCE(last_seen, ''), max_storage_size, current_storage_size, outbound_storage_size, inbound_bytes, outbound_bytes, contact_info, total_shards, current_shards, is_manual, source FROM peers ORDER BY last_seen DESC")
+	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, status, first_seen, COALESCE(last_seen, ''), max_storage_size, current_storage_size, outbound_storage_size, inbound_bytes, outbound_bytes, contact_info, total_shards, current_shards, is_manual, source, rtt_ms, rejection_reason FROM peers ORDER BY last_seen DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +616,7 @@ func (e *Engine) ListPeers(ctx context.Context) ([]PeerDBInfo, error) {
 	var peers []PeerDBInfo
 	for rows.Next() {
 		var p PeerDBInfo
-		if err := rows.Scan(&p.ID, &p.Address, &p.PublicKey, &p.Status, &p.FirstSeen, &p.LastSeen, &p.MaxStorageSize, &p.CurrentStorageSize, &p.OutboundStorageSize, &p.InboundBytes, &p.OutboundBytes, &p.ContactInfo, &p.TotalShards, &p.CurrentShards, &p.IsManual, &p.Source); err != nil {
+		if err := rows.Scan(&p.ID, &p.Address, &p.PublicKey, &p.Status, &p.FirstSeen, &p.LastSeen, &p.MaxStorageSize, &p.CurrentStorageSize, &p.OutboundStorageSize, &p.InboundBytes, &p.OutboundBytes, &p.ContactInfo, &p.TotalShards, &p.CurrentShards, &p.IsManual, &p.Source, &p.RTTMs, &p.RejectionReason); err != nil {
 			return nil, err
 		}
 		peers = append(peers, p)

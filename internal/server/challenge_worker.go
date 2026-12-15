@@ -114,7 +114,9 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 	}
 	defer client.Close()
 
+	challengeStart := time.Now()
 	receivedData, err := client.ChallengePiece(ctx, hashBytes, uint64(ch.offset))
+	challengeRTT := time.Since(challengeStart)
 
 	status := "fail"
 	if err != nil {
@@ -140,6 +142,7 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 		status = "unavailable"
 	} else if bytes.Equal(receivedData, ch.expectedData) {
 		status = "pass"
+		e.RecordPeerRTT(ctx, ch.peerID, challengeRTT)
 	} else {
 		// Cryptographic mismatch: remote peer returned corrupted bytes for this piece.
 		// Mark the piece 'lost' so RepairWorker automatically re-replicates it to a healthy peer.

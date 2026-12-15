@@ -184,7 +184,9 @@ client addpeer <multiaddr_or_address:port>
 client updatepeer <id> <status> [--max=GB]
 client listpeers
 ```
-Manage remote P2P storage peers on the server. Valid peer statuses: `trusted`, `untrusted`, `blocked`.
+Manage remote P2P storage peers on the server. Valid peer statuses: `trusted`, `untrusted`, `blocked` (`rejected` is set automatically when a DHT-discovered peer fails off-site diversity rules).
+- `addpeer`: manually registered peers bypass all automatic DHT RTT and subnet diversity limits.
+- `listpeers`: displays active (manual and trusted) peers separately from discovered/pending/rejected DHT peers, including each peer's measured `RTT` (libp2p ping + ongoing `ChallengePiece` EWMA) and any adoption rejection `Reason` (such as `RTT too low (0.4ms < 4.0ms)` or `Same subnet (203.0.113.0/24)`).
 
 ### addclient / updateclient / undelete / listclients
 ```

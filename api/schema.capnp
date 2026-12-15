@@ -60,6 +60,8 @@ struct PeerInfo {
   source @16 :Text;
   inboundBytes @17 :UInt64;
   outboundBytes @18 :UInt64;
+  rttMs @19 :Float64;
+  rejectionReason @20 :Text;
 }
 
 struct ClientInfo {

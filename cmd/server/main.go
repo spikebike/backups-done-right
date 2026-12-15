@@ -357,7 +357,11 @@ func main() {
 		RepairInterval:             time.Duration(cfg.Workers.RepairIntervalSeconds) * time.Second,
 		BootstrapPeers:             cfg.Discovery.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.Discovery.ProtocolPrefix,
-		RequireSubnetDiversity:     cfg.Network.RequireSubnetDiversity,
+		PeerMinRTTMs:               cfg.EffectivePeerMinRTTMs(),
+		PeerPreferLowestRTT:        cfg.EffectivePeerPreferLowestRTT(),
+		PeerSubnetIPv4Bits:         cfg.EffectivePeerSubnetIPv4Bits(),
+		PeerSubnetIPv6Bits:         cfg.EffectivePeerSubnetIPv6Bits(),
+		PeerRequireSubnetDiversity: cfg.Network.PeerRequireSubnetDiversity,
 	})
 
 	if verbose {
