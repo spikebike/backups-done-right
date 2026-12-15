@@ -326,19 +326,10 @@ func (e *Engine) finalizePeerShard(callerPubKeyHex, pendingKeyHex, contentHashHe
 		return fmt.Errorf("shard size mismatch for %s: expected %d, got %d", pendingKeyHex, meta.Size, size)
 	}
 
-	f, err := os.Open(tmpPath)
-	if err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("failed to open tmp file for blob store: %w", err)
-	}
-	defer f.Close()
-
-	if err := e.BlobStore.Put(ctx, "peer_"+contentHashHex, f, int64(size)); err != nil {
-		os.Remove(tmpPath)
+	if err := e.BlobStore.PutFile(ctx, "peer_"+contentHashHex, tmpPath, int64(size)); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("failed to put shard in blob store: %w", err)
 	}
-	f.Close()
-	os.Remove(tmpPath)
 
 	tx, err := e.DB.BeginTx(ctx, nil)
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/reedsolomon"
 	"p2p-backup/internal/config"
 )
 
@@ -309,6 +311,9 @@ func (c *countingBlobStore) GetRange(ctx context.Context, key string, offset, le
 func (c *countingBlobStore) Put(ctx context.Context, key string, reader io.Reader, size int64) error {
 	return c.inner.Put(ctx, key, reader, size)
 }
+func (c *countingBlobStore) PutFile(ctx context.Context, key, srcPath string, size int64) error {
+	return c.inner.PutFile(ctx, key, srcPath, size)
+}
 func (c *countingBlobStore) Stat(ctx context.Context, key string) (int64, error) {
 	c.statCalls.Add(1)
 	return c.inner.Stat(ctx, key)
@@ -380,5 +385,324 @@ func TestChallengePieceSkipsRedundantStat(t *testing.T) {
 	if spy.statCalls.Load() != 0 || spy.rangeCalls.Load() != 1 {
 		t.Fatalf("expected out-of-bounds check to avoid BlobStore calls; got stat=%d range=%d",
 			spy.statCalls.Load(), spy.rangeCalls.Load())
+	}
+}
+
+func TestLocalBlobStorePutFileAndAtomicPut(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	blobDir := filepath.Join(dir, "blobs")
+	_ = os.MkdirAll(spoolDir, 0755)
+	store := NewLocalBlobStore(blobDir)
+
+	// 1. PutFile on the same filesystem must preserve the inode (O(1) os.Rename) and remove srcPath.
+	srcPath := filepath.Join(spoolDir, "piece_0")
+	payload := bytes.Repeat([]byte{0xAB}, 4096)
+	if err := os.WriteFile(srcPath, payload, 0644); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	srcInfo, err := os.Stat(srcPath)
+	if err != nil {
+		t.Fatalf("stat src: %v", err)
+	}
+
+	if err := store.PutFile(ctx, "piece_0", srcPath, int64(len(payload))); err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+	if _, err := os.Stat(srcPath); !os.IsNotExist(err) {
+		t.Fatalf("expected srcPath to be moved away, got err=%v", err)
+	}
+	dstPath, ok := store.LocalPath("piece_0")
+	if !ok {
+		t.Fatal("expected LocalBlobStore.LocalPath to return ok=true")
+	}
+	dstInfo, err := os.Stat(dstPath)
+	if err != nil {
+		t.Fatalf("stat dst: %v", err)
+	}
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatalf("expected PutFile to move inode via zero-copy os.Rename")
+	}
+
+	// 2. Atomic Put must never overwrite an existing hardlinked inode in-place.
+	linkPath := filepath.Join(dir, "hardlink_piece_0")
+	if err := os.Link(dstPath, linkPath); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	newPayload := bytes.Repeat([]byte{0xCD}, 4096)
+	if err := store.Put(ctx, "piece_0", bytes.NewReader(newPayload), int64(len(newPayload))); err != nil {
+		t.Fatalf("atomic Put overwrite: %v", err)
+	}
+	gotLink, err := os.ReadFile(linkPath)
+	if err != nil {
+		t.Fatalf("read hardlink: %v", err)
+	}
+	if !bytes.Equal(gotLink, payload) {
+		t.Fatalf("atomic Put corrupted existing hardlinked inode")
+	}
+	gotNew, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatalf("read new dst: %v", err)
+	}
+	if !bytes.Equal(gotNew, newPayload) {
+		t.Fatalf("atomic Put did not write new payload")
+	}
+}
+
+func TestSealAndEncodeShardZeroCopyRenameAndHardlink(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := InitDB(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	spoolDir := filepath.Join(dir, "spool")
+	blobDir := filepath.Join(dir, "blobs")
+	queueDir := filepath.Join(dir, "queue")
+	_ = os.MkdirAll(spoolDir, 0755)
+
+	const (
+		dataShards   = 4
+		parityShards = 2
+		pieceSize    = 8192
+	)
+	eng := NewEngine(EngineConfig{
+		DB:            db,
+		BlobStoreDir:  blobDir,
+		SpoolDir:      spoolDir,
+		QueueDir:      queueDir,
+		DataShards:    dataShards,
+		ParityShards:  parityShards,
+		ShardSize:     dataShards * pieceSize,
+		KeepLocalCopy: true,
+	})
+	defer eng.Wait()
+
+	_, err = db.ExecContext(ctx, "INSERT INTO shards (id, status, size, sequence, mirrored, total_pieces) VALUES (1, 'sealed', ?, 1, 0, ?)", dataShards*pieceSize, dataShards+parityShards)
+	if err != nil {
+		t.Fatalf("insert shard: %v", err)
+	}
+
+	// Stage full-sized data pieces in SpoolDir and record their original FileInfo (inodes).
+	spoolInfos := make([]os.FileInfo, dataShards)
+	origPieces := make([][]byte, dataShards)
+	for i := 0; i < dataShards; i++ {
+		data := make([]byte, pieceSize)
+		for j := range data {
+			data[j] = byte((i*37 + j) % 251)
+		}
+		origPieces[i] = data
+		p := filepath.Join(spoolDir, fmt.Sprintf("shard_1_piece_%d", i))
+		if err := os.WriteFile(p, data, 0644); err != nil {
+			t.Fatalf("write spool piece %d: %v", i, err)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat spool piece %d: %v", i, err)
+		}
+		spoolInfos[i] = info
+	}
+
+	eng.wg.Add(1)
+	eng.sealShard(1)
+	eng.Wait()
+
+	// Verify SpoolDir -> BlobStoreDir (os.Rename) AND BlobStoreDir -> QueueDir (os.Link)
+	// all share the EXACT SAME inode for every full data piece (zero bytes copied!).
+	for i := 0; i < dataShards; i++ {
+		blobPath := filepath.Join(blobDir, fmt.Sprintf("shard_1_piece_%d", i))
+		queuePath := filepath.Join(queueDir, fmt.Sprintf("shard_1_piece_%d", i))
+		blobInfo, err := os.Stat(blobPath)
+		if err != nil {
+			t.Fatalf("stat blob piece %d: %v", i, err)
+		}
+		queueInfo, err := os.Stat(queuePath)
+		if err != nil {
+			t.Fatalf("stat queue piece %d: %v", i, err)
+		}
+		if !os.SameFile(spoolInfos[i], blobInfo) {
+			t.Fatalf("piece %d: expected SpoolDir -> BlobStoreDir zero-copy os.Rename", i)
+		}
+		if !os.SameFile(blobInfo, queueInfo) {
+			t.Fatalf("piece %d: expected BlobStoreDir -> QueueDir zero-copy os.Link hardlink", i)
+		}
+	}
+
+	// Verify shards.hash was populated.
+	var shardHash string
+	if err := db.QueryRowContext(ctx, "SELECT hash FROM shards WHERE id = 1").Scan(&shardHash); err != nil || len(shardHash) != 64 {
+		t.Fatalf("expected 64-char hex shard hash, got %q (err=%v)", shardHash, err)
+	}
+
+	// Verify RS parity pieces in QueueDir reconstruct 2 dropped data pieces byte-for-byte.
+	shards := make([][]byte, dataShards+parityShards)
+	for i := 0; i < dataShards+parityShards; i++ {
+		b, err := os.ReadFile(filepath.Join(queueDir, fmt.Sprintf("shard_1_piece_%d", i)))
+		if err != nil {
+			t.Fatalf("read queue piece %d: %v", i, err)
+		}
+		if len(b) != pieceSize {
+			t.Fatalf("queue piece %d size = %d, want %d", i, len(b), pieceSize)
+		}
+		shards[i] = b
+	}
+	shards[0] = nil
+	shards[2] = nil
+	rs, err := reedsolomon.New(dataShards, parityShards)
+	if err != nil {
+		t.Fatalf("reedsolomon.New: %v", err)
+	}
+	if err := rs.Reconstruct(shards); err != nil {
+		t.Fatalf("rs.Reconstruct: %v", err)
+	}
+	if !bytes.Equal(shards[0], origPieces[0]) || !bytes.Equal(shards[2], origPieces[2]) {
+		t.Fatalf("reconstructed data pieces did not match originals")
+	}
+
+	// Unlinking QueueDir pieces (as OutboundWorker does) must leave BlobStoreDir intact.
+	for i := 0; i < dataShards; i++ {
+		if err := os.Remove(filepath.Join(queueDir, fmt.Sprintf("shard_1_piece_%d", i))); err != nil {
+			t.Fatalf("remove queue piece %d: %v", i, err)
+		}
+		got, err := os.ReadFile(filepath.Join(blobDir, fmt.Sprintf("shard_1_piece_%d", i)))
+		if err != nil || !bytes.Equal(got, origPieces[i]) {
+			t.Fatalf("BlobStore piece %d damaged after unlinking QueueDir hardlink: err=%v", i, err)
+		}
+	}
+}
+
+func TestEncodePartialShardSinglePassParity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := InitDB(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	spoolDir := filepath.Join(dir, "spool")
+	blobDir := filepath.Join(dir, "blobs")
+	queueDir := filepath.Join(dir, "queue")
+	_ = os.MkdirAll(spoolDir, 0755)
+
+	const (
+		dataShards   = 3
+		parityShards = 1
+		pieceSize    = 4096
+	)
+	eng := NewEngine(EngineConfig{
+		DB:            db,
+		BlobStoreDir:  blobDir,
+		SpoolDir:      spoolDir,
+		QueueDir:      queueDir,
+		DataShards:    dataShards,
+		ParityShards:  parityShards,
+		ShardSize:     dataShards * pieceSize,
+		KeepLocalCopy: true,
+	})
+	defer eng.Wait()
+
+	// Piece 0 is full, piece 1 is partial (1000 bytes), piece 2 is absent (empty).
+	fullPiece := bytes.Repeat([]byte{0x11}, pieceSize)
+	partialPiece := bytes.Repeat([]byte{0x22}, 1000)
+	_ = os.WriteFile(filepath.Join(spoolDir, "shard_1_piece_0"), fullPiece, 0644)
+	_ = os.WriteFile(filepath.Join(spoolDir, "shard_1_piece_1"), partialPiece, 0644)
+	_, _ = db.ExecContext(ctx, "INSERT INTO shards (id, status, size, sequence, mirrored, total_pieces) VALUES (1, 'sealed', ?, 1, 0, ?)", pieceSize+len(partialPiece), dataShards+parityShards)
+
+	eng.wg.Add(1)
+	eng.sealShard(1)
+	eng.Wait()
+
+	// Piece 0 must be hardlinked; pieces 1 & 2 must be zero-padded to pieceSize in QueueDir.
+	b0, _ := os.Stat(filepath.Join(blobDir, "shard_1_piece_0"))
+	q0, _ := os.Stat(filepath.Join(queueDir, "shard_1_piece_0"))
+	if !os.SameFile(b0, q0) {
+		t.Fatalf("expected full piece 0 in partial shard to be hardlinked")
+	}
+
+	shards := make([][]byte, dataShards+parityShards)
+	for i := 0; i < dataShards+parityShards; i++ {
+		data, err := os.ReadFile(filepath.Join(queueDir, fmt.Sprintf("shard_1_piece_%d", i)))
+		if err != nil {
+			t.Fatalf("read queue piece %d: %v", i, err)
+		}
+		if len(data) != pieceSize {
+			t.Fatalf("queue piece %d len=%d, want %d", i, len(data), pieceSize)
+		}
+		shards[i] = data
+	}
+
+	expectedP1 := append(append([]byte{}, partialPiece...), make([]byte, pieceSize-len(partialPiece))...)
+	if !bytes.Equal(shards[1], expectedP1) {
+		t.Fatalf("partial piece 1 was not zero-padded accurately")
+	}
+
+	// Drop piece 1 and reconstruct from pieces 0, 2, and parity 3.
+	shards[1] = nil
+	rs, _ := reedsolomon.New(dataShards, parityShards)
+	if err := rs.Reconstruct(shards); err != nil {
+		t.Fatalf("rs.Reconstruct partial shard: %v", err)
+	}
+	if !bytes.Equal(shards[1], expectedP1) {
+		t.Fatalf("reconstructed partial piece 1 mismatch")
+	}
+}
+
+func TestFinalizePeerShardZeroCopyRename(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := InitDB(filepath.Join(dir, "server.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	spoolDir := filepath.Join(dir, "spool")
+	blobDir := filepath.Join(dir, "blobs")
+	_ = os.MkdirAll(spoolDir, 0755)
+
+	eng := NewEngine(EngineConfig{
+		DB:           db,
+		BlobStoreDir: blobDir,
+		SpoolDir:     spoolDir,
+		QueueDir:     filepath.Join(dir, "queue"),
+	})
+	defer eng.Wait()
+
+	peerPub := "1122334455667788"
+	res, err := db.ExecContext(ctx, "INSERT INTO peers (ip_address, public_key, status) VALUES ('127.0.0.1:8080', ?, 'trusted')", peerPub)
+	if err != nil {
+		t.Fatalf("insert peer: %v", err)
+	}
+	peerID, _ := res.LastInsertId()
+
+	tokenHex := hex.EncodeToString(bytes.Repeat([]byte{0xAA}, 32))
+	contentHex := hex.EncodeToString(bytes.Repeat([]byte{0xBB}, 32))
+	tmpPath := filepath.Join(spoolDir, "tmp_"+tokenHex)
+	payload := bytes.Repeat([]byte{0x5A}, 4096)
+	if err := os.WriteFile(tmpPath, payload, 0644); err != nil {
+		t.Fatalf("write tmp peer piece: %v", err)
+	}
+	tmpInfo, _ := os.Stat(tmpPath)
+
+	eng.pendingInboundStreams.Store(tokenHex, PendingStreamMeta{
+		PeerID:      peerID,
+		Size:        uint64(len(payload)),
+		PieceIndex:  0,
+		TotalPieces: 6,
+	})
+
+	if err := eng.finalizePeerShard(peerPub, tokenHex, contentHex, uint64(len(payload)), tmpPath); err != nil {
+		t.Fatalf("finalizePeerShard: %v", err)
+	}
+	dstInfo, err := os.Stat(filepath.Join(blobDir, "peer_"+contentHex))
+	if err != nil {
+		t.Fatalf("stat peer blob: %v", err)
+	}
+	if !os.SameFile(tmpInfo, dstInfo) {
+		t.Fatalf("expected finalizePeerShard to move tmp file into BlobStore via zero-copy os.Rename")
 	}
 }

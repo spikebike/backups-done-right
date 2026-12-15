@@ -1911,32 +1911,25 @@ func (e *Engine) sealShard(shardID int64) {
 		log.Printf("Sealing shard %d...", shardID)
 	}
 
-	// For each piece (0..DataShards-1), upload to BlobStore
+	// Move each staged piece (0..DataShards-1) from SpoolDir into BlobStore.
+	// On local disk, PutFile performs an O(1) zero-copy os.Rename.
 	for i := 0; i < e.DataShards; i++ {
 		pieceKey := fmt.Sprintf("shard_%d_piece_%d", shardID, i)
 		localPath := filepath.Join(e.SpoolDir, pieceKey)
-		
-		f, err := os.Open(localPath)
+
+		stat, err := os.Stat(localPath)
 		if err != nil {
 			if os.IsNotExist(err) {
 				// Shard piece might be empty if no blobs were allocated to it.
-				continue 
+				continue
 			}
-			log.Printf("sealShard error: failed to open local piece %d: %v", i, err)
+			log.Printf("sealShard error: failed to stat local piece %d: %v", i, err)
 			return
 		}
 
-		stat, _ := f.Stat()
-		if err := e.BlobStore.Put(context.Background(), pieceKey, f, stat.Size()); err != nil {
-			f.Close()
-			log.Printf("sealShard error: failed to upload piece %d to BlobStore: %v", i, err)
+		if err := e.BlobStore.PutFile(context.Background(), pieceKey, localPath, stat.Size()); err != nil {
+			log.Printf("sealShard error: failed to move piece %d to BlobStore: %v", i, err)
 			return
-		}
-		f.Close()
-
-		// Delete local staged file
-		if err := os.Remove(localPath); err != nil {
-			log.Printf("sealShard: warning: failed to remove staged piece %s: %v", pieceKey, err)
 		}
 	}
 
@@ -1971,47 +1964,89 @@ func (e *Engine) encodeShard(shardID int64) {
 
 func (e *Engine) encodeMirroredShard(ctx context.Context, shardID int64) {
 	piece0Key := fmt.Sprintf("shard_%d_piece_0", shardID)
-	
+	targetPieceSize := e.ShardSize / int64(e.DataShards)
+
+	// Mirroring profile: Every peer gets a full copy of the shard data,
+	// padded to the target piece size (e.g. 128/256 MiB).
+	if e.Verbose {
+		log.Printf("encodeShard: Shard %d is MIRRORED. Padded to %d MB piece.", shardID, targetPieceSize/(1024*1024))
+	}
+
+	hasher := blake3.New(32, nil)
+	buf := e.StreamBufferPool.Get().([]byte)
+	defer e.StreamBufferPool.Put(buf)
+
+	// Zero-copy fast path: if piece_0 is already stored locally at exact targetPieceSize,
+	// hash it directly without rewriting or buffering in RAM.
+	if blobPath, ok := localBlobPath(e.BlobStore, piece0Key); ok {
+		if stat, err := os.Stat(blobPath); err == nil && stat.Size() == targetPieceSize {
+			f, err := os.Open(blobPath)
+			if err == nil {
+				_, copyErr := io.CopyBuffer(hasher, f, buf)
+				f.Close()
+				if copyErr != nil {
+					log.Printf("encodeShard error: failed to hash mirrored piece: %v", copyErr)
+					return
+				}
+				shardHash := hex.EncodeToString(hasher.Sum(nil))
+				if _, err := e.DB.Exec("UPDATE shards SET hash = ? WHERE id = ?", shardHash, shardID); err != nil {
+					log.Printf("encodeShard error: failed to update shard hash in DB: %v", err)
+				}
+				log.Printf("ErasureCoder: Successfully prepared special shard %d for mirroring (%d MB, hash: %s)", shardID, targetPieceSize/(1024*1024), shardHash[:16])
+				return
+			}
+		}
+	}
+
 	inFile, err := e.BlobStore.Get(ctx, piece0Key)
 	if err != nil {
 		log.Printf("encodeShard error: failed to open piece_0 for shard %d: %v", shardID, err)
 		return
 	}
-	defer inFile.Close()
 
-	// Calculate target piece size
-	targetPieceSize := e.ShardSize / int64(e.DataShards)
-
-	// Mirroring profile: Every peer gets a full copy of the shard data,
-	// padded to the target piece size (e.g. 256MB).
-	if e.Verbose {
-		log.Printf("encodeShard: Shard %d is MIRRORED. Padded to %d MB piece.", shardID, targetPieceSize/(1024*1024))
+	// Stream-pad to a temporary file in SpoolDir using a pooled buffer instead of
+	// allocating a full 128-256 MiB bytes.Buffer in memory, then PutFile (os.Rename).
+	tmpDir := e.SpoolDir
+	if tmpDir == "" {
+		tmpDir = os.TempDir()
 	}
-
-	// For special shards, Piece 0 is just a copy of the shard itself, padded to targetPieceSize.
-	// We use an in-memory buffer for the padded result since it will be uploaded back to BlobStore.
-	buf := new(bytes.Buffer)
-
-	// Use PadReader to ensure the piece is exactly targetPieceSize
-	pr := &PadReader{Reader: inFile, TotalSize: targetPieceSize}
-	hasher := blake3.New(32, nil)
-	teeReader := io.TeeReader(pr, hasher)
-
-	if _, err := io.Copy(buf, teeReader); err != nil {
-		log.Printf("encodeShard error: failed to copy/pad mirrored piece: %v", err)
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		inFile.Close()
+		log.Printf("encodeShard error: failed to create spool dir: %v", err)
 		return
 	}
-	inFile.Close() // Close early
+	tmpFile, err := os.CreateTemp(tmpDir, fmt.Sprintf("mirrored_%d_*.tmp", shardID))
+	if err != nil {
+		inFile.Close()
+		log.Printf("encodeShard error: failed to create temp mirrored piece: %v", err)
+		return
+	}
+	tmpPath := tmpFile.Name()
+
+	pr := &PadReader{Reader: inFile, TotalSize: targetPieceSize}
+	teeReader := io.TeeReader(pr, hasher)
+	_, copyErr := io.CopyBuffer(tmpFile, teeReader, buf)
+	inFile.Close()
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("encodeShard error: failed to copy/pad mirrored piece: %v", copyErr)
+		return
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("encodeShard error: failed to close temp mirrored piece: %v", closeErr)
+		return
+	}
 
 	// Save the padded hash to DB so syncMirroredShards can find it
 	shardHash := hex.EncodeToString(hasher.Sum(nil))
-	_, err = e.DB.Exec("UPDATE shards SET hash = ? WHERE id = ?", shardHash, shardID)
-	if err != nil {
+	if _, err := e.DB.Exec("UPDATE shards SET hash = ? WHERE id = ?", shardHash, shardID); err != nil {
 		log.Printf("encodeShard error: failed to update shard hash in DB: %v", err)
 	}
 
-	// Put the padded piece back to BlobStore
-	if err := e.BlobStore.Put(ctx, piece0Key, bytes.NewReader(buf.Bytes()), int64(buf.Len())); err != nil {
+	if err := e.BlobStore.PutFile(ctx, piece0Key, tmpPath, targetPieceSize); err != nil {
+		_ = os.Remove(tmpPath)
 		log.Printf("encodeShard error: failed to put padded mirrored piece back: %v", err)
 		return
 	}
@@ -2021,7 +2056,6 @@ func (e *Engine) encodeMirroredShard(ctx context.Context, shardID int64) {
 
 func (e *Engine) encodeStandardShard(ctx context.Context, shardID int64) {
 	// --- Standard RS Encoding for Data Shards ---
-
 	targetPieceSize := e.ShardSize / int64(e.DataShards)
 
 	enc, err := reedsolomon.NewStream(e.DataShards, e.ParityShards)
@@ -2035,118 +2069,158 @@ func (e *Engine) encodeStandardShard(ctx context.Context, shardID int64) {
 		return
 	}
 
-	inFiles := make([]*os.File, e.DataShards)
-	inReaders := make([]io.Reader, e.DataShards)
-	hasher := blake3.New(32, nil)
-
-	for i := 0; i < e.DataShards; i++ {
-		pieceKey := fmt.Sprintf("shard_%d_piece_%d", shardID, i)
-		var reader io.Reader
-		
-		inf, err := e.BlobStore.Get(ctx, pieceKey)
-		if err != nil {
-			reader = bytes.NewReader([]byte{})
-		} else {
-			reader = inf
-		}
-
-		dstPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d.tmp", shardID, i))
-		outFile, err := os.Create(dstPath)
-		if err != nil {
-			if inf != nil {
-				inf.Close()
+	var (
+		inClosers    []io.Closer
+		inReaders    = make([]io.Reader, e.DataShards)
+		pieceHashers = make([]*blake3.Hasher, e.DataShards)
+		dataTmpPaths = make([]string, e.DataShards)
+	)
+	closeAll := func(closers []io.Closer) {
+		for _, c := range closers {
+			if c != nil {
+				_ = c.Close()
 			}
-			for j := 0; j < i; j++ {
-				inFiles[j].Close()
-			}
-			return
 		}
-
-		// Pad to exactly targetPieceSize
-		pr := &PadReader{Reader: reader, TotalSize: targetPieceSize}
-		teeReader := io.TeeReader(pr, hasher)
-
-		if _, err := io.Copy(outFile, teeReader); err != nil {
-			log.Printf("encodeShard error: failed to copy/pad piece %d: %v", i, err)
-			outFile.Close()
-			if inf != nil {
-				inf.Close()
+	}
+	removeTmpPaths := func(paths ...[]string) {
+		for _, group := range paths {
+			for _, p := range group {
+				if p != "" {
+					_ = os.Remove(p)
+				}
 			}
-			for j := 0; j < i; j++ {
-				inFiles[j].Close()
-			}
-			return
 		}
-
-		if inf != nil {
-			inf.Close()
-		}
-		// Keep local BlobStore pieces intact until OutboundWorker.checkShardCompletion
-		// confirms full P2P distribution (when KeepLocalCopy=false), so restores never
-		// lose local access to sealed shards still awaiting peers.
-
-		outFile.Seek(0, 0)
-		inFiles[i] = outFile
-		inReaders[i] = outFile
 	}
 
-	shardHash := hex.EncodeToString(hasher.Sum(nil))
-	_, err = e.DB.Exec("UPDATE shards SET hash = ? WHERE id = ?", shardHash, shardID)
-	if err != nil {
-		log.Printf("encodeShard error: failed to update shard hash in DB: %v", err)
+	// 1. Prepare single-pass data readers:
+	//    - Full local BlobStore pieces (size == targetPieceSize): hardlink O(1) into
+	//      QueueDir (zero bytes written) and read once for RS parity + BLAKE3 hash.
+	//    - Partial/empty/S3 pieces or cross-mount QueueDir: stream-pad through TeeReader
+	//      into QueueDir + BLAKE3 hash while feeding RS parity in a single pass.
+	for i := 0; i < e.DataShards; i++ {
+		pieceKey := fmt.Sprintf("shard_%d_piece_%d", shardID, i)
+		tmpPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d.tmp", shardID, i))
+		pieceHashers[i] = blake3.New(32, nil)
+
+		linked := false
+		if blobPath, ok := localBlobPath(e.BlobStore, pieceKey); ok {
+			if stat, statErr := os.Stat(blobPath); statErr == nil && stat.Size() == targetPieceSize {
+				_ = os.Remove(tmpPath)
+				if linkErr := os.Link(blobPath, tmpPath); linkErr == nil {
+					f, openErr := os.Open(blobPath)
+					if openErr == nil {
+						dataTmpPaths[i] = tmpPath
+						inClosers = append(inClosers, f)
+						inReaders[i] = io.TeeReader(f, pieceHashers[i])
+						linked = true
+					} else {
+						_ = os.Remove(tmpPath)
+					}
+				}
+			}
+		}
+		if linked {
+			continue
+		}
+
+		// Fallback: read from BlobStore (or empty reader), zero-pad to targetPieceSize,
+		// write to QueueDir .tmp, and hash — all in the same pass as enc.Encode.
+		var reader io.Reader
+		inf, getErr := e.BlobStore.Get(ctx, pieceKey)
+		if getErr != nil {
+			reader = bytes.NewReader(nil)
+		} else {
+			reader = inf
+			inClosers = append(inClosers, inf)
+		}
+
+		outFile, createErr := os.Create(tmpPath)
+		if createErr != nil {
+			log.Printf("encodeShard error: failed to create data piece %d: %v", i, createErr)
+			closeAll(inClosers)
+			removeTmpPaths(dataTmpPaths)
+			return
+		}
+		dataTmpPaths[i] = tmpPath
+		inClosers = append(inClosers, outFile)
+
+		pr := &PadReader{Reader: reader, TotalSize: targetPieceSize}
+		inReaders[i] = io.TeeReader(pr, io.MultiWriter(outFile, pieceHashers[i]))
 	}
 
 	outFiles := make([]*os.File, e.ParityShards)
 	outWriters := make([]io.Writer, e.ParityShards)
+	parityTmpPaths := make([]string, e.ParityShards)
 
 	for i := 0; i < e.ParityShards; i++ {
 		outPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d.tmp", shardID, e.DataShards+i))
-		f, err := os.Create(outPath)
-		if err != nil {
-			log.Printf("encodeShard error: failed to create parity piece %d: %v", i, err)
-			// Cleanup
+		f, createErr := os.Create(outPath)
+		if createErr != nil {
+			log.Printf("encodeShard error: failed to create parity piece %d: %v", i, createErr)
 			for j := 0; j < i; j++ {
-				outFiles[j].Close()
+				_ = outFiles[j].Close()
 			}
-			for j := 0; j < e.DataShards; j++ {
-				inFiles[j].Close()
-			}
+			closeAll(inClosers)
+			removeTmpPaths(dataTmpPaths, parityTmpPaths)
 			return
 		}
 		outFiles[i] = f
 		outWriters[i] = f
+		parityTmpPaths[i] = outPath
 	}
 
-	// 2. Encode to generate K parity pieces
-	err = enc.Encode(inReaders, outWriters)
+	// 2. Single-pass RS encode to generate K parity pieces while hashing all N data pieces
+	if e.ParityShards > 0 {
+		err = enc.Encode(inReaders, outWriters)
+	} else {
+		buf := e.StreamBufferPool.Get().([]byte)
+		for i := 0; i < e.DataShards && err == nil; i++ {
+			_, err = io.CopyBuffer(io.Discard, inReaders[i], buf)
+		}
+		e.StreamBufferPool.Put(buf)
+	}
+
+	// Close all input/output file handles before renaming or cleaning up
+	closeAll(inClosers)
+	for _, f := range outFiles {
+		if f != nil {
+			if closeErr := f.Close(); err == nil && closeErr != nil {
+				err = closeErr
+			}
+		}
+	}
+
 	if err != nil {
 		log.Printf("encodeShard error: failed to encode parity for shard %d: %v", shardID, err)
-	} else if e.Verbose {
+		removeTmpPaths(dataTmpPaths, parityTmpPaths)
+		return
+	}
+
+	// 3. Combine per-piece digests into deterministic shard hash and save to DB
+	rootHasher := blake3.New(32, nil)
+	for i := 0; i < e.DataShards; i++ {
+		rootHasher.Write(pieceHashers[i].Sum(nil))
+	}
+	shardHash := hex.EncodeToString(rootHasher.Sum(nil))
+	if _, dbErr := e.DB.Exec("UPDATE shards SET hash = ? WHERE id = ?", shardHash, shardID); dbErr != nil {
+		log.Printf("encodeShard error: failed to update shard hash in DB: %v", dbErr)
+	}
+
+	if e.Verbose {
 		log.Printf("ErasureCoder: Successfully erasure coded shard %d into %d pieces", shardID, e.DataShards+e.ParityShards)
 	}
 
-	// 3. Finalize all pieces: Close and rename to remove .tmp suffix
+	// 4. Finalize all pieces: atomically rename to remove .tmp suffix
 	for i := 0; i < e.DataShards; i++ {
-		inFiles[i].Close()
-		if err == nil {
-			tmpPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d.tmp", shardID, i))
-			finalPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, i))
-			os.Rename(tmpPath, finalPath)
-		}
+		finalPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, i))
+		_ = os.Rename(dataTmpPaths[i], finalPath)
 	}
-
 	for i := 0; i < e.ParityShards; i++ {
-		outFiles[i].Close()
-		if err == nil {
-			tmpPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d.tmp", shardID, e.DataShards+i))
-			finalPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, e.DataShards+i))
-			os.Rename(tmpPath, finalPath)
-		}
+		finalPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, e.DataShards+i))
+		_ = os.Rename(parityTmpPaths[i], finalPath)
 	}
 
-	if err == nil {
-		e.NotifyOutbound()
-	}
+	e.NotifyOutbound()
 }
 
 // PreparePeerUpload validates peer storage limits and records metadata for

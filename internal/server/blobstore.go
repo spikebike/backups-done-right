@@ -15,13 +15,31 @@ import (
 	"p2p-backup/internal/config"
 )
 
-// BlobStore abstracts the backend storage where 256MB shards are retained.
+// BlobStore abstracts the backend storage where shard pieces are retained.
 type BlobStore interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	Put(ctx context.Context, key string, reader io.Reader, size int64) error
+	// PutFile stores an existing local file at key and removes srcPath on success.
+	// Local filesystem backends perform an O(1) zero-copy os.Rename when possible,
+	// falling back to copy+remove across mount boundaries or remote backends (S3).
+	PutFile(ctx context.Context, key, srcPath string, size int64) error
 	Stat(ctx context.Context, key string) (int64, error)
 	Delete(ctx context.Context, key string) error
+}
+
+// localPathStore is an optional interface implemented by local-backed BlobStores
+// so callers like encodeStandardShard can hardlink immutable pieces into QueueDir
+// without copying gigabytes across disk.
+type localPathStore interface {
+	LocalPath(key string) (string, bool)
+}
+
+func localBlobPath(bs BlobStore, key string) (string, bool) {
+	if lp, ok := bs.(localPathStore); ok {
+		return lp.LocalPath(key)
+	}
+	return "", false
 }
 
 // LocalBlobStore implements the BlobStore interface using the local filesystem.
@@ -58,27 +76,74 @@ func (s *sectionReadCloser) Close() error {
 	return s.closer.Close()
 }
 
+func (l *LocalBlobStore) LocalPath(key string) (string, bool) {
+	return filepath.Join(l.BaseDir, key), true
+}
+
 func (l *LocalBlobStore) Put(ctx context.Context, key string, reader io.Reader, size int64) error {
 	path := filepath.Join(l.BaseDir, key)
-	
+	dir := filepath.Dir(path)
+
 	// Create directory if it doesn't exist
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	// Write to a sibling temporary file and atomically rename into place so Put
+	// never truncates or mutates an existing hardlinked inode in-place.
+	tmp, err := os.CreateTemp(dir, ".put-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	written, err := io.Copy(f, reader)
+	written, err := io.Copy(tmp, reader)
+	if closeErr := tmp.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
 	if err != nil {
 		return err
 	}
 	if size >= 0 && written != size {
 		return fmt.Errorf("local put size mismatch: expected %d, got %d", size, written)
 	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (l *LocalBlobStore) PutFile(ctx context.Context, key, srcPath string, size int64) error {
+	dstPath := filepath.Join(l.BaseDir, key)
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
+		return err
+	}
+	// Fast path: O(1) zero-copy atomic rename when SpoolDir and BlobStoreDir
+	// reside on the same filesystem.
+	if err := os.Rename(srcPath, dstPath); err == nil {
+		return nil
+	}
+	// Cross-filesystem fallback (e.g. EXDEV across mounts): stream copy + remove.
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	putErr := l.Put(ctx, key, f, size)
+	f.Close()
+	if putErr != nil {
+		return putErr
+	}
+	_ = os.Remove(srcPath)
 	return nil
 }
 
@@ -232,6 +297,20 @@ func (s *S3BlobStore) Put(ctx context.Context, key string, reader io.Reader, siz
 	return err
 }
 
+func (s *S3BlobStore) PutFile(ctx context.Context, key, srcPath string, size int64) error {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	err = s.Put(ctx, key, f, size)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(srcPath)
+	return nil
+}
+
 func (s *S3BlobStore) Stat(ctx context.Context, key string) (int64, error) {
 	info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
@@ -278,6 +357,14 @@ func (l *LayeredBlobStore) GetRange(ctx context.Context, key string, offset, len
 
 func (l *LayeredBlobStore) Put(ctx context.Context, key string, reader io.Reader, size int64) error {
 	return l.primary.Put(ctx, key, reader, size)
+}
+
+func (l *LayeredBlobStore) PutFile(ctx context.Context, key, srcPath string, size int64) error {
+	return l.primary.PutFile(ctx, key, srcPath, size)
+}
+
+func (l *LayeredBlobStore) LocalPath(key string) (string, bool) {
+	return localBlobPath(l.primary, key)
 }
 
 func (l *LayeredBlobStore) Stat(ctx context.Context, key string) (int64, error) {
