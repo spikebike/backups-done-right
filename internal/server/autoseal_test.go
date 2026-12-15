@@ -324,3 +324,165 @@ func TestSealActiveShardRPCAuthAndLiveAutoSealWorkerWake(t *testing.T) {
 	_ = db.QueryRow("SELECT COUNT(*) FROM outbound_pieces WHERE shard_id = 2 AND status = 'uploaded'").Scan(&uploaded)
 	t.Fatalf("expected AutoSealWorker + NotifyOutbound to replicate all 3 pieces of shard 2, got %d", uploaded)
 }
+
+func TestKeepLocalCopyFalseRestoresBeforeFullReplicationAndViaQueueDir(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "server.db")
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	eng := NewEngine(EngineConfig{
+		DB:            db,
+		SQLitePath:    dbPath,
+		BlobStoreDir:  filepath.Join(dir, "blobs"),
+		SpoolDir:      filepath.Join(dir, "spool"),
+		QueueDir:      filepath.Join(dir, "queue"),
+		DataShards:    2,
+		ParityShards:  1,
+		ShardSize:     2048,
+		KeepLocalCopy: false, // Default production setting!
+		MasterKey:     bytes.Repeat([]byte{0x77}, 32),
+	})
+	defer eng.Wait()
+
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("R"), 600)
+	sum := blake3.Sum256(payload)
+	hashHex := hex.EncodeToString(sum[:])
+
+	// 1. Ingest with 0 peers -> before sealing, restore works via LayeredBlobStore (SpoolDir).
+	if err := eng.IngestItemsStreamed(ctx, "insecure-local-client", hashHex, uint64(len(payload)), bytes.NewReader(payload)); err != nil {
+		t.Fatalf("IngestItemsStreamed: %v", err)
+	}
+	items, missing, err := eng.GetItems(ctx, []string{hashHex})
+	if err != nil || len(missing) != 0 || len(items) != 1 || !bytes.Equal(items[0].Data, payload) {
+		t.Fatalf("pre-seal GetItems failed: err=%v missing=%v", err, missing)
+	}
+
+	// 2. Seal with 0 peers -> Fix A: BlobStore pieces MUST remain intact until full P2P distribution!
+	sid, err := eng.SealActiveShard(ctx)
+	if err != nil || sid == 0 {
+		t.Fatalf("SealActiveShard: (%d, %v)", sid, err)
+	}
+	eng.Wait()
+
+	if _, err := eng.BlobStore.Stat(ctx, "shard_1_piece_0"); err != nil {
+		t.Fatalf("expected BlobStore piece to be retained until full replication, got err: %v", err)
+	}
+	items, missing, err = eng.GetItems(ctx, []string{hashHex})
+	if err != nil || len(missing) != 0 || len(items) != 1 || !bytes.Equal(items[0].Data, payload) {
+		t.Fatalf("post-seal GetItems with 0 peers failed: err=%v missing=%v", err, missing)
+	}
+
+	// 3. Overlapping Fix B: Even if BlobStore pieces are manually wiped while QueueDir still holds
+	// encoded pieces, EnsureShardLocal reconstructs locally from QueueDir with 0 peers!
+	_ = eng.BlobStore.Delete(ctx, "shard_1_piece_0")
+	_ = eng.BlobStore.Delete(ctx, "shard_1_piece_1")
+	items, missing, err = eng.GetItems(ctx, []string{hashHex})
+	if err != nil || len(missing) != 0 || len(items) != 1 || !bytes.Equal(items[0].Data, payload) {
+		t.Fatalf("QueueDir fallback GetItems failed: err=%v missing=%v", err, missing)
+	}
+
+	// 4. Once all 3 pieces finish uploading to 3 peers, checkShardCompletion frees local BlobStore pieces.
+	for i := 1; i <= 3; i++ {
+		addr := "/ip4/203.0.113." + string(rune('0'+i)) + "/udp/8080/quic-v1"
+		_, _ = db.Exec("INSERT INTO peers (id, public_key, ip_address, status, is_manual, source, max_storage_size, last_seen) VALUES (?, ?, ?, 'trusted', 1, 'manual', 100, CURRENT_TIMESTAMP)", i, "pk-"+addr, addr)
+		eng.RegisterActivePeer(int64(i), rpc.PeerNode(capnp.NewClient(NewRPCHandler(eng, "pk-"+addr).NewServer())))
+	}
+	eng.TriggerOutbound(ctx)
+	if _, err := eng.BlobStore.Stat(ctx, "shard_1_piece_0"); err == nil {
+		t.Fatalf("expected local BlobStore piece to be purged after full P2P distribution when KeepLocalCopy=false")
+	}
+}
+
+func TestGetStatusMetricsAndRPCRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "server.db")
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	eng := NewEngine(EngineConfig{
+		DB:                   db,
+		SQLitePath:           dbPath,
+		BlobStoreDir:         filepath.Join(dir, "blobs"),
+		SpoolDir:             filepath.Join(dir, "spool"),
+		QueueDir:             filepath.Join(dir, "queue"),
+		DataShards:           2,
+		ParityShards:         1,
+		ShardSize:            4096,
+		KeepLocalCopy:        true,
+		AdminPublicKey:       "admin-pk",
+		SealIdleDuration:     15 * time.Minute,
+		MaxOpenShardDuration: 24 * time.Hour,
+	})
+	defer eng.Wait()
+
+	// Seed peers: 2 trusted, 1 adopting, 1 rejected
+	_, _ = db.Exec("INSERT INTO peers (public_key, ip_address, status, adoption_status) VALUES ('p1', '/ip4/203.0.113.1/tcp/8080', 'trusted', 'completed')")
+	_, _ = db.Exec("INSERT INTO peers (public_key, ip_address, status, adoption_status) VALUES ('p2', '/ip4/203.0.113.2/tcp/8080', 'trusted', 'completed')")
+	_, _ = db.Exec("INSERT INTO peers (public_key, ip_address, status, adoption_status) VALUES ('p3', '/ip4/203.0.113.3/tcp/8080', 'discovered', 'testing')")
+	_, _ = db.Exec("INSERT INTO peers (public_key, ip_address, status, adoption_status, rejection_reason) VALUES ('p4', '/ip4/203.0.113.4/tcp/8080', 'rejected', 'rejected', 'RTT too low (0.5ms < 4.0ms)')")
+
+	// Seed 3 sealed shards: 1 full (3 pieces), 1 partial (1 piece), 1 unreplicated (0 pieces)
+	_, _ = db.Exec("INSERT INTO shards (id, status, size, mirrored, total_pieces) VALUES (1, 'sealed', 4096, 0, 3)")
+	_, _ = db.Exec("INSERT INTO shards (id, status, size, mirrored, total_pieces) VALUES (2, 'sealed', 4096, 0, 3)")
+	_, _ = db.Exec("INSERT INTO shards (id, status, size, mirrored, total_pieces) VALUES (3, 'sealed', 4096, 0, 3)")
+	_, _ = db.Exec("INSERT INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (1, 0, 1, 'uploaded'), (1, 1, 2, 'uploaded'), (1, 2, 3, 'uploaded')")
+	_, _ = db.Exec("INSERT INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (2, 0, 1, 'uploaded')")
+
+	// Ingest a small blob into open partial shard #4
+	payload := bytes.Repeat([]byte("S"), 512)
+	sum := blake3.Sum256(payload)
+	if err := eng.IngestItemsStreamed(context.Background(), "insecure-local-client", hex.EncodeToString(sum[:]), uint64(len(payload)), bytes.NewReader(payload)); err != nil {
+		t.Fatalf("IngestItemsStreamed: %v", err)
+	}
+
+	// Call GetStatus over Cap'n Proto RPC
+	srvClient := rpc.BackupServer(capnp.NewClient(NewRPCHandler(eng, "admin-pk").NewServer()))
+	defer srvClient.Release()
+
+	fut, rel := srvClient.GetStatus(context.Background(), nil)
+	defer rel()
+	res, err := fut.Struct()
+	if err != nil {
+		t.Fatalf("RPC GetStatus: %v", err)
+	}
+	st, err := res.Status()
+	if err != nil {
+		t.Fatalf("RPC Status struct: %v", err)
+	}
+
+	if st.TotalShards() != 3 || st.FullyReplicatedShards() != 1 || st.PartiallyReplicatedShards() != 1 || st.UnreplicatedShards() != 1 {
+		t.Fatalf("unexpected shard counts: total=%d full=%d partial=%d unrep=%d",
+			st.TotalShards(), st.FullyReplicatedShards(), st.PartiallyReplicatedShards(), st.UnreplicatedShards())
+	}
+	if st.TrustedPeers() != 2 || st.AdoptingPeers() != 1 || st.RejectedPeers() != 1 || st.RequiredPeers() != 3 {
+		t.Fatalf("unexpected peer counts: trusted=%d adopting=%d rejected=%d required=%d",
+			st.TrustedPeers(), st.AdoptingPeers(), st.RejectedPeers(), st.RequiredPeers())
+	}
+	if st.QueuedBytes() != 512 || st.ShardTargetBytes() != 4096 {
+		t.Fatalf("unexpected open shard bytes: queued=%d target=%d", st.QueuedBytes(), st.ShardTargetBytes())
+	}
+	if st.AutoSealReason() != rpc.AutoSealReasonIdle || st.AutoSealRemainingSeconds() == 0 || st.AutoSealRemainingSeconds() > 900 {
+		t.Fatalf("unexpected idle auto-seal countdown: reason=%d rem=%ds", st.AutoSealReason(), st.AutoSealRemainingSeconds())
+	}
+
+	// Force max-age to be sooner than idle -> AutoSealReason must switch to MaxAge
+	eng.mu.Lock()
+	eng.activeShardOpenedAt = time.Now().UTC().Add(-(24*time.Hour - 2*time.Minute))
+	eng.mu.Unlock()
+
+	st2, err := eng.GetStatus(context.Background())
+	if err != nil {
+		t.Fatalf("GetStatus max_age: %v", err)
+	}
+	if st2.AutoSealReason != rpc.AutoSealReasonMaxAge || st2.AutoSealRemainingSeconds == 0 || st2.AutoSealRemainingSeconds > 125 {
+		t.Fatalf("expected max_age countdown ~120s, got reason=%d rem=%ds", st2.AutoSealReason, st2.AutoSealRemainingSeconds)
+	}
+}

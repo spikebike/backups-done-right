@@ -833,16 +833,28 @@ func main() {
 		}
 
 		fmt.Println("\n=== Server Status & P2P Swarm Metrics ===")
-		fmt.Printf("Uptime:                        %d seconds\n", status.UptimeSeconds)
-		fmt.Printf("Total Local Full Shards:       %d\n", status.TotalShards)
-		fmt.Printf("Fully Replicated Shards:       %d\n", status.FullyReplicatedShards)
-		fmt.Printf("Partially Replicated Shards:   %d\n", status.PartiallyReplicatedShards)
-		fmt.Printf("Hosted Peer Shards:            %d\n", status.HostedPeerShards)
-		queuedStr := fmt.Sprintf("%.2f MB", float64(status.QueuedBytes)/(1024*1024))
-		if status.QueuedBytes > 0 {
-			queuedStr += " (1 partial shard)"
+		fmt.Printf("Uptime:                        %s\n", formatHumanDuration(status.UptimeSeconds))
+		if status.RequiredPeers > 0 {
+			peerExtra := ""
+			var notes []string
+			if status.AdoptingPeers > 0 {
+				notes = append(notes, fmt.Sprintf("%d adopting", status.AdoptingPeers))
+			}
+			if status.RejectedPeers > 0 {
+				notes = append(notes, fmt.Sprintf("%d rejected", status.RejectedPeers))
+			}
+			if len(notes) > 0 {
+				peerExtra = " (" + strings.Join(notes, ", ") + ")"
+			}
+			fmt.Printf("Peers:                         %d trusted / %d needed for full replication%s\n",
+				status.TrustedPeers, status.RequiredPeers, peerExtra)
+		} else {
+			fmt.Printf("Peers:                         standalone mode (P2P disabled)\n")
 		}
-		fmt.Printf("Queued Data:                   %s\n", queuedStr)
+		fmt.Printf("Sealed Shards:                 %d total (%d fully replicated, %d partially replicated, %d awaiting peers)\n",
+			status.TotalShards, status.FullyReplicatedShards, status.PartiallyReplicatedShards, status.UnreplicatedShards)
+		fmt.Printf("Partial Open Shard:            %s\n", formatPartialShardStatus(status))
+		fmt.Printf("Hosted Peer Shards:            %d\n", status.HostedPeerShards)
 		fmt.Println("=========================================")
 
 		database.Close()
@@ -1640,6 +1652,93 @@ func parseSubcommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		return nil, err
 	}
 	return append(posArgs, fs.Args()...), nil
+}
+
+func formatHumanBytes(b uint64) string {
+	const (
+		kb = 1024.0
+		mb = 1024.0 * 1024.0
+		gb = 1024.0 * 1024.0 * 1024.0
+	)
+	f := float64(b)
+	switch {
+	case f >= gb:
+		return fmt.Sprintf("%.2f GiB", f/gb)
+	case f >= mb:
+		return fmt.Sprintf("%.2f MiB", f/mb)
+	case f >= kb:
+		return fmt.Sprintf("%.1f KiB", f/kb)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatHumanDuration(secs uint64) string {
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	remSecs := secs % 60
+	if mins < 60 {
+		if remSecs == 0 {
+			return fmt.Sprintf("%dm", mins)
+		}
+		return fmt.Sprintf("%dm %ds", mins, remSecs)
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	if hours < 24 {
+		if remMins == 0 {
+			return fmt.Sprintf("%dh", hours)
+		}
+		return fmt.Sprintf("%dh %dm", hours, remMins)
+	}
+	days := hours / 24
+	remHours := hours % 24
+	if remHours == 0 {
+		return fmt.Sprintf("%dd", days)
+	}
+	return fmt.Sprintf("%dd %dh", days, remHours)
+}
+
+func formatPartialShardStatus(status rpc.StatusInfo) string {
+	if status.QueuedBytes == 0 {
+		return "none (0 B)"
+	}
+
+	var detailParts []string
+	if status.ShardTargetBytes > status.QueuedBytes {
+		remaining := status.ShardTargetBytes - status.QueuedBytes
+		detailParts = append(detailParts, fmt.Sprintf("waiting for %s more", formatHumanBytes(remaining)))
+	}
+
+	switch status.AutoSealReason {
+	case rpc.AutoSealReasonIdle:
+		if status.AutoSealRemainingSeconds == 0 {
+			detailParts = append(detailParts, "auto-seal imminent (idle)")
+		} else {
+			detailParts = append(detailParts, fmt.Sprintf("or auto-seal in %s (idle)", formatHumanDuration(status.AutoSealRemainingSeconds)))
+		}
+	case rpc.AutoSealReasonMaxAge:
+		if status.AutoSealRemainingSeconds == 0 {
+			detailParts = append(detailParts, "auto-seal imminent (max age)")
+		} else {
+			detailParts = append(detailParts, fmt.Sprintf("or auto-seal in %s (max age)", formatHumanDuration(status.AutoSealRemainingSeconds)))
+		}
+	default:
+		if status.RequiredPeers > 0 {
+			detailParts = append(detailParts, "auto-seal disabled")
+		}
+	}
+
+	prefix := formatHumanBytes(status.QueuedBytes)
+	if status.ShardTargetBytes > 0 {
+		prefix = fmt.Sprintf("%s / %s", formatHumanBytes(status.QueuedBytes), formatHumanBytes(status.ShardTargetBytes))
+	}
+	if len(detailParts) == 0 {
+		return prefix
+	}
+	return fmt.Sprintf("%s (%s; use 'client backup --seal' to seal now)", prefix, strings.Join(detailParts, ", "))
 }
 
 func printTopUsage() {

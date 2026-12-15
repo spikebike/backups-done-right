@@ -386,8 +386,16 @@ func (c *CapnpRPCClient) GetStatus(ctx context.Context) (rpc.StatusInfo, error) 
 		TotalShards:               status.TotalShards(),
 		FullyReplicatedShards:     status.FullyReplicatedShards(),
 		PartiallyReplicatedShards: status.PartiallyReplicatedShards(),
+		UnreplicatedShards:        status.UnreplicatedShards(),
 		HostedPeerShards:          status.HostedPeerShards(),
 		QueuedBytes:               status.QueuedBytes(),
+		ShardTargetBytes:          status.ShardTargetBytes(),
+		AutoSealRemainingSeconds:  status.AutoSealRemainingSeconds(),
+		AutoSealReason:            status.AutoSealReason(),
+		TrustedPeers:              status.TrustedPeers(),
+		AdoptingPeers:             status.AdoptingPeers(),
+		RejectedPeers:             status.RejectedPeers(),
+		RequiredPeers:             status.RequiredPeers(),
 	}, nil
 }
 

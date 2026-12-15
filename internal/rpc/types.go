@@ -74,12 +74,27 @@ func MetadataToCapnp(seg *capnp.Segment, m Metadata) (TransferMetadata, error) {
 	return cm, nil
 }
 
+// Auto-seal countdown reason codes carried in LocalServerStatus.autoSealReason.
+const (
+	AutoSealReasonNone   uint32 = 0
+	AutoSealReasonIdle   uint32 = 1
+	AutoSealReasonMaxAge uint32 = 2
+)
+
 // StatusInfo represents the monitoring metrics of the server and its P2P state.
 type StatusInfo struct {
 	UptimeSeconds             uint64
 	TotalShards               uint32
 	FullyReplicatedShards     uint32
 	PartiallyReplicatedShards uint32
+	UnreplicatedShards        uint32
 	HostedPeerShards          uint32
 	QueuedBytes               uint64
+	ShardTargetBytes          uint64
+	AutoSealRemainingSeconds  uint64
+	AutoSealReason            uint32
+	TrustedPeers              uint32
+	AdoptingPeers             uint32
+	RejectedPeers             uint32
+	RequiredPeers             uint32
 }

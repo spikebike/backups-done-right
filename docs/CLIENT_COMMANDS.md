@@ -141,7 +141,7 @@ Restore a file or directory prefix from the server over PQ-TLS `/tbr/stream/2.0.
 ```
 client status
 ```
-Display server runtime metrics: uptime, total local full shards, replication progress (fully/partially replicated), hosted peer shard count, and queued data (with partial shard indication).
+Display server runtime metrics and P2P swarm state: uptime, peer counts (trusted vs required for full replication, plus adopting and rejected counts), sealed shard replication breakdown (fully replicated, partially replicated, and awaiting peers), partial open shard fill level (`queued / target` with remaining bytes and idle/max-age auto-seal countdown), and hosted peer shard count.
 
 ### prune
 ```

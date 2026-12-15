@@ -964,7 +964,7 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 		return fmt.Errorf("failed to recover mirrored special shard %d", shardID)
 	}
 
-	// For standard shards, check if all DataShards exist locally
+	// For standard shards, check if all DataShards exist locally in BlobStore.
 	allLocal := true
 	shardsData := make([][]byte, e.DataShards+e.ParityShards)
 	for i := 0; i < e.DataShards; i++ {
@@ -987,85 +987,96 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 		return nil
 	}
 
-	if e.Verbose {
-		log.Printf("EnsureShardLocal: Shard %d missing pieces locally. Attempting swarm reconstruction.", shardID)
-	}
-
-	// 2. Find which peers have which pieces
-	rows, err := e.DB.QueryContext(ctx, `
-		SELECT op.piece_index, op.peer_id, p.public_key
-		FROM outbound_pieces op
-		JOIN peers p ON op.peer_id = p.id
-		WHERE op.shard_id = ? AND op.status = 'uploaded'
-	`, shardID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	type pieceInfo struct {
-		index      int
-		peerID     int64
-		peerPubKey string
-	}
-	var pieces []pieceInfo
-	for rows.Next() {
-		var p pieceInfo
-		if err := rows.Scan(&p.index, &p.peerID, &p.peerPubKey); err == nil {
-			pieces = append(pieces, p)
+	// Overlapping local fallback: check QueueDir for any encoded pieces that have
+	// not yet been uploaded (or are awaiting peers) before dialing remote peers.
+	if e.QueueDir != "" {
+		for i := 0; i < e.DataShards+e.ParityShards; i++ {
+			if shardsData[i] != nil {
+				continue
+			}
+			queuePath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, i))
+			if data, err := os.ReadFile(queuePath); err == nil && len(data) > 0 {
+				shardsData[i] = data
+			}
 		}
 	}
-	rows.Close()
 
-	// Fill shardsData from swarm
+	// Count pieces already available locally (BlobStore + QueueDir)
 	piecesFound := 0
-	for i := 0; i < e.DataShards; i++ {
+	for i := 0; i < e.DataShards+e.ParityShards; i++ {
 		if shardsData[i] != nil {
 			piecesFound++
 		}
 	}
 
-	for _, p := range pieces {
-		if piecesFound >= e.DataShards {
-			break
-		}
-		if shardsData[p.index] != nil {
-			continue
+	if piecesFound < e.DataShards {
+		if e.Verbose {
+			log.Printf("EnsureShardLocal: Shard %d missing pieces locally (have %d/%d). Attempting swarm reconstruction.", shardID, piecesFound, e.DataShards)
 		}
 
-		pieceHash := e.GetPieceHash(ctx, shardID, p.index, p.peerID)
-		err := error(nil)
-		if pieceHash == "" {
-			err = fmt.Errorf("no piece hash found")
-		}
+		// 2. Find which peers have which pieces
+		rows, err := e.DB.QueryContext(ctx, `
+			SELECT op.piece_index, op.peer_id, p.public_key
+			FROM outbound_pieces op
+			JOIN peers p ON op.peer_id = p.id
+			WHERE op.shard_id = ? AND op.status = 'uploaded'
+		`, shardID)
 		if err != nil {
-			continue
+			return err
 		}
+		defer rows.Close()
 
-		buf := new(bytes.Buffer)
-		err = e.PullPiece(ctx, p.peerID, pieceHash, buf)
-		if err != nil {
-			log.Printf("EnsureShardLocal: failed to download piece %d from peer %d: %v", p.index, p.peerID, err)
-			continue
+		type pieceInfo struct {
+			index      int
+			peerID     int64
+			peerPubKey string
 		}
-		data := buf.Bytes()
-
-		// Verify wire (peer-encrypted) hash before decrypting
-		if hex.EncodeToString(e.Hash(data)) != pieceHash {
-			log.Printf("EnsureShardLocal: hash mismatch for piece %d from peer %d", p.index, p.peerID)
-			continue
-		}
-
-		// Unwrap per-peer XChaCha20 stream encryption before Reed-Solomon reconstruction
-		if e.peerEncryptionEnabled() {
-			if err := XORPeerPieceBytes(data, e.MasterKey, p.peerPubKey, parentShardHash, shardSeq, p.index); err != nil {
-				log.Printf("EnsureShardLocal: failed to decrypt piece %d from peer %d: %v", p.index, p.peerID, err)
-				continue
+		var pieces []pieceInfo
+		for rows.Next() {
+			var p pieceInfo
+			if err := rows.Scan(&p.index, &p.peerID, &p.peerPubKey); err == nil {
+				pieces = append(pieces, p)
 			}
 		}
+		rows.Close()
 
-		shardsData[p.index] = data
-		piecesFound++
+		for _, p := range pieces {
+			if piecesFound >= e.DataShards {
+				break
+			}
+			if p.index < 0 || p.index >= len(shardsData) || shardsData[p.index] != nil {
+				continue
+			}
+
+			pieceHash := e.GetPieceHash(ctx, shardID, p.index, p.peerID)
+			if pieceHash == "" {
+				continue
+			}
+
+			buf := new(bytes.Buffer)
+			if err := e.PullPiece(ctx, p.peerID, pieceHash, buf); err != nil {
+				log.Printf("EnsureShardLocal: failed to download piece %d from peer %d: %v", p.index, p.peerID, err)
+				continue
+			}
+			data := buf.Bytes()
+
+			// Verify wire (peer-encrypted) hash before decrypting
+			if hex.EncodeToString(e.Hash(data)) != pieceHash {
+				log.Printf("EnsureShardLocal: hash mismatch for piece %d from peer %d", p.index, p.peerID)
+				continue
+			}
+
+			// Unwrap per-peer XChaCha20 stream encryption before Reed-Solomon reconstruction
+			if e.peerEncryptionEnabled() {
+				if err := XORPeerPieceBytes(data, e.MasterKey, p.peerPubKey, parentShardHash, shardSeq, p.index); err != nil {
+					log.Printf("EnsureShardLocal: failed to decrypt piece %d from peer %d: %v", p.index, p.peerID, err)
+					continue
+				}
+			}
+
+			shardsData[p.index] = data
+			piecesFound++
+		}
 	}
 
 	if piecesFound < e.DataShards {
@@ -2015,10 +2026,10 @@ func (e *Engine) encodeStandardShard(ctx context.Context, shardID int64) {
 
 		if inf != nil {
 			inf.Close()
-			if !e.KeepLocalCopy {
-				e.BlobStore.Delete(ctx, pieceKey)
-			}
 		}
+		// Keep local BlobStore pieces intact until OutboundWorker.checkShardCompletion
+		// confirms full P2P distribution (when KeepLocalCopy=false), so restores never
+		// lose local access to sealed shards still awaiting peers.
 
 		outFile.Seek(0, 0)
 		inFiles[i] = outFile
@@ -2185,8 +2196,13 @@ func (e *Engine) UploadPeerItems(ctx context.Context, pubKeyHex string, items []
 
 // GetStatus returns the current runtime metrics and replication state of the server.
 func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
+	now := time.Now().UTC()
 	status := rpc.StatusInfo{
-		UptimeSeconds: uint64(time.Since(e.StartTime).Seconds()),
+		UptimeSeconds:    uint64(time.Since(e.StartTime).Seconds()),
+		ShardTargetBytes: uint64(max(e.ShardSize, 0)),
+	}
+	if !e.StandaloneMode {
+		status.RequiredPeers = uint32(e.DataShards + e.ParityShards)
 	}
 
 	// 1. Total local full (sealed) shards
@@ -2195,13 +2211,14 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 		log.Printf("GetStatus: failed to count shards: %v", err)
 	}
 
-	// 2. Replication stats (checking outbound_pieces per shard)
-	// For mirrored shards: we want at least 3 copies (or total available peers if < 3).
-	// For standard shards: we want exactly DataShards + ParityShards unique pieces.
+	// 2. Replication stats (checking outbound_pieces per sealed shard)
+	// For mirrored shards: we want at least 2 copies.
+	// For standard shards: we want DataShards + ParityShards unique pieces.
 	query := `
 		SELECT 
 			COUNT(CASE WHEN is_full = 1 THEN 1 END) as fully_replicated,
-			COUNT(CASE WHEN is_full = 0 AND piece_count > 0 THEN 1 END) as partially_replicated
+			COUNT(CASE WHEN is_full = 0 AND piece_count > 0 THEN 1 END) as partially_replicated,
+			COUNT(CASE WHEN is_full = 0 AND piece_count = 0 THEN 1 END) as unreplicated
 		FROM (
 			SELECT 
 				s.id, 
@@ -2214,6 +2231,7 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 				END as is_full
 			FROM shards s
 			LEFT JOIN outbound_pieces op ON s.id = op.shard_id AND op.status = 'uploaded'
+			WHERE s.status = 'sealed'
 			GROUP BY s.id
 		)
 	`
@@ -2221,6 +2239,7 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 	err = e.DB.QueryRowContext(ctx, query, requiredPieces).Scan(
 		&status.FullyReplicatedShards,
 		&status.PartiallyReplicatedShards,
+		&status.UnreplicatedShards,
 	)
 	if err != nil && err != sql.ErrNoRows {
 		log.Printf("GetStatus: failed to count replication: %v", err)
@@ -2232,10 +2251,55 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 		log.Printf("GetStatus: failed to count hosted shards: %v", err)
 	}
 
-	// 4. Queued Data (size of 'open' shards)
+	// 4. Queued Data (size of 'open' shards) & auto-seal countdown
 	err = e.DB.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM shards WHERE status = 'open'").Scan(&status.QueuedBytes)
 	if err != nil {
 		log.Printf("GetStatus: failed to calculate queued bytes: %v", err)
+	}
+
+	if status.QueuedBytes > 0 && !e.StandaloneMode && (e.SealIdleDuration > 0 || e.MaxOpenShardDuration > 0) {
+		e.mu.Lock()
+		_ = e.hydrateActiveShardLocked(ctx, now)
+		if e.activeShardSize > 0 {
+			var bestRem time.Duration
+			bestReason := rpc.AutoSealReasonNone
+
+			if e.SealIdleDuration > 0 && !e.activeShardLastWriteAt.IsZero() {
+				rem := e.SealIdleDuration - now.Sub(e.activeShardLastWriteAt)
+				if rem < 0 {
+					rem = 0
+				}
+				bestRem = rem
+				bestReason = rpc.AutoSealReasonIdle
+			}
+			if e.MaxOpenShardDuration > 0 && !e.activeShardOpenedAt.IsZero() {
+				rem := e.MaxOpenShardDuration - now.Sub(e.activeShardOpenedAt)
+				if rem < 0 {
+					rem = 0
+				}
+				if bestReason == rpc.AutoSealReasonNone || rem < bestRem {
+					bestRem = rem
+					bestReason = rpc.AutoSealReasonMaxAge
+				}
+			}
+			status.AutoSealReason = bestReason
+			if bestReason != rpc.AutoSealReasonNone && bestRem > 0 {
+				status.AutoSealRemainingSeconds = uint64((bestRem + time.Second - 1) / time.Second)
+			}
+		}
+		e.mu.Unlock()
+	}
+
+	// 5. Peer swarm summary
+	err = e.DB.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN status = 'trusted' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN adoption_status = 'testing' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0)
+		FROM peers
+	`).Scan(&status.TrustedPeers, &status.AdoptingPeers, &status.RejectedPeers)
+	if err != nil && err != sql.ErrNoRows {
+		log.Printf("GetStatus: failed to count peers: %v", err)
 	}
 
 	return status, nil

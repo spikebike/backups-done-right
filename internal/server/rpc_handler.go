@@ -167,8 +167,16 @@ func (a *backupServerAdapter) GetStatus(ctx context.Context, call rpc.BackupServ
 	s.SetTotalShards(status.TotalShards)
 	s.SetFullyReplicatedShards(status.FullyReplicatedShards)
 	s.SetPartiallyReplicatedShards(status.PartiallyReplicatedShards)
+	s.SetUnreplicatedShards(status.UnreplicatedShards)
 	s.SetHostedPeerShards(status.HostedPeerShards)
 	s.SetQueuedBytes(status.QueuedBytes)
+	s.SetShardTargetBytes(status.ShardTargetBytes)
+	s.SetAutoSealRemainingSeconds(status.AutoSealRemainingSeconds)
+	s.SetAutoSealReason(status.AutoSealReason)
+	s.SetTrustedPeers(status.TrustedPeers)
+	s.SetAdoptingPeers(status.AdoptingPeers)
+	s.SetRejectedPeers(status.RejectedPeers)
+	s.SetRequiredPeers(status.RequiredPeers)
 	return nil
 }
 

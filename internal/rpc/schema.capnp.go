@@ -304,12 +304,12 @@ type LocalServerStatus capnp.Struct
 const LocalServerStatus_TypeID = 0x9d7d8c69388ea5f1
 
 func NewLocalServerStatus(s *capnp.Segment) (LocalServerStatus, error) {
-	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 32, PointerCount: 0})
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0})
 	return LocalServerStatus(st), err
 }
 
 func NewRootLocalServerStatus(s *capnp.Segment) (LocalServerStatus, error) {
-	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 32, PointerCount: 0})
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0})
 	return LocalServerStatus(st), err
 }
 
@@ -393,12 +393,76 @@ func (s LocalServerStatus) SetQueuedBytes(v uint64) {
 	capnp.Struct(s).SetUint64(24, v)
 }
 
+func (s LocalServerStatus) UnreplicatedShards() uint32 {
+	return capnp.Struct(s).Uint32(32)
+}
+
+func (s LocalServerStatus) SetUnreplicatedShards(v uint32) {
+	capnp.Struct(s).SetUint32(32, v)
+}
+
+func (s LocalServerStatus) AutoSealReason() uint32 {
+	return capnp.Struct(s).Uint32(36)
+}
+
+func (s LocalServerStatus) SetAutoSealReason(v uint32) {
+	capnp.Struct(s).SetUint32(36, v)
+}
+
+func (s LocalServerStatus) ShardTargetBytes() uint64 {
+	return capnp.Struct(s).Uint64(40)
+}
+
+func (s LocalServerStatus) SetShardTargetBytes(v uint64) {
+	capnp.Struct(s).SetUint64(40, v)
+}
+
+func (s LocalServerStatus) AutoSealRemainingSeconds() uint64 {
+	return capnp.Struct(s).Uint64(48)
+}
+
+func (s LocalServerStatus) SetAutoSealRemainingSeconds(v uint64) {
+	capnp.Struct(s).SetUint64(48, v)
+}
+
+func (s LocalServerStatus) TrustedPeers() uint32 {
+	return capnp.Struct(s).Uint32(56)
+}
+
+func (s LocalServerStatus) SetTrustedPeers(v uint32) {
+	capnp.Struct(s).SetUint32(56, v)
+}
+
+func (s LocalServerStatus) AdoptingPeers() uint32 {
+	return capnp.Struct(s).Uint32(60)
+}
+
+func (s LocalServerStatus) SetAdoptingPeers(v uint32) {
+	capnp.Struct(s).SetUint32(60, v)
+}
+
+func (s LocalServerStatus) RejectedPeers() uint32 {
+	return capnp.Struct(s).Uint32(64)
+}
+
+func (s LocalServerStatus) SetRejectedPeers(v uint32) {
+	capnp.Struct(s).SetUint32(64, v)
+}
+
+func (s LocalServerStatus) RequiredPeers() uint32 {
+	return capnp.Struct(s).Uint32(68)
+}
+
+func (s LocalServerStatus) SetRequiredPeers(v uint32) {
+	capnp.Struct(s).SetUint32(68, v)
+}
+
 // LocalServerStatus_List is a list of LocalServerStatus.
 type LocalServerStatus_List = capnp.StructList[LocalServerStatus]
 
 // NewLocalServerStatus creates a new list of LocalServerStatus.
 func NewLocalServerStatus_List(s *capnp.Segment, sz int32) (LocalServerStatus_List, error) {
-	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 32, PointerCount: 0}, sz)
+	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0}, sz)
 	return capnp.StructList[LocalServerStatus](l), err
 }
 

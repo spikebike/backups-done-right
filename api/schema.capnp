@@ -37,6 +37,14 @@ struct LocalServerStatus {
   partiallyReplicatedShards @3 :UInt32;
   hostedPeerShards @4 :UInt32;
   queuedBytes @5 :UInt64;
+  unreplicatedShards @6 :UInt32;
+  autoSealReason @7 :UInt32;
+  shardTargetBytes @8 :UInt64;
+  autoSealRemainingSeconds @9 :UInt64;
+  trustedPeers @10 :UInt32;
+  adoptingPeers @11 :UInt32;
+  rejectedPeers @12 :UInt32;
+  requiredPeers @13 :UInt32;
 }
 
 # Metadata for a remote Peer currently active in the database
