@@ -1,0 +1,91 @@
+/* Custom TBR accent palette and landing page polish for Starlight */
+
+.tbr-accent {
+	color: var(--sl-color-accent-high);
+}
+
+:root[data-theme='light'] .tbr-accent {
+	color: var(--sl-color-accent);
+}
+
+:root {
+	--sl-color-accent-low: #082f49;
+	--sl-color-accent: #0284c7;
+	--sl-color-accent-high: #7dd3fc;
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #e2e8f0;
+	--sl-color-gray-2: #cbd5e1;
+	--sl-color-gray-3: #94a3b8;
+	--sl-color-gray-4: #475569;
+	--sl-color-gray-5: #1e293b;
+	--sl-color-gray-6: #0f172a;
+	--sl-color-black: #090e1a;
+}
+
+:root[data-theme='light'] {
+	--sl-color-accent-low: #e0f2fe;
+	--sl-color-accent: #0369a1;
+	--sl-color-accent-high: #0c4a6e;
+	--sl-color-white: #0f172a;
+	--sl-color-gray-1: #1e293b;
+	--sl-color-gray-2: #334155;
+	--sl-color-gray-3: #475569;
+	--sl-color-gray-4: #94a3b8;
+	--sl-color-gray-5: #e2e8f0;
+	--sl-color-gray-6: #f1f5f9;
+	--sl-color-gray-7: #f8fafc;
+	--sl-color-black: #ffffff;
+}
+
+/* Subtle ambient glow behind splash hero */
+[data-has-hero] .page {
+	background:
+		radial-gradient(ellipse 65% 45% at 50% -5%, rgba(14, 165, 233, 0.16), transparent 70%),
+		radial-gradient(ellipse 45% 35% at 85% 15%, rgba(20, 184, 166, 0.12), transparent 65%);
+}
+
+[data-has-hero] .hero img {
+	width: min(100%, 460px);
+	height: auto;
+	border-radius: 1rem;
+	box-shadow: 0 24px 60px rgba(2, 6, 23, 0.35);
+}
+
+/* Key metrics strip on the landing page */
+.tbr-metrics {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+	gap: 1rem;
+	margin: 2rem 0 2.5rem;
+}
+
+.tbr-metric {
+	padding: 1.1rem 1.25rem;
+	border-radius: 0.75rem;
+	border: 1px solid var(--sl-color-gray-5);
+	background: var(--sl-color-gray-6);
+}
+
+.tbr-metric-value {
+	font-size: 1.55rem;
+	font-weight: 700;
+	line-height: 1.2;
+	color: var(--sl-color-accent-high);
+	letter-spacing: -0.02em;
+}
+
+:root[data-theme='light'] .tbr-metric-value {
+	color: var(--sl-color-accent);
+}
+
+.tbr-metric-label {
+	margin-top: 0.3rem;
+	font-size: 0.875rem;
+	color: var(--sl-color-gray-2);
+}
+
+/* Make Markdown tables readable on narrow viewports */
+.sl-markdown-content table {
+	display: block;
+	overflow-x: auto;
+}

@@ -1,0 +1,137 @@
+---
+title: Troc Backup
+description: Decentralized, zero-knowledge, post-quantum P2P backup system written in Go. Trade encrypted erasure-coded storage automatically with peers — no cloud bills required.
+template: splash
+editUrl: https://github.com/spikebike/troc-backup/edit/main/site/src/content/docs/index.mdx
+hero:
+  title: 'Offsite Backups, <span class="tbr-accent">Without the Cloud Bill.</span>'
+  tagline: A high-performance, zero-knowledge peer-to-peer backup system in Go. Encrypt locally at 100+ Gbps, deduplicate across fleets, and automatically trade Reed-Solomon erasure-coded shards with trusted or untrusted peers over post-quantum TLS.
+  image:
+    file: ../../assets/tbr-hero.svg
+    alt: Troc Backup architecture diagram showing trusted client encryption, zero-knowledge server deduplication and Reed-Solomon erasure coding, and P2P swarm peers
+  actions:
+    - text: Get Started
+      link: ./guides/getting-started/
+      icon: right-arrow
+    - text: Security Model
+      link: ./guides/security-model/
+      icon: open-book
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/spikebike/troc-backup
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<div class="tbr-metrics">
+  <div class="tbr-metric">
+    <div class="tbr-metric-value">12.19 GiB/s</div>
+    <div class="tbr-metric-label">Client crypto pipeline (16 Zen 5 cores, 102 Gbps)</div>
+  </div>
+  <div class="tbr-metric">
+    <div class="tbr-metric-value">Zero-Knowledge</div>
+    <div class="tbr-metric-label">Server &amp; peers never see plaintext, paths, or keys</div>
+  </div>
+  <div class="tbr-metric">
+    <div class="tbr-metric-value">PQ-TLS 1.3</div>
+    <div class="tbr-metric-label">ML-DSA-87 + SecP384r1MLKEM1024 on every link</div>
+  </div>
+  <div class="tbr-metric">
+    <div class="tbr-metric-value">24 Words</div>
+    <div class="tbr-metric-label">Bare-metal client &amp; server disaster recovery</div>
+  </div>
+</div>
+
+## Why Troc Backup?
+
+<CardGrid stagger>
+  <Card title="Automatic P2P Offsite Storage" icon="random">
+    Your server discovers peers on a Kademlia DHT, vets them through 3-stage randomized Proof-of-Storage challenges, ramps trust gradually, and trades fixed-size 256 MB Reed-Solomon pieces automatically.
+  </Card>
+  <Card title="Strict Zero-Knowledge Boundary" icon="approve-check-circle">
+    Files are compressed and encrypted on the client with **XChaCha20-Poly1305** and **BLAKE3**. Your server only sees opaque encrypted chunks, and remote swarm peers only see per-peer wrapped erasure shards.
+  </Card>
+  <Card title="Fleet Deduplication Without Cross-Host Leaks" icon="laptop">
+    A single 24-word **Group Mnemonic** derives isolated per-host keys (`host_key`) plus a shared group dedup key. Back up 100s of machines with deduplication while preventing Host A from ever reading Host B's files.
+  </Card>
+  <Card title="Built-In Ransomware Defenses" icon="warning">
+    30-day soft-delete retention, immutable recovery manifest history (`client recover --version`), one-command admin rollback (`client undelete`), and optional server-enforced **append-only mode**.
+  </Card>
+  <Card title="Bare-Metal Disaster Recovery" icon="rocket">
+    Lose a laptop — or an entire backup server. Install TBR, enter your 24-word BIP-39 recovery phrase, and automatically pull your encrypted database and shards back from the server or surviving swarm peers.
+  </Card>
+  <Card title="Engineered for Modern NVMe & 100GbE" icon="setting">
+    Parallel Go channel pipelines, zero-copy Cap'n Proto control plane, and raw streaming data plane (`/tbr/stream/2.0.0`) eliminate GC spikes from slow home links up to 100GbE file servers.
+  </Card>
+</CardGrid>
+
+## Flexible Storage Backends
+
+Run each server node with whatever storage fits your setup — and mix them freely across your swarm:
+
+- **Local Disks & NAS:** Store sealed shards and hosted peer pieces on local drives (with `keep_local_copy: true` for instant LAN restores, or `false` to offload entirely to the swarm once replicated).
+- **S3-Compatible Object Stores (Backblaze B2, Amazon S3, Cloudflare R2, MinIO):** Enable `storage.s3` to back a lightweight VPS peer or standalone server with cloud object storage. Proof-of-Storage challenges use a single **32-byte HTTP Range GET** directly against the bucket, avoiding full-piece downloads.
+- **Zero-Knowledge Standalone Mode:** Set `network.standalone_mode: true` if you want a fast, deduplicating, post-quantum backup server without P2P peering.
+
+See [Server Configuration (`server.yaml`)](./reference/server-config/#s3-nested-under-storage) for Backblaze B2 and S3 setup details.
+
+---
+
+## Up and Running in 60 Seconds
+
+<Tabs>
+  <TabItem label="1. Build">
+```bash
+git clone https://github.com/spikebike/troc-backup.git
+cd troc-backup
+go build -o client ./cmd/client
+go build -o server ./cmd/server
+```
+  </TabItem>
+  <TabItem label="2. Start Server">
+```bash
+# Generate a 24-word recovery phrase and server.yaml (mode 0600)
+./server init
+
+# Join the DHT and start accepting clients & adopting swarm peers
+./server
+```
+  </TabItem>
+  <TabItem label="3. Init & Back Up">
+```bash
+# Derive a per-host key, pin the server's P-384 + ML-DSA-87 identity, and register
+./client init
+
+# Preview changes with a read-only dry run, then back up
+./client backup --dry-run ~/Documents
+./client backup ~/Documents
+```
+  </TabItem>
+</Tabs>
+
+Follow the step-by-step [Getting Started Guide](./guides/getting-started/) for server approval, restore commands, and multi-host fleet provisioning.
+
+---
+
+## Client Crypto Throughput (Strix Halo 395)
+
+Measured with TBR's built-in zero-I/O benchmark (`./client bench 1,4,8,16 -compress=false -data random -duration 1s`) running keyed BLAKE3 convergent nonces, full-file BLAKE3, XChaCha20-Poly1305 encryption, and ciphertext BLAKE3 on incompressible 4 MiB blocks:
+
+| Threads | Input Throughput | Wire-Equivalent | Per-Core Rate |
+|---:|---:|---:|---:|
+| 1 | 1,066.9 MiB/s | 8.95 Gbps | 1,066.9 MiB/s |
+| 4 | 4,866.5 MiB/s | 40.82 Gbps | 1,216.6 MiB/s |
+| 8 | 8,699.2 MiB/s | 72.97 Gbps | 1,087.4 MiB/s |
+| **16** | **12,191.5 MiB/s** | **102.27 Gbps** | **762.0 MiB/s** |
+
+See [Client Crypto Benchmarks](./guides/benchmarks/) for the full per-stage breakdown and tuning recommendations.
+
+---
+
+## Explore the Documentation
+
+- **New to TBR?** Start with [Getting Started](./guides/getting-started/) and the [Security Model & Key Hierarchy](./guides/security-model/).
+- **Planning for failure?** Read [Client Disaster Recovery](./recovery/client/) and [Server Disaster Recovery](./recovery/server/).
+- **Want to watch a live 6-node swarm evolve?** Try [Multi-Node Swarm Testing (`swarmtest`)](./testing/swarm-testing/).
