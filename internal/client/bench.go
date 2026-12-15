@@ -242,7 +242,7 @@ func runFullPipelineBench(blocks [][]byte, chunkEnc *crypto.ChunkEncryptor, thre
 			var compressBuf []byte
 			if compress {
 				var err error
-				zstdEnc, err = zstd.NewWriter(nil)
+				zstdEnc, err = newChunkZstdEncoder()
 				if err != nil {
 					panic(err)
 				}
@@ -340,7 +340,7 @@ func runStageBench(name string, blocks [][]byte, threads int, dur time.Duration,
 		go func(workerID int) {
 			defer doneWG.Done()
 
-			zstdEnc, err := zstd.NewWriter(nil)
+			zstdEnc, err := newChunkZstdEncoder()
 			if err != nil {
 				panic(err)
 			}

@@ -126,18 +126,33 @@ func (p *CryptoPool) Wait() {
 	log.Println("Crypto pool finished processing all jobs.")
 }
 
+// newChunkZstdEncoder creates a per-worker Zstandard encoder tuned for
+// high-throughput parallel chunk pipelines: single-threaded internally
+// (CryptoPool already runs one encoder per worker goroutine) and SpeedFastest
+// (level 1) for high throughput with strong compression on 4 MiB chunks.
+func newChunkZstdEncoder() (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+	)
+}
+
 func (p *CryptoPool) worker(jobChan <-chan FileJob, wg *sync.WaitGroup, workerID int) {
 	defer wg.Done()
 
-	zstdEncoder, err := zstd.NewWriter(nil)
-	if err != nil {
-		log.Printf("[Worker %d] Critical Error: Failed to initialize Zstd encoder: %v", workerID, err)
-		return
+	var zstdEncoder *zstd.Encoder
+	var compressBuf []byte
+	if p.Compress {
+		var err error
+		zstdEncoder, err = newChunkZstdEncoder()
+		if err != nil {
+			log.Printf("[Worker %d] Critical Error: Failed to initialize Zstd encoder: %v", workerID, err)
+			return
+		}
+		defer zstdEncoder.Close()
+		// Worker-local compression buffer, reused across all chunks/files.
+		compressBuf = make([]byte, 0, defaultBlockSize)
 	}
-	defer zstdEncoder.Close()
-
-	// Worker-local compression buffer, reused across all chunks/files.
-	compressBuf := make([]byte, 0, defaultBlockSize)
 
 	for job := range jobChan {
 		err := p.processFile(job, zstdEncoder, &compressBuf)
