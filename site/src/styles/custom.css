@@ -8,6 +8,21 @@
 	color: var(--sl-color-accent);
 }
 
+.tbr-hero-star {
+	font-size: 0.55em;
+	vertical-align: super;
+	margin-left: 0.05em;
+	opacity: 0.85;
+}
+
+.tbr-hero-footnote {
+	display: block;
+	margin-top: 0.85rem;
+	font-size: 0.82rem;
+	line-height: 1.5;
+	color: var(--sl-color-gray-3);
+}
+
 :root {
 	--sl-color-accent-low: #082f49;
 	--sl-color-accent: #0284c7;
