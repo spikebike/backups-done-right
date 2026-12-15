@@ -84,11 +84,11 @@ CREATE TABLE IF NOT EXISTS file_blobs (
 );
 
 
--- Indexes for fast lookups during directory crawls and syncs
-CREATE INDEX IF NOT EXISTS idx_directories_path ON directories(full_path);
+-- Indexes for fast lookups during directory crawls and syncs.
+-- Note: directories(full_path) and local_blobs(hash_encrypted) already have
+-- implicit UNIQUE auto-indexes, so no redundant secondary indexes are created.
 CREATE INDEX IF NOT EXISTS idx_file_versions_file_id ON file_versions(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_blobs_hash_encrypted ON file_blobs(hash_encrypted);
-CREATE INDEX IF NOT EXISTS idx_local_blobs_hash_encrypted ON local_blobs(hash_encrypted);
 `
 
 // InitClientDB opens the SQLite database, configures pragmas, and initializes the schema.
@@ -114,6 +114,9 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN uid INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN gid INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mode INTEGER NOT NULL DEFAULT 0")
+	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
+	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
+	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")
 
 	return db, nil
 }

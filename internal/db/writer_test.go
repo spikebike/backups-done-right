@@ -64,3 +64,37 @@ func TestStartDBWriterFlushesAllBufferedWritesOnClose(t *testing.T) {
 		t.Fatalf("unexpected backup row: status=%q end_time=%q uploaded=%d (want completed, non-empty, 12)", status, endTime, uploaded)
 	}
 }
+
+func TestInitClientDBDropsRedundantUniqueIndexes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "indexes.db")
+	database, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+
+	// Simulate an existing DB that still has the two redundant secondary indexes.
+	if _, err := database.Exec("CREATE INDEX idx_directories_path ON directories(full_path)"); err != nil {
+		t.Fatalf("create redundant dir index: %v", err)
+	}
+	if _, err := database.Exec("CREATE INDEX idx_local_blobs_hash_encrypted ON local_blobs(hash_encrypted)"); err != nil {
+		t.Fatalf("create redundant blob index: %v", err)
+	}
+	_ = database.Close()
+
+	reopened, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("reopen InitClientDB: %v", err)
+	}
+	defer reopened.Close()
+
+	var redundantCount int
+	if err := reopened.QueryRow(`
+		SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'index' AND name IN ('idx_directories_path', 'idx_local_blobs_hash_encrypted')
+	`).Scan(&redundantCount); err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	if redundantCount != 0 {
+		t.Fatalf("expected 0 redundant indexes after InitClientDB, got %d", redundantCount)
+	}
+}
