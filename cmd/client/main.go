@@ -994,7 +994,7 @@ func main() {
 
 		cryptoThreads := cfg.Pipeline.CryptoThreads
 		if cryptoThreads <= 0 {
-			cryptoThreads = 4
+			cryptoThreads = runtime.NumCPU()
 		}
 		enableCompression := true
 		if cfg.Crypto.EnableCompression != nil {

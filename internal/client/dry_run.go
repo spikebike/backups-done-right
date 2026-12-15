@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"runtime"
 	"sync"
 	"time"
 
@@ -79,7 +80,7 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	}
 	cryptoThreads := opts.CryptoThreads
 	if cryptoThreads <= 0 {
-		cryptoThreads = 4
+		cryptoThreads = runtime.NumCPU()
 	}
 	offerThreads := opts.OfferThreads
 	if offerThreads <= 0 {

@@ -597,7 +597,6 @@ func ProvisionHost(opts ProvisionHostOptions) (*ProvisionHostResult, error) {
 		cfg.Crypto.BlockSizeBytes = 4 * 1024 * 1024
 		cfg.Crypto.EnableCompression = &enableComp
 		cfg.Pipeline.ScanThreads = 4
-		cfg.Pipeline.CryptoThreads = 4
 		cfg.Pipeline.UploadThreads = 2
 		cfg.Pipeline.MaxPipelineMemMB = 400
 		cfg.Pipeline.BatchUploadSize = 10
@@ -789,7 +788,6 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	newCfg.Crypto.BlockSizeBytes = 4 * 1024 * 1024
 	newCfg.Crypto.EnableCompression = &enableComp
 	newCfg.Pipeline.ScanThreads = 4
-	newCfg.Pipeline.CryptoThreads = 4
 	newCfg.Pipeline.UploadThreads = 2
 	newCfg.Pipeline.MaxPipelineMemMB = 400
 	newCfg.Pipeline.BatchUploadSize = 10

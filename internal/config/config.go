@@ -33,7 +33,7 @@ type ClientConfig struct {
 
 	Pipeline struct {
 		ScanThreads      int `yaml:"scan_threads"`
-		CryptoThreads    int `yaml:"crypto_threads"`
+		CryptoThreads    int `yaml:"crypto_threads,omitempty"`
 		UploadThreads    int `yaml:"upload_threads"`
 		MaxPipelineMemMB int `yaml:"max_pipeline_mem_mb"`
 		BatchUploadSize  int `yaml:"batch_upload_size"`

@@ -29,7 +29,7 @@
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `scan_threads` | int | 4 | Number of concurrent directory scanner workers |
-| `crypto_threads` | int | 4 | Number of concurrent encryption workers |
+| `crypto_threads` | int | `NumCPU` | Number of concurrent encryption workers (defaults to all logical CPUs when omitted) |
 | `upload_threads` | int | 2 | Number of concurrent uploader workers (Pseudo-Streaming) |
 | `max_pipeline_mem_mb` | int | 400 | Max RAM to use for the upload queue (in MB). |
 | `batch_upload_size` | int | 10 | Number of 4MB chunks per upload batch (10 = ~40MB per RPC call) |
@@ -73,7 +73,7 @@ crypto:
 
 pipeline:
   scan_threads: 4
-  crypto_threads: 4
+  # crypto_threads: 16 # Optional: defaults to all logical CPUs when omitted
   batch_upload_size: 10
 
 storage:

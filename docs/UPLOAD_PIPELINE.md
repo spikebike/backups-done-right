@@ -20,7 +20,7 @@ The client uses a multi-stage, channel-based pipeline to back up files. Each sta
 
 Scanner workers walk the configured backup directories and compare each file's modification time (`mtime`) against the local SQLite database. Files that are new or changed are sent as `FileJob` structs into `jobChan` (buffered channel, capacity 1000). Deleted files are marked in the database.
 
-### 2. Crypto Pool (`crypto_threads`, default 4)
+### 2. Crypto Pool (`crypto_threads`, default `NumCPU`)
 
 Crypto workers consume `FileJob` entries from `jobChan`. For each file:
 
@@ -96,7 +96,7 @@ Each slot holds one encrypted chunk. The actual memory footprint is slightly hig
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pipeline.scan_threads` | 4 | Concurrent directory scanner workers |
-| `pipeline.crypto_threads` | 4 | Concurrent encryption workers |
+| `pipeline.crypto_threads` | `NumCPU` | Concurrent encryption workers (defaults to all logical CPUs) |
 | `pipeline.upload_threads` | 2 | Concurrent uploader workers |
 | `pipeline.batch_upload_size` | 10 | Chunks per OfferBlobs/UploadBlobs RPC call |
 | `pipeline.max_pipeline_mem_mb` | 400 | Memory budget for the upload queue |
