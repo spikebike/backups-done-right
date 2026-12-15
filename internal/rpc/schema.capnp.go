@@ -1129,6 +1129,26 @@ func (c BackupServer) AddClient(ctx context.Context, params func(BackupServer_ad
 
 }
 
+func (c BackupServer) SealActiveShard(ctx context.Context, params func(BackupServer_sealActiveShard_Params) error) (BackupServer_sealActiveShard_Results_Future, capnp.ReleaseFunc) {
+
+	s := capnp.Send{
+		Method: capnp.Method{
+			InterfaceID:   0xd606e7f1b66afc98,
+			MethodID:      13,
+			InterfaceName: "api/schema.capnp:BackupServer",
+			MethodName:    "sealActiveShard",
+		},
+	}
+	if params != nil {
+		s.ArgsSize = capnp.ObjectSize{DataSize: 0, PointerCount: 0}
+		s.PlaceArgs = func(s capnp.Struct) error { return params(BackupServer_sealActiveShard_Params(s)) }
+	}
+
+	ans, release := capnp.Client(c).SendCall(ctx, s)
+	return BackupServer_sealActiveShard_Results_Future{Future: ans.Future()}, release
+
+}
+
 func (c BackupServer) WaitStreaming() error {
 	return capnp.Client(c).WaitStreaming()
 }
@@ -1227,6 +1247,8 @@ type BackupServer_Server interface {
 	UpdateClient(context.Context, BackupServer_updateClient) error
 
 	AddClient(context.Context, BackupServer_addClient) error
+
+	SealActiveShard(context.Context, BackupServer_sealActiveShard) error
 }
 
 // BackupServer_NewServer creates a new Server from an implementation of BackupServer_Server.
@@ -1245,7 +1267,7 @@ func BackupServer_ServerToClient(s BackupServer_Server) BackupServer {
 // This can be used to create a more complicated Server.
 func BackupServer_Methods(methods []server.Method, s BackupServer_Server) []server.Method {
 	if cap(methods) == 0 {
-		methods = make([]server.Method, 0, 13)
+		methods = make([]server.Method, 0, 14)
 	}
 
 	methods = append(methods, server.Method{
@@ -1401,6 +1423,18 @@ func BackupServer_Methods(methods []server.Method, s BackupServer_Server) []serv
 		},
 		Impl: func(ctx context.Context, call *server.Call) error {
 			return s.AddClient(ctx, BackupServer_addClient{call})
+		},
+	})
+
+	methods = append(methods, server.Method{
+		Method: capnp.Method{
+			InterfaceID:   0xd606e7f1b66afc98,
+			MethodID:      13,
+			InterfaceName: "api/schema.capnp:BackupServer",
+			MethodName:    "sealActiveShard",
+		},
+		Impl: func(ctx context.Context, call *server.Call) error {
+			return s.SealActiveShard(ctx, BackupServer_sealActiveShard{call})
 		},
 	})
 
@@ -1626,6 +1660,22 @@ func (c BackupServer_addClient) Args() BackupServer_addClient_Params {
 func (c BackupServer_addClient) AllocResults() (BackupServer_addClient_Results, error) {
 	r, err := c.Call.AllocResults(capnp.ObjectSize{DataSize: 8, PointerCount: 1})
 	return BackupServer_addClient_Results(r), err
+}
+
+// BackupServer_sealActiveShard holds the state for a server call to BackupServer.sealActiveShard.
+type BackupServer_sealActiveShard struct {
+	*server.Call
+}
+
+// Args returns the call's arguments.
+func (c BackupServer_sealActiveShard) Args() BackupServer_sealActiveShard_Params {
+	return BackupServer_sealActiveShard_Params(c.Call.Args())
+}
+
+// AllocResults allocates the results struct.
+func (c BackupServer_sealActiveShard) AllocResults() (BackupServer_sealActiveShard_Results, error) {
+	r, err := c.Call.AllocResults(capnp.ObjectSize{DataSize: 8, PointerCount: 0})
+	return BackupServer_sealActiveShard_Results(r), err
 }
 
 // BackupServer_List is a list of BackupServer.
@@ -3880,6 +3930,67 @@ type BackupServer_addClient_Results_Future struct{ *capnp.Future }
 func (f BackupServer_addClient_Results_Future) Struct() (BackupServer_addClient_Results, error) {
 	p, err := f.Future.Ptr()
 	return BackupServer_addClient_Results(p.Struct()), err
+}
+
+type BackupServer_sealActiveShard_Params capnp.Struct
+
+func NewBackupServer_sealActiveShard_Params(s *capnp.Segment) (BackupServer_sealActiveShard_Params, error) {
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 0, PointerCount: 0})
+	return BackupServer_sealActiveShard_Params(st), err
+}
+
+func (s BackupServer_sealActiveShard_Params) EncodeAsPtr(seg *capnp.Segment) capnp.Ptr {
+	return capnp.Struct(s).EncodeAsPtr(seg)
+}
+
+func (BackupServer_sealActiveShard_Params) DecodeFromPtr(p capnp.Ptr) BackupServer_sealActiveShard_Params {
+	return BackupServer_sealActiveShard_Params(capnp.Struct{}.DecodeFromPtr(p))
+}
+
+func (s BackupServer_sealActiveShard_Params) ToPtr() capnp.Ptr {
+	return capnp.Struct(s).ToPtr()
+}
+
+func (s BackupServer_sealActiveShard_Params) IsValid() bool {
+	return capnp.Struct(s).IsValid()
+}
+
+type BackupServer_sealActiveShard_Results capnp.Struct
+
+func NewBackupServer_sealActiveShard_Results(s *capnp.Segment) (BackupServer_sealActiveShard_Results, error) {
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 8, PointerCount: 0})
+	return BackupServer_sealActiveShard_Results(st), err
+}
+
+func (s BackupServer_sealActiveShard_Results) EncodeAsPtr(seg *capnp.Segment) capnp.Ptr {
+	return capnp.Struct(s).EncodeAsPtr(seg)
+}
+
+func (BackupServer_sealActiveShard_Results) DecodeFromPtr(p capnp.Ptr) BackupServer_sealActiveShard_Results {
+	return BackupServer_sealActiveShard_Results(capnp.Struct{}.DecodeFromPtr(p))
+}
+
+func (s BackupServer_sealActiveShard_Results) ToPtr() capnp.Ptr {
+	return capnp.Struct(s).ToPtr()
+}
+
+func (s BackupServer_sealActiveShard_Results) IsValid() bool {
+	return capnp.Struct(s).IsValid()
+}
+
+func (s BackupServer_sealActiveShard_Results) ShardId() uint64 {
+	return capnp.Struct(s).Uint64(0)
+}
+
+func (s BackupServer_sealActiveShard_Results) SetShardId(v uint64) {
+	capnp.Struct(s).SetUint64(0, v)
+}
+
+type BackupServer_sealActiveShard_Results_Future struct{ *capnp.Future }
+
+func (f BackupServer_sealActiveShard_Results_Future) Struct() (BackupServer_sealActiveShard_Results, error) {
+	p, err := f.Future.Ptr()
+	return BackupServer_sealActiveShard_Results(p.Struct()), err
 }
 
 type PeerNode capnp.Client

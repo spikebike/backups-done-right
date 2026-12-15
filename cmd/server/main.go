@@ -355,6 +355,8 @@ func main() {
 		ChallengeInterval:          time.Duration(cfg.Workers.ChallengeIntervalSeconds) * time.Second,
 		DiscoveryInterval:          time.Duration(cfg.Workers.DiscoveryIntervalSeconds) * time.Second,
 		RepairInterval:             time.Duration(cfg.Workers.RepairIntervalSeconds) * time.Second,
+		SealIdleDuration:           time.Duration(cfg.EffectiveSealIdleMinutes()) * time.Minute,
+		MaxOpenShardDuration:       time.Duration(cfg.EffectiveMaxOpenShardMinutes()) * time.Minute,
 		BootstrapPeers:             cfg.Discovery.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.Discovery.ProtocolPrefix,
 		PeerMinRTTMs:               cfg.EffectivePeerMinRTTMs(),
@@ -393,6 +395,7 @@ func main() {
 		go engine.StartChallengeWorker(ctx)
 		go engine.StartSelfBackupWorker(ctx)
 		go engine.StartRepairWorker(ctx)
+		go engine.StartAutoSealWorker(ctx)
 	}
 	go engine.StartGCWorker(ctx)
 

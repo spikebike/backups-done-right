@@ -282,6 +282,18 @@
 <td>How often to backup the server’s own database to the swarm (default 60 minutes / 1 hour)</td>
 </tr>
 <tr>
+<td><code dir="auto">seal_idle_minutes</code></td>
+<td>int</td>
+<td>15</td>
+<td>Automatically seal a partially filled open shard after this many minutes with no new writes so small/incremental backups replicate off-site promptly. Set to <code dir="auto">0</code> to disable.</td>
+</tr>
+<tr>
+<td><code dir="auto">max_open_shard_minutes</code></td>
+<td>int</td>
+<td>1440</td>
+<td>Maximum age (in minutes, default 24 hours) a partially filled open shard may stay unsealed even under steady trickle writes. Set to <code dir="auto">0</code> to disable.</td>
+</tr>
+<tr>
 <td><code dir="auto">peer_grace_period_hours</code></td>
 <td>int</td>
 <td>12</td>

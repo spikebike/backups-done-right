@@ -60,6 +60,7 @@ type RPCClient interface {
 	AddClient(ctx context.Context, publicKey string, status string, maxGB uint64) error
 	UpdateClient(ctx context.Context, id uint64, status string, maxGB uint64) error
 	UndeleteClient(ctx context.Context, id uint64, sinceSeconds int64) (int64, error)
+	SealActiveShard(ctx context.Context) (int64, error)
 	Close() error
 }
 
@@ -79,6 +80,7 @@ type MockRPCClient struct {
 		AddClient(ctx context.Context, callerPubKey string, clientPubKey string, status string, maxStorageBytes uint64) error
 		UpdateClient(ctx context.Context, callerPubKey string, id uint64, status string, maxStorageBytes uint64) error
 		UndeleteClientBlobs(ctx context.Context, callerPubKey string, clientID uint64, sinceSeconds int64) (int64, error)
+		SealActiveShard(ctx context.Context) (int64, error)
 	}
 }
 
@@ -97,6 +99,7 @@ func NewMockRPCClient(engine interface {
 	AddClient(ctx context.Context, callerPubKey string, clientPubKey string, status string, maxStorageBytes uint64) error
 	UpdateClient(ctx context.Context, callerPubKey string, id uint64, status string, maxStorageBytes uint64) error
 	UndeleteClientBlobs(ctx context.Context, callerPubKey string, clientID uint64, sinceSeconds int64) (int64, error)
+	SealActiveShard(ctx context.Context) (int64, error)
 }) *MockRPCClient {
 	return &MockRPCClient{engine: engine}
 }
@@ -248,6 +251,13 @@ func (m *MockRPCClient) UpdateClient(ctx context.Context, id uint64, status stri
 func (m *MockRPCClient) UndeleteClient(ctx context.Context, id uint64, sinceSeconds int64) (int64, error) {
 	if m.engine != nil {
 		return m.engine.UndeleteClientBlobs(ctx, "mock-admin", id, sinceSeconds)
+	}
+	return 0, nil
+}
+
+func (m *MockRPCClient) SealActiveShard(ctx context.Context) (int64, error) {
+	if m.engine != nil {
+		return m.engine.SealActiveShard(ctx)
 	}
 	return 0, nil
 }

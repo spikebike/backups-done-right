@@ -71,11 +71,13 @@ type Engine struct {
 	AdoptionChallengePieces int
 	AdoptionPollInterval    time.Duration
 	TrustTiers              []TrustTierRule
-	// Worker Intervals
-	OutboundInterval  time.Duration
-	ChallengeInterval time.Duration
-	DiscoveryInterval time.Duration
-	RepairInterval    time.Duration
+	// Worker Intervals & Auto-Seal
+	OutboundInterval     time.Duration
+	ChallengeInterval    time.Duration
+	DiscoveryInterval    time.Duration
+	RepairInterval       time.Duration
+	SealIdleDuration     time.Duration
+	MaxOpenShardDuration time.Duration
 	// Bandwidth Throttling
 	UploadLimiter   *rate.Limiter
 	DownloadLimiter *rate.Limiter
@@ -94,12 +96,17 @@ type Engine struct {
 	ActivePeersMu         sync.RWMutex
 	StartTime             time.Time
 	MasterKey             []byte
-	mu                    sync.Mutex // Protects pendingItems and shard reservation
-	pendingItems          map[string]rpc.Metadata
-	activeShardID         int64
-	activeShardSize       int64
-	wg                    sync.WaitGroup
-	streamSemaphore       chan struct{}
+	mu                     sync.Mutex // Protects pendingItems and shard reservation
+	pendingItems           map[string]rpc.Metadata
+	activeShardID          int64
+	activeShardSize        int64
+	activeShardOpenedAt    time.Time
+	activeShardLastWriteAt time.Time
+	inFlightShardWrites    map[int64]int
+	pendingSealShards      map[int64]bool
+	wg                     sync.WaitGroup
+	streamSemaphore        chan struct{}
+	outboundWake           chan struct{}
 	pendingInboundStreams sync.Map
 	StreamBufferPool      sync.Pool
 	DHT                   *dht.IpfsDHT // Shared DHT for peer lookups
@@ -156,6 +163,8 @@ type EngineConfig struct {
 	ChallengeInterval       time.Duration
 	DiscoveryInterval       time.Duration
 	RepairInterval          time.Duration
+	SealIdleDuration        time.Duration
+	MaxOpenShardDuration    time.Duration
 	BootstrapPeers             []string
 	DHTProtocolPrefix          string
 	PeerMinRTTMs               float64
@@ -340,6 +349,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		ChallengeInterval:          challengeInterval,
 		DiscoveryInterval:          discoveryInterval,
 		RepairInterval:             repairInterval,
+		SealIdleDuration:           cfg.SealIdleDuration,
+		MaxOpenShardDuration:       cfg.MaxOpenShardDuration,
 		BootstrapPeers:             cfg.BootstrapPeers,
 		DHTProtocolPrefix:          cfg.DHTProtocolPrefix,
 		PeerMinRTTMs:               cfg.PeerMinRTTMs,
@@ -349,7 +360,10 @@ func NewEngine(cfg EngineConfig) *Engine {
 		PeerRequireSubnetDiversity: cfg.PeerRequireSubnetDiversity,
 		PingPeerFunc:               cfg.PingPeerFunc,
 		pendingItems:               make(map[string]rpc.Metadata),
+		inFlightShardWrites:        make(map[int64]int),
+		pendingSealShards:          make(map[int64]bool),
 		streamSemaphore:            make(chan struct{}, cfg.MaxConcurrentStreams),
+		outboundWake:               make(chan struct{}, 1),
 		StreamBufferPool: sync.Pool{
 			New: func() any {
 				return make([]byte, 4*1024*1024) // 4MB buffer specifically for io.CopyBuffer
@@ -378,33 +392,194 @@ func (e *Engine) EffectiveAdoptionPeriod() time.Duration {
 	return 0
 }
 
+// NotifyOutbound wakes StartOutboundWorker immediately when new erasure-coded
+// pieces are ready in QueueDir instead of waiting for the next poll tick.
+func (e *Engine) NotifyOutbound() {
+	if e.outboundWake == nil {
+		return
+	}
+	select {
+	case e.outboundWake <- struct{}{}:
+	default:
+	}
+}
+
+// hydrateActiveShardLocked loads any existing 'open' shard from SQLite into
+// memory (e.g. after a server restart). Caller must hold e.mu.
+func (e *Engine) hydrateActiveShardLocked(ctx context.Context, now time.Time) error {
+	if e.activeShardID != 0 || e.DB == nil {
+		return nil
+	}
+	var id, size int64
+	var createdStr sql.NullString
+	err := e.DB.QueryRowContext(ctx, "SELECT id, size, COALESCE(created_at, '') FROM shards WHERE status = 'open' ORDER BY id ASC LIMIT 1").Scan(&id, &size, &createdStr)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	e.activeShardID = id
+	e.activeShardSize = size
+	if size > 0 {
+		openedAt := now
+		if createdStr.Valid && createdStr.String != "" {
+			if t, perr := time.Parse(time.RFC3339, createdStr.String); perr == nil {
+				openedAt = t
+			} else if t, perr := time.Parse(sqliteTimeFormat, createdStr.String); perr == nil {
+				openedAt = t
+			}
+		}
+		e.activeShardOpenedAt = openedAt
+		e.activeShardLastWriteAt = now
+	}
+	return nil
+}
+
+// finishInFlightShardWritesLocked decrements in-flight stream counts for
+// touched shards and launches sealShard for any sealed shard whose last
+// writer just finished. Caller must hold e.mu.
+func (e *Engine) finishInFlightShardWritesLocked(touched map[int64]struct{}) {
+	for sid := range touched {
+		if e.inFlightShardWrites[sid] > 1 {
+			e.inFlightShardWrites[sid]--
+			continue
+		}
+		delete(e.inFlightShardWrites, sid)
+		if e.pendingSealShards[sid] {
+			delete(e.pendingSealShards, sid)
+			e.wg.Add(1)
+			go e.sealShard(sid)
+		}
+	}
+}
+
+func (e *Engine) finishInFlightShardWrites(touched map[int64]struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.finishInFlightShardWritesLocked(touched)
+}
+
+// sealActiveShardLocked seals the currently open shard (if non-empty) and
+// opens a fresh empty shard. Caller must hold e.mu.
+func (e *Engine) sealActiveShardLocked(ctx context.Context) (int64, int64, error) {
+	if err := e.hydrateActiveShardLocked(ctx, time.Now().UTC()); err != nil {
+		return 0, 0, err
+	}
+	if e.activeShardID == 0 || e.activeShardSize == 0 {
+		return 0, 0, nil
+	}
+	shardID := e.activeShardID
+	sealedBytes := e.activeShardSize
+	totalPieces := e.DataShards + e.ParityShards
+	if _, err := e.DB.ExecContext(ctx, "UPDATE shards SET size = ?, status = 'sealed', total_pieces = ? WHERE id = ?", sealedBytes, totalPieces, shardID); err != nil {
+		return 0, 0, err
+	}
+	res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
+	if err != nil {
+		return 0, 0, err
+	}
+	e.activeShardID, _ = res.LastInsertId()
+	e.activeShardSize = 0
+	e.activeShardOpenedAt = time.Time{}
+	e.activeShardLastWriteAt = time.Time{}
+
+	if e.inFlightShardWrites == nil {
+		e.inFlightShardWrites = make(map[int64]int)
+	}
+	if e.pendingSealShards == nil {
+		e.pendingSealShards = make(map[int64]bool)
+	}
+	if e.inFlightShardWrites[shardID] > 0 {
+		// Wait for concurrent Phase 2 stream writes to finish before moving spool files.
+		e.pendingSealShards[shardID] = true
+	} else {
+		e.wg.Add(1)
+		go e.sealShard(shardID)
+	}
+	return shardID, sealedBytes, nil
+}
+
 // SealActiveShard seals the currently open shard (if it has buffered bytes)
 // and triggers erasure coding + distribution to peers so tail data does not
 // remain local-only until a full ShardSize boundary is reached.
 func (e *Engine) SealActiveShard(ctx context.Context) (int64, error) {
 	e.mu.Lock()
-	if e.activeShardID == 0 || e.activeShardSize == 0 {
-		e.mu.Unlock()
-		return 0, nil
-	}
-	shardID := e.activeShardID
-	totalPieces := e.DataShards + e.ParityShards
-	if _, err := e.DB.ExecContext(ctx, "UPDATE shards SET size = ?, status = 'sealed', total_pieces = ? WHERE id = ?", e.activeShardSize, totalPieces, shardID); err != nil {
-		e.mu.Unlock()
-		return 0, err
-	}
-	res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
-	if err != nil {
-		e.mu.Unlock()
-		return 0, err
-	}
-	e.activeShardID, _ = res.LastInsertId()
-	e.activeShardSize = 0
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	shardID, _, err := e.sealActiveShardLocked(ctx)
+	return shardID, err
+}
 
-	e.wg.Add(1)
-	go e.sealShard(shardID)
-	return shardID, nil
+// CheckAutoSeal inspects the active open shard against SealIdleDuration and
+// MaxOpenShardDuration and seals it if either threshold has elapsed.
+// Returns (sealedShardID, reason, err) where reason is "idle", "max_age", or "".
+func (e *Engine) CheckAutoSeal(ctx context.Context, now time.Time) (int64, string, error) {
+	if e.SealIdleDuration <= 0 && e.MaxOpenShardDuration <= 0 {
+		return 0, "", nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if err := e.hydrateActiveShardLocked(ctx, now); err != nil {
+		return 0, "", err
+	}
+	if e.activeShardID == 0 || e.activeShardSize == 0 {
+		return 0, "", nil
+	}
+
+	reason := ""
+	if e.SealIdleDuration > 0 && !e.activeShardLastWriteAt.IsZero() && now.Sub(e.activeShardLastWriteAt) >= e.SealIdleDuration {
+		reason = "idle"
+	} else if e.MaxOpenShardDuration > 0 && !e.activeShardOpenedAt.IsZero() && now.Sub(e.activeShardOpenedAt) >= e.MaxOpenShardDuration {
+		reason = "max_age"
+	}
+	if reason == "" {
+		return 0, "", nil
+	}
+
+	shardID, sealedBytes, err := e.sealActiveShardLocked(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	if shardID > 0 {
+		log.Printf("AutoSealWorker: Sealed open shard %d (%d bytes, reason=%s)", shardID, sealedBytes, reason)
+	}
+	return shardID, reason, nil
+}
+
+// StartAutoSealWorker periodically checks whether the active open shard has
+// exceeded SealIdleDuration or MaxOpenShardDuration and seals it automatically
+// so incremental backups replicate off-site without waiting to fill a full shard.
+func (e *Engine) StartAutoSealWorker(ctx context.Context) {
+	if e.SealIdleDuration <= 0 && e.MaxOpenShardDuration <= 0 {
+		return
+	}
+
+	pollInterval := 30 * time.Second
+	if e.SealIdleDuration > 0 && e.SealIdleDuration/2 < pollInterval {
+		pollInterval = e.SealIdleDuration / 2
+	}
+	if e.MaxOpenShardDuration > 0 && e.MaxOpenShardDuration/2 < pollInterval {
+		pollInterval = e.MaxOpenShardDuration / 2
+	}
+	if pollInterval < 50*time.Millisecond {
+		pollInterval = 50 * time.Millisecond
+	}
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, _, err := e.CheckAutoSeal(ctx, time.Now().UTC()); err != nil {
+				log.Printf("AutoSealWorker: check failed: %v", err)
+			}
+		}
+	}
 }
 
 // AuditPeerPieces performs a single-RTT read-only existence check against
@@ -989,20 +1164,19 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 	}
 
 	// Initialize in-memory shard state if needed
+	now := time.Now().UTC()
+	if err := e.hydrateActiveShardLocked(ctx, now); err != nil {
+		e.mu.Unlock()
+		return err
+	}
 	if e.activeShardID == 0 {
-		err = e.DB.QueryRowContext(ctx, "SELECT id, size FROM shards WHERE status = 'open' ORDER BY id ASC LIMIT 1").Scan(&e.activeShardID, &e.activeShardSize)
-		if err == sql.ErrNoRows {
-			res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
-			if err != nil {
-				e.mu.Unlock()
-				return err
-			}
-			e.activeShardID, _ = res.LastInsertId()
-			e.activeShardSize = 0
-		} else if err != nil {
+		res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", now.Unix())
+		if err != nil {
 			e.mu.Unlock()
 			return err
 		}
+		e.activeShardID, _ = res.LastInsertId()
+		e.activeShardSize = 0
 	}
 
 	isSpecial := false
@@ -1014,6 +1188,7 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 	remaining := int64(size)
 	var reservations []ShardReservation
 	var sealedShards []int64
+	touchedShards := make(map[int64]struct{})
 	targetPieceSize := e.ShardSize / int64(e.DataShards)
 	if targetPieceSize == 0 {
 		targetPieceSize = 1
@@ -1030,7 +1205,14 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 			res, _ := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
 			e.activeShardID, _ = res.LastInsertId()
 			e.activeShardSize = 0
+			e.activeShardOpenedAt = time.Time{}
+			e.activeShardLastWriteAt = time.Time{}
 		}
+
+		if e.activeShardSize == 0 {
+			e.activeShardOpenedAt = now
+		}
+		e.activeShardLastWriteAt = now
 
 		spaceInShard := e.ShardSize - e.activeShardSize
 		pieceIndex := int(e.activeShardSize / targetPieceSize)
@@ -1051,15 +1233,43 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 			Offset:     localOffset,
 			Length:     toWrite,
 		})
+		touchedShards[e.activeShardID] = struct{}{}
 
 		e.activeShardSize += toWrite
 		remaining -= toWrite
+	}
+
+	// Register in-flight writes and any shards sealed during reservation so
+	// sealShard never runs while a concurrent stream is still writing to spool.
+	if e.inFlightShardWrites == nil {
+		e.inFlightShardWrites = make(map[int64]int)
+	}
+	if e.pendingSealShards == nil {
+		e.pendingSealShards = make(map[int64]bool)
+	}
+	for sid := range touchedShards {
+		e.inFlightShardWrites[sid]++
+	}
+	for _, sid := range sealedShards {
+		if e.inFlightShardWrites[sid] > 0 {
+			e.pendingSealShards[sid] = true
+		} else {
+			e.wg.Add(1)
+			go e.sealShard(sid)
+		}
 	}
 
 	// Important: Immediately update the current open shard size in DB so other engine instances (if any) see it
 	e.DB.ExecContext(ctx, "UPDATE shards SET size = ? WHERE id = ?", e.activeShardSize, e.activeShardID)
 
 	e.mu.Unlock() // <<< RELEASE LOCK FOR STREAMING >>>
+
+	writesReleased := false
+	defer func() {
+		if !writesReleased {
+			e.finishInFlightShardWrites(touchedShards)
+		}
+	}()
 
 	// 2. PHASE 2: Data Streaming (UNLOCKED)
 	for _, res := range reservations {
@@ -1136,11 +1346,10 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 		return err
 	}
 
-	// Trigger async sealing and encoding for any shards we sealed
-	for _, sid := range sealedShards {
-		e.wg.Add(1)
-		go e.sealShard(sid)
-	}
+	// Release in-flight write refs now that blob_locations are committed and spool
+	// writes are closed; any shard awaiting seal launches sealShard immediately.
+	e.finishInFlightShardWritesLocked(touchedShards)
+	writesReleased = true
 
 	if clientPubKey != "" && clientPubKey != "insecure-local-client" {
 		e.DB.ExecContext(ctx, "UPDATE clients SET current_storage_size = current_storage_size + ? WHERE public_key = ?", size, clientPubKey)
@@ -1868,6 +2077,10 @@ func (e *Engine) encodeStandardShard(ctx context.Context, shardID int64) {
 			finalPath := filepath.Join(e.QueueDir, fmt.Sprintf("shard_%d_piece_%d", shardID, e.DataShards+i))
 			os.Rename(tmpPath, finalPath)
 		}
+	}
+
+	if err == nil {
+		e.NotifyOutbound()
 	}
 }
 

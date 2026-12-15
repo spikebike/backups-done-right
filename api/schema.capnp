@@ -105,6 +105,9 @@ interface BackupServer @0xd606e7f1b66afc98 {
   listClients @10 () -> (clients :List(ClientInfo));
   updateClient @11 (id :UInt64, status :Text, maxStorageSize :UInt64) -> (success :Bool, error :Text);
   addClient @12 (publicKey :Text, status :Text, maxStorageSize :UInt64) -> (success :Bool, error :Text);
+
+  # 14. Immediately seal the active open shard for erasure coding and off-site replication.
+  sealActiveShard @13 () -> (shardId :UInt64);
 }
 
 # Interface exposed by remote Peers to the Server

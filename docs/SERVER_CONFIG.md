@@ -47,6 +47,8 @@
 | `waste_threshold` | float64 | 0.5 | Percentage (0.0 to 1.0) of deleted bytes in a shard required to trigger GC repacking |
 | `gc_interval_minutes` | int | 720 | How often to run the background GC worker (default 12 hours) |
 | `self_backup_interval_minutes` | int | 60 | How often to backup the server's own database to the swarm (default 60 minutes / 1 hour) |
+| `seal_idle_minutes` | int | 15 | Automatically seal a partially filled open shard after this many minutes with no new writes so small/incremental backups replicate off-site promptly. Set to `0` to disable. |
+| `max_open_shard_minutes` | int | 1440 | Maximum age (in minutes, default 24 hours) a partially filled open shard may stay unsealed even under steady trickle writes. Set to `0` to disable. |
 | `peer_grace_period_hours` | int | 12 | Hours an offline peer is spared trust-tier demotion during reboots or hardware repair (`peer_grace_period_seconds` overrides in seconds for testing) |
 | `peer_eviction_hours` | int | 24 | Hours an unreachable peer stays offline before `RepairWorker` marks its pieces `'lost'` and re-replicates them (`peer_eviction_seconds` overrides in seconds for testing) |
 | `untrusted_peer_upload_limit_mb` | int | 1024 | Max MB an untrusted peer may store. Set to 0 to reject all untrusted peers |

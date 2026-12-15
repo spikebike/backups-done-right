@@ -121,7 +121,9 @@ func renderStarterServerYAML(mnemonic, listenAddr string, enableUPnP, discoveryE
 	b.WriteString("  blob_store_dir: \"server_blobs\"\n")
 	b.WriteString("  spool_dir: \"server_spool\"\n")
 	b.WriteString("  queue_dir: \"server_queue\"\n")
-	b.WriteString("  self_backup_interval_minutes: 60\n\n")
+	b.WriteString("  self_backup_interval_minutes: 60\n")
+	fmt.Fprintf(&b, "  seal_idle_minutes: %d\n", config.DefaultSealIdleMinutes)
+	fmt.Fprintf(&b, "  max_open_shard_minutes: %d\n\n", config.DefaultMaxOpenShardMinutes)
 	b.WriteString("discovery:\n")
 	fmt.Fprintf(&b, "  enabled: %t\n", discoveryEnabled)
 	if strings.TrimSpace(protocolPrefix) != "" {

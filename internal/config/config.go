@@ -81,6 +81,9 @@ const (
 	DefaultPeerPreferLowestRTT = true
 	DefaultPeerSubnetIPv4Bits  = 24
 	DefaultPeerSubnetIPv6Bits  = 60
+
+	DefaultSealIdleMinutes     = 15
+	DefaultMaxOpenShardMinutes = 1440 // 24 hours
 )
 
 // ServerConfig represents the configuration for the zero-knowledge server node.
@@ -123,8 +126,10 @@ type ServerConfig struct {
 		DisableClientDelete        bool    `yaml:"disable_client_delete"`        // Append-only mode: reject DeleteItems (prune) from non-admin clients to protect against ransomware
 		WasteThreshold             float64 `yaml:"waste_threshold"`              // Percentage (0.0 to 1.0) of deleted bytes to trigger GC
 		MaxStorageGB               int     `yaml:"max_storage_gb"`               // Maximum total disk space to use for all shards
-		GCIntervalMinutes          int     `yaml:"gc_interval_minutes"`          // How often to run the GC worker
-		SelfBackupIntervalMinutes  int     `yaml:"self_backup_interval_minutes"` // How often to backup the server's own database
+		GCIntervalMinutes          int      `yaml:"gc_interval_minutes"`          // How often to run the GC worker
+		SelfBackupIntervalMinutes  int      `yaml:"self_backup_interval_minutes"` // How often to backup the server's own database
+		SealIdleMinutes            *int     `yaml:"seal_idle_minutes"`            // Seal active open shard after N idle minutes with no writes (default 15; 0 = disabled)
+		MaxOpenShardMinutes        *int     `yaml:"max_open_shard_minutes"`       // Seal active open shard after N minutes since first write even under steady trickle (default 1440 / 24h; 0 = disabled)
 		PeerEvictionHours          int      `yaml:"peer_eviction_hours"`          // Hours before a peer is considered dead and its data migrated (default 24h)
 		PeerEvictionSeconds        int      `yaml:"peer_eviction_seconds"`        // Optional seconds override for accelerated testing
 		PeerGracePeriodHours       int      `yaml:"peer_grace_period_hours"`      // Hours an offline peer is spared trust-tier demotion during hardware repair (default 12h)
@@ -246,4 +251,28 @@ func (c *ServerConfig) EffectivePeerSubnetIPv6Bits() int {
 		return 128
 	}
 	return v
+}
+
+// EffectiveSealIdleMinutes returns the idle timeout (in minutes) before an open
+// non-empty shard is automatically sealed (default 15; explicit 0 disables it).
+func (c *ServerConfig) EffectiveSealIdleMinutes() int {
+	if c == nil || c.Storage.SealIdleMinutes == nil {
+		return DefaultSealIdleMinutes
+	}
+	if *c.Storage.SealIdleMinutes <= 0 {
+		return 0
+	}
+	return *c.Storage.SealIdleMinutes
+}
+
+// EffectiveMaxOpenShardMinutes returns the maximum age (in minutes) an open
+// non-empty shard may remain unsealed (default 1440 / 24h; explicit 0 disables it).
+func (c *ServerConfig) EffectiveMaxOpenShardMinutes() int {
+	if c == nil || c.Storage.MaxOpenShardMinutes == nil {
+		return DefaultMaxOpenShardMinutes
+	}
+	if *c.Storage.MaxOpenShardMinutes <= 0 {
+		return 0
+	}
+	return *c.Storage.MaxOpenShardMinutes
 }

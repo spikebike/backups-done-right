@@ -87,11 +87,13 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 ### backup
 ```
 client backup <dir1> [dir2] ...
+client backup --seal [dir1 dir2 ...]
 client backup --dry-run [dir1 dir2 ...]
 client backup --list
 ```
 Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
+- `--seal`: immediately seal the server's active partial open shard after backup completes so the new data is erasure-coded and pushed off-site right away instead of waiting to fill a full shard or hit the server's `storage.seal_idle_minutes` auto-seal timer.
 - `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, and needing-upload counts/sizes — without uploading any data or modifying `backup.db` or server state.
 - `--list` (offline): shows all previous backups with their IDs, timestamps, and file counts.
 

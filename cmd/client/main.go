@@ -227,12 +227,15 @@ func main() {
 	var backupSources []config.BackupSource
 	isBackupListCmd := false
 	isBackupDryRun := false
+	isBackupSeal := false
 	if isBackupCmd {
 		backupFS := flag.NewFlagSet("backup", flag.ExitOnError)
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
+		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
 		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
 		isBackupDryRun = *dryRunFlag
+		isBackupSeal = *sealFlag
 
 		if *listFlag {
 			isBackupListCmd = true
@@ -1070,6 +1073,17 @@ func main() {
 			if err != nil {
 				log.Printf("Warning: Failed to upload metadata backup: %v", err)
 			}
+
+			if isBackupSeal {
+				shardID, sealErr := rpcClient.SealActiveShard(context.Background())
+				if sealErr != nil {
+					log.Printf("Warning: Failed to seal active shard on server: %v", sealErr)
+				} else if shardID > 0 {
+					fmt.Printf("Sealed active shard #%d for immediate off-site replication.\n", shardID)
+				} else if verbose {
+					fmt.Println("No partial open shard to seal.")
+				}
+			}
 		}
 
 		return // Exit early since we already closed the DB
@@ -1632,7 +1646,7 @@ func printTopUsage() {
 	fmt.Println("Usage: client [global options] <command> [args...]")
 	fmt.Println("\nClient Commands (any authorized host):")
 	fmt.Println("  init [options]                  Interactive setup or bare-metal recovery (defaults to per-host derived key)")
-	fmt.Println("  backup [--list] [--dry-run] [dir...]  Back up specified/configured directories (--list for history, --dry-run to preview)")
+	fmt.Println("  backup [--list] [--dry-run] [--seal] [dir...]  Back up specified/configured directories (--seal triggers immediate off-site replication)")
 	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
@@ -1680,15 +1694,18 @@ func hasHelpFlag(subArgs []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch cmd {
 	case "backup":
-		fmt.Println("Usage: client [global options] backup [--list] [--dry-run] [dir1 dir2 ...]")
+		fmt.Println("Usage: client [global options] backup [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
 		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
 		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
 		fmt.Println("\nOptions:")
 		fmt.Println("  --list     List all previous backup snapshots recorded in local backup.db (offline)")
 		fmt.Println("  --dry-run  Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
 		fmt.Println("             deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
+		fmt.Println("  --seal     Immediately seal the server's active open shard after backup so partial shards are")
+		fmt.Println("             erasure-coded and sent off-site right away instead of waiting for auto-seal")
 		fmt.Println("\nExamples:")
 		fmt.Println("  client backup /path/to/folder")
+		fmt.Println("  client backup --seal /path/to/folder")
 		fmt.Println("  client backup --dry-run /path/to/folder")
 		fmt.Println("  client backup                  # back up backup_directories from client.yaml")
 		fmt.Println("  client backup --list           # list backup history (offline)")

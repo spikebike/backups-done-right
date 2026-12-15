@@ -586,6 +586,21 @@ func (c *CapnpRPCClient) UndeleteClient(ctx context.Context, id uint64, sinceSec
 	return count, nil
 }
 
+// SealActiveShard requests the server to immediately seal its currently open
+// partial shard so it is erasure-coded and replicated off-site without waiting
+// to fill a full shard or hit the idle auto-seal timer. Returns the sealed
+// shard ID (0 if no partial open shard had data).
+func (c *CapnpRPCClient) SealActiveShard(ctx context.Context) (int64, error) {
+	req, release := c.clientStub.SealActiveShard(ctx, nil)
+	defer release()
+
+	res, err := req.Struct()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read SealActiveShard results: %w", err)
+	}
+	return int64(res.ShardId()), nil
+}
+
 func (c *CapnpRPCClient) Close() error {
 	c.clientStub.Release()
 	if err := c.rpcConn.Close(); err != nil {

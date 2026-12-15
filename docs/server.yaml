@@ -41,6 +41,8 @@ storage:
   keep_metadata_minutes: 43200  # 30 days retention for backup.db & server rescue bundles
   disable_client_delete: false  # Set true for append-only mode (blocks client prune for ransomware defense)
   gc_interval_minutes: 720 # 12 hours
+  seal_idle_minutes: 15    # Auto-seal a partial open shard after 15 idle minutes (0 = disabled)
+  max_open_shard_minutes: 1440 # Auto-seal a partial open shard after 24 hours even under steady writes (0 = disabled)
   peer_eviction_hours: 72  # Hours before an unreachable peer's data is migrated
 
   # Optional S3-compatible object storage (Amazon S3, Backblaze B2, Cloudflare R2, MinIO).

@@ -328,6 +328,19 @@ func (a *backupServerAdapter) AddClient(ctx context.Context, call rpc.BackupServ
 	return nil
 }
 
+func (a *backupServerAdapter) SealActiveShard(ctx context.Context, call rpc.BackupServer_sealActiveShard) error {
+	if err := a.engine.authorizeClientRead(ctx, a.clientPubKey); err != nil {
+		return err
+	}
+	shardID, err := a.engine.SealActiveShard(ctx)
+	if err != nil {
+		return err
+	}
+	res, _ := call.AllocResults()
+	res.SetShardId(uint64(shardID))
+	return nil
+}
+
 // --- PeerNode Implementation ---
 
 func (a *peerNodeAdapter) OfferItems(ctx context.Context, call rpc.PeerNode_offerItems) error {

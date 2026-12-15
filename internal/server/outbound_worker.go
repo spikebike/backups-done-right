@@ -51,6 +51,8 @@ func (e *Engine) StartOutboundWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-e.outboundWake:
+			e.processQueue(ctx)
 		case <-ticker.C:
 			e.processQueue(ctx)
 		case <-mirrorTicker.C:
