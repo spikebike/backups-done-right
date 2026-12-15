@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"strconv"
 	"strings"
 
@@ -16,7 +15,6 @@ import (
 	"capnproto.org/go/capnp/v3/rpc/transport"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
@@ -62,22 +60,14 @@ func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr str
 		return nil, fmt.Errorf("invalid server public key: %w", err)
 	}
 
-	maddr, err := multiaddr.NewMultiaddr(serverAddrStr)
+	dialAddrs, err := p2p.ParseDialAddrs(serverAddrStr, true)
 	if err != nil {
-		// Fallback to trying to parse as host:port and construct a QUIC multiaddr
-		hostAddr, portStr, splitErr := net.SplitHostPort(serverAddrStr)
-		if splitErr != nil {
-			return nil, fmt.Errorf("invalid server address format: %w", splitErr)
-		}
-		maddr, err = multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%s/quic-v1", hostAddr, portStr))
-		if err != nil {
-			return nil, fmt.Errorf("invalid server address format: %w", err)
-		}
+		return nil, fmt.Errorf("invalid server address format: %w", err)
 	}
 
 	addrInfo := peer.AddrInfo{
 		ID:    serverPID,
-		Addrs: []multiaddr.Multiaddr{maddr},
+		Addrs: dialAddrs,
 	}
 
 	if err := p2pHost.Connect(ctx, addrInfo); err != nil {

@@ -241,12 +241,27 @@ func isCircuitMultiaddr(a multiaddr.Multiaddr) bool {
 }
 
 // SelectBestMultiaddr picks the best dialable address from a peer's advertised
-// multiaddrs:
-//  1. A direct publicly routable address (prefer direct over relay)
-//  2. A /p2p-circuit NAT introduction address (for NAT'd peers)
-//  3. Fallback to the first address (e.g., loopback/LAN in local testing)
+// multiaddrs using TBR's default TCP-preferred transport policy.
 func SelectBestMultiaddr(addrs []multiaddr.Multiaddr) multiaddr.Multiaddr {
-	var circuit multiaddr.Multiaddr
+	return SelectBestMultiaddrWithPreference(addrs, true)
+}
+
+// SelectBestMultiaddrWithPreference picks the best dialable address from a
+// peer's advertised multiaddrs:
+//  1. A direct publicly routable address matching the preferred transport (TCP or QUIC)
+//  2. Any other direct publicly routable address
+//  3. A /p2p-circuit NAT introduction address (for NAT'd peers)
+//  4. A direct private/loopback address matching the preferred transport
+//  5. Fallback to the first non-nil address
+func SelectBestMultiaddrWithPreference(addrs []multiaddr.Multiaddr, preferTCP bool) multiaddr.Multiaddr {
+	matchesPreferred := func(a multiaddr.Multiaddr) bool {
+		if preferTCP {
+			return isTCPMultiaddr(a)
+		}
+		return isQUICMultiaddr(a)
+	}
+
+	var pubFallback, circuit, privPreferred, privFallback multiaddr.Multiaddr
 	for _, a := range addrs {
 		if a == nil {
 			continue
@@ -258,16 +273,29 @@ func SelectBestMultiaddr(addrs []multiaddr.Multiaddr) multiaddr.Multiaddr {
 			continue
 		}
 		if manet.IsPublicAddr(a) {
-			return a
+			if matchesPreferred(a) {
+				return a
+			}
+			if pubFallback == nil {
+				pubFallback = a
+			}
+			continue
 		}
+		if matchesPreferred(a) && privPreferred == nil {
+			privPreferred = a
+		}
+		if privFallback == nil {
+			privFallback = a
+		}
+	}
+	if pubFallback != nil {
+		return pubFallback
 	}
 	if circuit != nil {
 		return circuit
 	}
-	for _, a := range addrs {
-		if a != nil {
-			return a
-		}
+	if privPreferred != nil {
+		return privPreferred
 	}
-	return nil
+	return privFallback
 }

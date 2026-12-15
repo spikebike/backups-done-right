@@ -33,12 +33,21 @@ func TLSOnlySecurity() libp2p.Option {
 // resource exhaustion while preserving headroom for DHT and bulk shard streams.
 func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager, error) {
 	if maxConcurrentStreams <= 0 {
-		maxConcurrentStreams = 4
+		maxConcurrentStreams = DefaultMaxConcurrentStreams()
 	}
 
 	// Copy defaults so we never mutate the package-level DefaultLimits.
 	limits := rcmgr.DefaultLimits
 	libp2p.SetDefaultServiceLimits(&limits)
+
+	// Scale memory and stream budgets proportionally with maxConcurrentStreams
+	// so high-bandwidth links (10G–200G Ethernet/IPoIB with 32–128 streams)
+	// never hit hardcoded 256 MiB rcmgr caps while still bounding per-peer DoS.
+	globalDataStreams := max(maxConcurrentStreams*4, 32)
+	peerDataStreams := max(maxConcurrentStreams, 8)
+	globalStreamMem := min(max(int64(maxConcurrentStreams)*32<<20, 256<<20), 4<<30)
+	peerStreamMem := min(max(int64(peerDataStreams)*16<<20, 128<<20), 1<<30)
+	peerBaseMem := min(max(peerStreamMem*2, 128<<20), 2<<30)
 
 	// Bound per-peer resource consumption so a single abusive peer cannot
 	// exhaust connections, streams, or memory.
@@ -50,7 +59,7 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 		StreamsInbound:  max(peerStreamCap*4, 64),
 		StreamsOutbound: max(peerStreamCap*4, 64),
 		Streams:         max(peerStreamCap*6, 128),
-		Memory:          128 << 20, // 128 MiB per peer base
+		Memory:          peerBaseMem,
 		FD:              4,
 	}
 	limits.PeerLimitIncrease = rcmgr.BaseLimitIncrease{
@@ -61,7 +70,21 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 		FDFraction:      1.0 / 64,
 	}
 
-	// Control plane (/tbr/rpc/1.0.0): lightweight persistent RPC streams.
+	// Ensure SystemBaseLimit accommodates the configured bulk stream budget.
+	if limits.SystemBaseLimit.Memory < globalStreamMem*2 {
+		limits.SystemBaseLimit.Memory = globalStreamMem * 2
+	}
+	if limits.SystemBaseLimit.StreamsInbound < globalDataStreams+256 {
+		limits.SystemBaseLimit.StreamsInbound = globalDataStreams + 256
+	}
+	if limits.SystemBaseLimit.StreamsOutbound < globalDataStreams+256 {
+		limits.SystemBaseLimit.StreamsOutbound = globalDataStreams + 256
+	}
+	if limits.SystemBaseLimit.Streams < globalDataStreams*2+512 {
+		limits.SystemBaseLimit.Streams = globalDataStreams*2 + 512
+	}
+
+	// Control plane (/tbr/rpc/2.0.0): lightweight persistent RPC streams.
 	limits.AddProtocolLimit(
 		ProtocolRPC,
 		rcmgr.BaseLimit{
@@ -88,17 +111,15 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 		rcmgr.BaseLimitIncrease{},
 	)
 
-	// Data plane (/tbr/stream/1.0.0): bulk piece transfers, gated by the
+	// Data plane (/tbr/stream/2.0.0): bulk piece transfers, gated by the
 	// server's streamSemaphore with extra headroom for bursts/cleanup.
-	globalDataStreams := max(maxConcurrentStreams*4, 32)
-	peerDataStreams := max(maxConcurrentStreams, 8)
 	limits.AddProtocolLimit(
 		ProtocolStream,
 		rcmgr.BaseLimit{
 			StreamsInbound:  globalDataStreams,
 			StreamsOutbound: globalDataStreams,
 			Streams:         globalDataStreams * 2,
-			Memory:          256 << 20,
+			Memory:          globalStreamMem,
 		},
 		rcmgr.BaseLimitIncrease{
 			StreamsInbound:  16,
@@ -113,7 +134,7 @@ func NewServerResourceManager(maxConcurrentStreams int) (network.ResourceManager
 			StreamsInbound:  peerDataStreams,
 			StreamsOutbound: peerDataStreams,
 			Streams:         peerDataStreams * 2,
-			Memory:          64 << 20,
+			Memory:          peerStreamMem,
 		},
 		rcmgr.BaseLimitIncrease{},
 	)
@@ -134,8 +155,8 @@ func NewClientResourceManager(uploadThreads int) (network.ResourceManager, error
 
 	outboundStreams := max(uploadThreads*8, 64)
 	totalStreams := outboundStreams + 16
-	const clientMem int64 = 256 << 20 // 256 MiB transport buffer budget
-	const clientFD = 64
+	clientMem := min(max(int64(uploadThreads)*32<<20, 256<<20), 2<<30)
+	clientFD := max(uploadThreads*4, 64)
 
 	limits := rcmgr.DefaultLimits
 	libp2p.SetDefaultServiceLimits(&limits)

@@ -23,6 +23,7 @@ import (
 	"golang.org/x/time/rate"
 	"lukechampine.com/blake3"
 	"p2p-backup/internal/crypto"
+	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 )
 
@@ -89,6 +90,7 @@ type Engine struct {
 	PeerSubnetIPv4Bits         int
 	PeerSubnetIPv6Bits         int
 	PeerRequireSubnetDiversity bool
+	PreferredTransport         string
 	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
 	// Peer Management
 	LocalPeerNode         rpc.PeerNode
@@ -176,6 +178,7 @@ type EngineConfig struct {
 	PeerSubnetIPv4Bits         int
 	PeerSubnetIPv6Bits         int
 	PeerRequireSubnetDiversity bool
+	PreferredTransport         string
 	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
 }
 
@@ -197,7 +200,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.ShardSize = int64(cfg.DataShards)
 	}
 	if cfg.MaxConcurrentStreams <= 0 {
-		cfg.MaxConcurrentStreams = 4 // Default to 4 concurrent streams
+		cfg.MaxConcurrentStreams = p2p.DefaultMaxConcurrentStreams()
 	}
 	if cfg.ChallengesPerPiece <= 0 {
 		cfg.ChallengesPerPiece = 8
@@ -362,6 +365,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		PeerSubnetIPv4Bits:         cfg.PeerSubnetIPv4Bits,
 		PeerSubnetIPv6Bits:         cfg.PeerSubnetIPv6Bits,
 		PeerRequireSubnetDiversity: cfg.PeerRequireSubnetDiversity,
+		PreferredTransport:         p2p.NormalizePreferredTransport(cfg.PreferredTransport),
 		PingPeerFunc:               cfg.PingPeerFunc,
 		pendingItems:               make(map[string]rpc.Metadata),
 		inFlightShardWrites:        make(map[int64]int),
@@ -375,6 +379,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 			},
 		},
 	}
+}
+
+// PreferTCP reports whether this engine prefers TCP over QUIC for direct
+// connections and bulk /tbr/stream/2.0.0 transfers.
+func (e *Engine) PreferTCP() bool {
+	return p2p.PreferTCP(e.PreferredTransport)
 }
 
 // PieceSize returns the per-piece byte size (ShardSize / DataShards), falling

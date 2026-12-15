@@ -12,9 +12,10 @@
 ## server
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `address` | string | Server address and port (e.g. `127.0.0.1:8081`) |
+| `address` | string | Server address and port (e.g. `127.0.0.1:8081`, `[::1]:8081`, `backup.lan:8081`, or a full libp2p multiaddr) |
 | `expected_server_key` | string | Mandatory. The Hex ECDSA P-384 public key of the server (get it via `server identity`). |
 | `expected_server_pq_key` | string | Mandatory. The 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key (get it via `server identity`). Enforces post-quantum mutual TLS pinning on every stream. |
+| `preferred_transport` | string | Optional. Preferred transport when connecting to the server: `tcp` (default — fastest bulk throughput over LAN/WAN/100G+ links with automatic QUIC fallback) or `quic` (QUIC-first with TCP fallback). |
 
 ## crypto
 | Parameter | Type | Default | Description |

@@ -174,8 +174,13 @@ func (e *Engine) RegisterAndHandshakeDHT(ctx context.Context, info peer.AddrInfo
 	// 1. Initial registration as 'discovered'/'dht'
 	// We use e.AnnouncePeer logic but we don't have contact info yet.
 	// Note: e.AnnouncePeer uses ON CONFLICT DO UPDATE, which is exactly what we want.
+	if e.Host != nil && len(info.Addrs) > 0 {
+		// Keep all advertised transports (TCP + QUIC + circuit) in Peerstore so
+		// libp2p's dial ranker can pick the preferred transport with fallback.
+		e.Host.Peerstore().AddAddrs(info.ID, info.Addrs, time.Hour)
+	}
 	addrStr := ""
-	if best := p2p.SelectBestMultiaddr(info.Addrs); best != nil {
+	if best := p2p.SelectBestMultiaddrWithPreference(info.Addrs, e.PreferTCP()); best != nil {
 		addrStr = best.String()
 	}
 	if addrStr == "" {

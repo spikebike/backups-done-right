@@ -245,7 +245,13 @@ func main() {
 	}
 	p2pPrivKey := id.Libp2pPrivKey
 
-	rm, rmErr := p2p.NewServerResourceManager(cfg.Network.MaxConcurrentStreams)
+	effectiveMaxStreams := cfg.Network.MaxConcurrentStreams
+	if effectiveMaxStreams <= 0 {
+		effectiveMaxStreams = p2p.DefaultMaxConcurrentStreams()
+	}
+	preferredTransport := cfg.EffectivePreferredTransport()
+
+	rm, rmErr := p2p.NewServerResourceManager(effectiveMaxStreams)
 	if rmErr != nil {
 		log.Fatalf("Failed to initialize resource manager: %v", rmErr)
 	}
@@ -255,6 +261,7 @@ func main() {
 		libp2p.ListenAddrStrings(listenAddrs...),
 		libp2p.Identity(p2pPrivKey),
 		p2p.TLSOnlySecurity(), // Enforce TLS 1.3 (Go hybrid ML-KEM) and disable Noise downgrade
+		p2p.DialRankerOption(preferredTransport),
 		libp2p.ResourceManager(rm),
 	}
 	// NAT Traversal: AutoNAT, signaling-only Relay v2 (if public), AutoRelay via
@@ -267,7 +274,7 @@ func main() {
 	}
 	hostRef.Set(p2pHost)
 
-	fmt.Printf("Server listening on %s (libp2p QUIC/TCP)...\n", listenAddr)
+	fmt.Printf("Server listening on %s (libp2p TCP/QUIC, preferred_transport=%s, max_concurrent_streams=%d)...\n", listenAddr, preferredTransport, effectiveMaxStreams)
 	fmt.Printf("Peer ID: %s\n", p2pHost.ID().String())
 	for _, addr := range p2pHost.Addrs() {
 		fmt.Printf("  - %s/p2p/%s\n", addr.String(), p2pHost.ID().String())
@@ -342,7 +349,8 @@ func main() {
 		AdminPublicKey:             cfg.AdminPublicKey,
 		AdminPQPublicKey:           cfg.AdminPQPublicKey,
 		ContactInfo:                cfg.ContactInfo,
-		MaxConcurrentStreams:       cfg.Network.MaxConcurrentStreams,
+		MaxConcurrentStreams:       effectiveMaxStreams,
+		PreferredTransport:         preferredTransport,
 		StandaloneMode:             cfg.Network.StandaloneMode,
 		AdoptionEnabled:            cfg.Adoption.Enabled,
 		AdoptionPeriodMinutes:      cfg.Adoption.TestPeriodMinutes,

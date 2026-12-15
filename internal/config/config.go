@@ -19,8 +19,9 @@ type ClientConfig struct {
 	HostKey  string `yaml:"host_key,omitempty"`  // Optional 64-char hex derived per-host key (replaces mnemonic on managed hosts)
 	Server   struct {
 		Address             string `yaml:"address"`
-		ExpectedServerKey   string `yaml:"expected_server_key"`    // Hex PKIX public key (ECDSA P-384) of the server
-		ExpectedServerPQKey string `yaml:"expected_server_pq_key"` // 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key
+		ExpectedServerKey   string `yaml:"expected_server_key"`             // Hex PKIX public key (ECDSA P-384) of the server
+		ExpectedServerPQKey string `yaml:"expected_server_pq_key"`          // 64-char hex BLAKE3-256 fingerprint of the server's ML-DSA-87 key
+		PreferredTransport  string `yaml:"preferred_transport,omitempty"`   // Preferred transport: "tcp" (default, fastest bulk throughput) or "quic"
 	} `yaml:"server"`
 
 	Crypto struct {
@@ -84,6 +85,8 @@ const (
 
 	DefaultSealIdleMinutes     = 15
 	DefaultMaxOpenShardMinutes = 1440 // 24 hours
+
+	DefaultPreferredTransport = "tcp"
 )
 
 // ServerConfig represents the configuration for the zero-knowledge server node.
@@ -99,6 +102,7 @@ type ServerConfig struct {
 		MaxUploadKBPS              int      `yaml:"max_upload_kbps"`
 		MaxDownloadKBPS            int      `yaml:"max_download_kbps"`
 		MaxConcurrentStreams       int      `yaml:"max_concurrent_streams"`
+		PreferredTransport         string   `yaml:"preferred_transport"`           // Preferred transport for direct peer links: "tcp" (default) or "quic"
 		PeerMinRTTMs               *float64 `yaml:"peer_min_rtt_ms"`               // Minimum RTT in ms for automatic DHT adoption (default 4; 0 = disabled)
 		PeerPreferLowestRTT        *bool    `yaml:"peer_prefer_lowest_rtt"`        // Prefer lowest RTT (above peer_min_rtt_ms) when placing pieces (default true)
 		PeerSubnetIPv4Bits         *int     `yaml:"peer_subnet_ipv4_bits"`         // IPv4 prefix length for peer subnet diversity (default 24; 0 = disabled)
@@ -275,4 +279,20 @@ func (c *ServerConfig) EffectiveMaxOpenShardMinutes() int {
 		return 0
 	}
 	return *c.Storage.MaxOpenShardMinutes
+}
+
+// EffectivePreferredTransport returns "tcp" (default) or "quic".
+func (c *ServerConfig) EffectivePreferredTransport() string {
+	if c != nil && c.Network.PreferredTransport == "quic" {
+		return "quic"
+	}
+	return DefaultPreferredTransport
+}
+
+// EffectivePreferredTransport returns "tcp" (default) or "quic".
+func (c *ClientConfig) EffectivePreferredTransport() string {
+	if c != nil && c.Server.PreferredTransport == "quic" {
+		return "quic"
+	}
+	return DefaultPreferredTransport
 }

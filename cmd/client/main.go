@@ -581,6 +581,7 @@ func main() {
 			libp2p.Identity(p2pPrivKey),
 			libp2p.NoListenAddrs, // Client doesn't need to listen for incoming connections
 			p2p.TLSOnlySecurity(),
+			p2p.DialRankerOption(cfg.EffectivePreferredTransport()),
 			libp2p.ResourceManager(rm),
 		)
 		if err != nil {

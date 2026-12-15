@@ -99,7 +99,7 @@
 <tr>
 <td><code dir="auto">address</code></td>
 <td>string</td>
-<td>Server address and port (e.g. <code dir="auto">127.0.0.1:8081</code>)</td>
+<td>Server address and port (e.g. <code dir="auto">127.0.0.1:8081</code>, <code dir="auto">[::1]:8081</code>, <code dir="auto">backup.lan:8081</code>, or a full libp2p multiaddr)</td>
 </tr>
 <tr>
 <td><code dir="auto">expected_server_key</code></td>
@@ -110,6 +110,11 @@
 <td><code dir="auto">expected_server_pq_key</code></td>
 <td>string</td>
 <td>Mandatory. The 64-char hex BLAKE3-256 fingerprint of the server’s ML-DSA-87 key (get it via <code dir="auto">server identity</code>). Enforces post-quantum mutual TLS pinning on every stream.</td>
+</tr>
+<tr>
+<td><code dir="auto">preferred_transport</code></td>
+<td>string</td>
+<td>Optional. Preferred transport when connecting to the server: <code dir="auto">tcp</code> (default — fastest bulk throughput over LAN/WAN/100G+ links with automatic QUIC fallback) or <code dir="auto">quic</code> (QUIC-first with TCP fallback).</td>
 </tr>
 </tbody>
 </table>

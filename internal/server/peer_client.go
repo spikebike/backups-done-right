@@ -5,14 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net"
 	"time"
 
 	capnp "capnproto.org/go/capnp/v3"
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
 	"capnproto.org/go/capnp/v3/rpc/transport"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/multiformats/go-multiaddr"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
@@ -60,22 +58,14 @@ func NewCapnpPeerClient(ctx context.Context, e *Engine, address string, expected
 		return nil, fmt.Errorf("invalid peer public key: %w", err)
 	}
 
-	maddr, err := multiaddr.NewMultiaddr(address)
+	dialAddrs, err := p2p.ParseDialAddrs(address, e.PreferTCP())
 	if err != nil {
-		// Fallback to trying to parse as host:port and construct a QUIC multiaddr
-		hostAddr, portStr, splitErr := net.SplitHostPort(address)
-		if splitErr != nil {
-			return nil, fmt.Errorf("invalid peer address format: %w", splitErr)
-		}
-		maddr, err = multiaddr.NewMultiaddr(fmt.Sprintf("/ip4/%s/udp/%s/quic-v1", hostAddr, portStr))
-		if err != nil {
-			return nil, fmt.Errorf("invalid peer address format: %w", err)
-		}
+		return nil, fmt.Errorf("invalid peer address format: %w", err)
 	}
 
 	addrInfo := peer.AddrInfo{
 		ID:    peerID,
-		Addrs: []multiaddr.Multiaddr{maddr},
+		Addrs: dialAddrs,
 	}
 
 	if err := e.Host.Connect(ctx, addrInfo); err != nil {

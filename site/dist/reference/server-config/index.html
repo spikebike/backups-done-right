@@ -116,7 +116,12 @@
 <tr>
 <td><code dir="auto">max_concurrent_streams</code></td>
 <td>int</td>
-<td>Max number of concurrent out-of-band piece transfers (default 4)</td>
+<td>Max number of concurrent out-of-band <code dir="auto">/tbr/stream/2.0.0</code> piece transfers. When <code dir="auto">0</code> or omitted, auto-scales with CPU cores (<code dir="auto">clamp(NumCPU, 8, 32)</code>). Set higher (e.g. <code dir="auto">64</code>–<code dir="auto">128</code>) on 100G–200G Ethernet/IPoIB links; <code dir="auto">libp2p</code> <code dir="auto">ResourceManager</code> stream and memory budgets scale automatically.</td>
+</tr>
+<tr>
+<td><code dir="auto">preferred_transport</code></td>
+<td>string</td>
+<td>Preferred transport for direct peer connections: <code dir="auto">tcp</code> (default — fastest bulk throughput via kernel TCP + hardware AES-GCM TLS + 16 MiB yamux windows, with automatic QUIC fallback and UDP hole-punching for NAT’d peers) or <code dir="auto">quic</code> (QUIC-first with TCP fallback).</td>
 </tr>
 <tr>
 <td><code dir="auto">max_upload_kbps</code></td>
@@ -533,14 +538,19 @@
 <tr>
 <th>Parameter</th>
 <th>Laptop / Slow Home Internet</th>
-<th>Large Multi-Core File Server (10G–100G)</th>
+<th>Large Multi-Core File Server (10G–200G)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
+<td><code dir="auto">network.preferred_transport</code></td>
+<td><code dir="auto">tcp</code> (default; automatic QUIC fallback + NAT hole punching)</td>
+<td><code dir="auto">tcp</code> (default; avoids userspace QUIC UDP ceiling on 10G–200G Ethernet/IPoIB)</td>
+</tr>
+<tr>
 <td><code dir="auto">network.max_concurrent_streams</code></td>
-<td><code dir="auto">2</code>–<code dir="auto">4</code> (default <code dir="auto">4</code>)</td>
-<td><code dir="auto">16</code>–<code dir="auto">32</code> (scales across CPU cores &amp; peers)</td>
+<td><code dir="auto">4</code>–<code dir="auto">8</code> (default auto-scales <code dir="auto">8</code>–<code dir="auto">32</code> by CPU cores)</td>
+<td><code dir="auto">32</code>–<code dir="auto">128</code> (scales across CPU cores, peers, and <code dir="auto">libp2p</code> <code dir="auto">ResourceManager</code> budgets)</td>
 </tr>
 <tr>
 <td><code dir="auto">network.max_upload_kbps</code></td>

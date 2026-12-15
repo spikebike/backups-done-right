@@ -14,7 +14,8 @@
 |-----------|------|-------------|
 | `listen_address` | string | Address and port to listen on (default `0.0.0.0:8080`) |
 | `standalone_mode` | bool | If true, disables all peer communication, erasure coding, challenges, and repair. Server acts as a simple upload target (default false) |
-| `max_concurrent_streams` | int | Max number of concurrent out-of-band piece transfers (default 4) |
+| `max_concurrent_streams` | int | Max number of concurrent out-of-band `/tbr/stream/2.0.0` piece transfers. When `0` or omitted, auto-scales with CPU cores (`clamp(NumCPU, 8, 32)`). Set higher (e.g. `64`–`128`) on 100G–200G Ethernet/IPoIB links; `libp2p` `ResourceManager` stream and memory budgets scale automatically. |
+| `preferred_transport` | string | Preferred transport for direct peer connections: `tcp` (default — fastest bulk throughput via kernel TCP + hardware AES-GCM TLS + 16 MiB yamux windows, with automatic QUIC fallback and UDP hole-punching for NAT'd peers) or `quic` (QUIC-first with TCP fallback). |
 | `max_upload_kbps` | int | Maximum outbound bandwidth in KB/s (default 0, unlimited) |
 | `max_download_kbps` | int | Maximum inbound bandwidth in KB/s (default 0, unlimited) |
 | `peer_min_rtt_ms` | float | Minimum ping RTT in milliseconds required before automatically adopting a DHT-discovered peer (default `4` — clears same rack/office/datacenter). Set to `0` to disable and allow peers on the local network. Manually added peers (`client addpeer`) always bypass all limits. |
@@ -108,9 +109,10 @@ Controls the graduated outbound storage quota ramp for DHT-adopted peers (`is_ma
 
 Reed-Solomon encoding runs in parallel across CPU cores (both across sealed shards and inside `klauspost/reedsolomon`), while peer transfers and per-peer XChaCha20 encryption run concurrently across distinct destination peers up to `network.max_concurrent_streams`. Note that inbound and outbound `/tbr/stream/2.0.0` transfers share `max_concurrent_streams`, which also automatically scales the `libp2p` `ResourceManager` stream limits.
 
-| Parameter | Laptop / Slow Home Internet | Large Multi-Core File Server (10G–100G) |
+| Parameter | Laptop / Slow Home Internet | Large Multi-Core File Server (10G–200G) |
 |-----------|-----------------------------|-----------------------------------------|
-| `network.max_concurrent_streams` | `2`–`4` (default `4`) | `16`–`32` (scales across CPU cores & peers) |
+| `network.preferred_transport` | `tcp` (default; automatic QUIC fallback + NAT hole punching) | `tcp` (default; avoids userspace QUIC UDP ceiling on 10G–200G Ethernet/IPoIB) |
+| `network.max_concurrent_streams` | `4`–`8` (default auto-scales `8`–`32` by CPU cores) | `32`–`128` (scales across CPU cores, peers, and `libp2p` `ResourceManager` budgets) |
 | `network.max_upload_kbps` | `1000`–`5000` (avoid saturating uplink) | `0` (unlimited) |
 | `network.max_download_kbps` | `0` (or cap to taste) | `0` (unlimited) |
 | `network.peer_min_rtt_ms` | `4` (skip same-building/LAN DHT peers; `0` to allow LAN) | `4`–`10` (strict off-site geographic separation) |
