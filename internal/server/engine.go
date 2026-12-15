@@ -107,7 +107,11 @@ type Engine struct {
 	wg                     sync.WaitGroup
 	streamSemaphore        chan struct{}
 	outboundWake           chan struct{}
-	pendingInboundStreams sync.Map
+	outboundScanMu         sync.Mutex
+	outboundPeerMu         sync.Mutex
+	outboundPeerQueues     map[int64]*peerUploadQueue
+	outboundActiveWG       sync.WaitGroup
+	pendingInboundStreams  sync.Map
 	StreamBufferPool      sync.Pool
 	DHT                   *dht.IpfsDHT // Shared DHT for peer lookups
 }
@@ -364,6 +368,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		pendingSealShards:          make(map[int64]bool),
 		streamSemaphore:            make(chan struct{}, cfg.MaxConcurrentStreams),
 		outboundWake:               make(chan struct{}, 1),
+		outboundPeerQueues:         make(map[int64]*peerUploadQueue),
 		StreamBufferPool: sync.Pool{
 			New: func() any {
 				return make([]byte, 4*1024*1024) // 4MB buffer specifically for io.CopyBuffer
@@ -735,9 +740,11 @@ func (e *Engine) ReconcileHostedShards(ctx context.Context) int {
 	return len(stale)
 }
 
-// Wait blocks until all background tasks (like encoding) are finished.
+// Wait blocks until all background tasks (like encoding and active per-peer
+// outbound upload workers) are finished.
 func (e *Engine) Wait() {
 	e.wg.Wait()
+	e.outboundActiveWG.Wait()
 }
 
 // AuthorizeAndCheckQuota verifies that a client is trusted and has enough quota.

@@ -274,7 +274,7 @@ func TestOutboundWorkerEnforcesGraduatedTrustQuota(t *testing.T) {
 	}
 
 	// Run assignment check inside processQueue: neither peer should be assigned!
-	e.processQueue(ctx)
+	e.TriggerOutbound(ctx)
 	var assignedCount int
 	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbound_pieces WHERE shard_id = 10").Scan(&assignedCount)
 	if assignedCount != 0 {

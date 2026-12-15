@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"p2p-backup/internal/rpc"
@@ -34,9 +33,20 @@ type QueueJob struct {
 	TotalPieces     int
 }
 
+const maxPeerUploadBatchSize = 8
+
+type peerUploadQueue struct {
+	jobs   []QueueJob
+	active bool
+}
+
 // OutboundWorker periodically scans the queue directory for erasure-coded pieces
-// and uploads them to available peers.
+// and dispatches them to continuous per-peer workers without blocking fast peers
+// behind slow ones.
 func (e *Engine) StartOutboundWorker(ctx context.Context) {
+	// Reset any stale 'pending' pieces left over from a prior unclean shutdown.
+	e.resetStalePendingOutbound(ctx)
+
 	interval := e.OutboundInterval
 	if interval <= 0 {
 		interval = 60 * time.Second
@@ -53,18 +63,113 @@ func (e *Engine) StartOutboundWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-e.outboundWake:
-			e.processQueue(ctx)
+			e.processQueue(ctx, false)
 		case <-ticker.C:
-			e.processQueue(ctx)
+			e.processQueue(ctx, false)
 		case <-mirrorTicker.C:
 			e.syncMirroredShards(ctx)
 		}
 	}
 }
 
-// TriggerOutbound manually triggers a scan of the outbound queue.
+// resetStalePendingOutbound cleans up orphaned 'pending' outbound_pieces rows
+// from a previous process crash before any peer workers have started.
+func (e *Engine) resetStalePendingOutbound(ctx context.Context) {
+	if e.DB == nil {
+		return
+	}
+	e.outboundPeerMu.Lock()
+	activePeers := len(e.outboundPeerQueues)
+	e.outboundPeerMu.Unlock()
+	if activePeers > 0 {
+		return
+	}
+	rows, err := e.DB.QueryContext(ctx, "SELECT peer_id, COUNT(*) FROM outbound_pieces WHERE status = 'pending' GROUP BY peer_id")
+	if err != nil {
+		return
+	}
+	type staleCount struct {
+		peerID int64
+		count  int64
+	}
+	var stale []staleCount
+	for rows.Next() {
+		var s staleCount
+		if err := rows.Scan(&s.peerID, &s.count); err == nil {
+			stale = append(stale, s)
+		}
+	}
+	rows.Close()
+	if len(stale) == 0 {
+		return
+	}
+	pieceSize := e.PieceSize()
+	for _, s := range stale {
+		_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = MAX(0, outbound_storage_size - ?) WHERE id = ?", s.count*pieceSize, s.peerID)
+	}
+	_, _ = e.DB.ExecContext(ctx, "DELETE FROM outbound_pieces WHERE status = 'pending'")
+}
+
+// TriggerOutbound manually triggers a scan of the outbound queue and waits for
+// all active per-peer upload workers to drain (synchronous helper for tests).
 func (e *Engine) TriggerOutbound(ctx context.Context) {
-	e.processQueue(ctx)
+	e.processQueue(ctx, true)
+}
+
+// dispatchPeerJobs appends batch to peerID's continuous FIFO worker queue and
+// spawns a worker goroutine for peerID if one is not already running.
+func (e *Engine) dispatchPeerJobs(ctx context.Context, peerID int64, batch []QueueJob) {
+	if len(batch) == 0 {
+		return
+	}
+	e.outboundPeerMu.Lock()
+	if e.outboundPeerQueues == nil {
+		e.outboundPeerQueues = make(map[int64]*peerUploadQueue)
+	}
+	q, exists := e.outboundPeerQueues[peerID]
+	if !exists {
+		q = &peerUploadQueue{}
+		e.outboundPeerQueues[peerID] = q
+	}
+	q.jobs = append(q.jobs, batch...)
+	if !q.active {
+		q.active = true
+		e.outboundActiveWG.Add(1)
+		go e.runPeerUploadWorker(ctx, peerID, q)
+	}
+	e.outboundPeerMu.Unlock()
+}
+
+func (e *Engine) runPeerUploadWorker(ctx context.Context, peerID int64, q *peerUploadQueue) {
+	defer e.outboundActiveWG.Done()
+	for {
+		e.outboundPeerMu.Lock()
+		if len(q.jobs) == 0 {
+			q.active = false
+			delete(e.outboundPeerQueues, peerID)
+			e.outboundPeerMu.Unlock()
+			return
+		}
+		if ctx.Err() != nil {
+			remaining := q.jobs
+			q.jobs = nil
+			q.active = false
+			delete(e.outboundPeerQueues, peerID)
+			e.outboundPeerMu.Unlock()
+			e.failJobs(context.Background(), peerID, remaining)
+			return
+		}
+		n := len(q.jobs)
+		if n > maxPeerUploadBatchSize {
+			n = maxPeerUploadBatchSize
+		}
+		batch := make([]QueueJob, n)
+		copy(batch, q.jobs[:n])
+		q.jobs = q.jobs[n:]
+		e.outboundPeerMu.Unlock()
+
+		e.performUploadBatch(ctx, peerID, batch)
+	}
 }
 
 // TriggerSyncMirrored manually triggers a sync of mirrored shards.
@@ -159,9 +264,11 @@ func (e *Engine) syncMirroredShards(ctx context.Context) {
 	}
 }
 
-func (e *Engine) processQueue(ctx context.Context) {
+func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
+	e.outboundScanMu.Lock()
 	entries, err := os.ReadDir(e.QueueDir)
 	if err != nil {
+		e.outboundScanMu.Unlock()
 		log.Printf("OutboundWorker: Failed to read queue dir: %v", err)
 		return
 	}
@@ -212,13 +319,16 @@ func (e *Engine) processQueue(ctx context.Context) {
 			job.Size = targetPieceSize
 		}
 
-		// Ensure we don't re-queue a standard piece that is already pending or uploaded to any peer
+		// Ensure we don't re-queue a standard piece that is already pending or uploaded to any peer.
+		// IMPORTANT: Only delete the queue file when status == 'uploaded' — a 'pending' piece is
+		// actively being streamed by a per-peer worker and still needs its queue file on disk!
 		if !job.IsMirrored {
-			var isAssigned int
-			err = e.DB.QueryRowContext(ctx, "SELECT 1 FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND status IN ('pending', 'uploaded') LIMIT 1", job.ShardID, job.PieceIndex).Scan(&isAssigned)
+			var existingStatus string
+			err = e.DB.QueryRowContext(ctx, "SELECT status FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND status IN ('pending', 'uploaded') LIMIT 1", job.ShardID, job.PieceIndex).Scan(&existingStatus)
 			if err == nil {
-				// Piece is already handled on a healthy peer; remove redundant repair file from queue
-				_ = os.Remove(filePath)
+				if existingStatus == "uploaded" {
+					_ = os.Remove(filePath)
+				}
 				continue
 			}
 		}
@@ -227,6 +337,10 @@ func (e *Engine) processQueue(ctx context.Context) {
 	}
 
 	if len(jobs) == 0 {
+		e.outboundScanMu.Unlock()
+		if waitForDrain {
+			e.outboundActiveWG.Wait()
+		}
 		return
 	}
 
@@ -236,9 +350,16 @@ func (e *Engine) processQueue(ctx context.Context) {
 	// Transaction to map pieces to peers and track quotas
 	tx, err := e.DB.BeginTx(ctx, nil)
 	if err != nil {
+		e.outboundScanMu.Unlock()
 		log.Printf("OutboundWorker: failed to start tx for assignment: %v", err)
 		return
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
 	for _, job := range jobs {
 		query := `
@@ -416,30 +537,36 @@ func (e *Engine) processQueue(ctx context.Context) {
 
 		_, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO outbound_pieces (shard_id, piece_index, peer_id, status) VALUES (?, ?, ?, 'pending')", job.ShardID, job.PieceIndex, peerID)
 		if err != nil {
+			log.Printf("OutboundWorker: failed to mark shard %d piece %d pending for peer %d: %v", job.ShardID, job.PieceIndex, peerID, err)
 			continue
 		}
 
 		// Temporarily inflate constraint tracking map
 		_, err = tx.ExecContext(ctx, "UPDATE peers SET outbound_storage_size = outbound_storage_size + ? WHERE id = ?", job.Size, peerID)
 		if err != nil {
+			log.Printf("OutboundWorker: failed to reserve outbound quota for peer %d: %v", peerID, err)
 			continue
 		}
 
 		peerBatches[peerID] = append(peerBatches[peerID], job)
 	}
 
-	tx.Commit()
-
-	// Launch multiplexed batches!
-	var wg sync.WaitGroup
-	for peerID, batch := range peerBatches {
-		wg.Add(1)
-		go func(pID int64, b []QueueJob) {
-			defer wg.Done()
-			e.performUploadBatch(ctx, pID, b)
-		}(peerID, batch)
+	if err := tx.Commit(); err != nil {
+		e.outboundScanMu.Unlock()
+		log.Printf("OutboundWorker: failed to commit peer assignment tx: %v", err)
+		return
 	}
-	wg.Wait()
+	committed = true
+	e.outboundScanMu.Unlock()
+
+	// Dispatch each peer's batch to its continuous per-peer worker queue without
+	// blocking fast peers behind slow ones.
+	for peerID, batch := range peerBatches {
+		e.dispatchPeerJobs(ctx, peerID, batch)
+	}
+	if waitForDrain {
+		e.outboundActiveWG.Wait()
+	}
 }
 
 func (e *Engine) performUploadBatch(ctx context.Context, peerID int64, jobs []QueueJob) {

@@ -10,15 +10,15 @@ import (
 
 // InitDB initializes the server-side SQLite database.
 func InitDB(dbPath string) (*sql.DB, error) {
-	// Enable WAL mode and busy timeout for better concurrency
-	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", dbPath)
+	// Enable WAL mode, busy timeout, synchronous=NORMAL on every pooled connection,
+	// and IMMEDIATE write transactions so concurrent readers+writers (e.g. continuous
+	// per-peer OutboundWorker uploads alongside QueueDir scans) wait on busy_timeout
+	// instead of hitting SQLITE_BUSY_SNAPSHOT on deferred read->write upgrades.
+	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_txlock=immediate", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
-
-	// Performance optimization for WAL mode
-	_, _ = db.Exec("PRAGMA synchronous = NORMAL")
 
 	// Create tables if they don't exist
 	// We track blobs to avoid duplicate uploads (deduplication).
