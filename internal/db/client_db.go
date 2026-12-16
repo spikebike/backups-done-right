@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS file_versions (
     uid INTEGER NOT NULL DEFAULT 0,
     gid INTEGER NOT NULL DEFAULT 0,
     mode INTEGER NOT NULL DEFAULT 0,
+    symlink_target TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE,
     FOREIGN KEY(backup_id) REFERENCES backups(id) ON DELETE CASCADE
@@ -114,6 +115,7 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN uid INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN gid INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mode INTEGER NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN symlink_target TEXT NOT NULL DEFAULT ''")
 	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")

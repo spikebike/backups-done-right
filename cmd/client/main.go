@@ -440,7 +440,11 @@ func main() {
 				statusStr = "deleted"
 			}
 			modStr := time.Unix(e.Mtime, 0).Format("2006-01-02 15:04:05")
-			fmt.Printf("#%-7d | %-6d | %-12d | %-19s | %-7s | %s\n", e.BackupID, e.VersionCount, e.Size, modStr, statusStr, e.FullPath)
+			displayPath := e.FullPath
+			if e.SymlinkTarget != "" {
+				displayPath = fmt.Sprintf("%s -> %s", e.FullPath, e.SymlinkTarget)
+			}
+			fmt.Printf("#%-7d | %-6d | %-12d | %-19s | %-7s | %s\n", e.BackupID, e.VersionCount, e.Size, modStr, statusStr, displayPath)
 		}
 		if len(entries) == 0 {
 			fmt.Println("No matching files found in local backup database.")

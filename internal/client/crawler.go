@@ -221,7 +221,12 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		if entry.IsDir() {
 			subDirs = append(subDirs, fullPath)
 		} else {
-			fsFiles[entry.Name()] = entry
+			typ := entry.Type()
+			// Only back up regular files and symbolic links; skip FIFOs/named pipes,
+			// Unix sockets, and device nodes so os.Open never hangs or errors on them.
+			if typ.IsRegular() || typ&os.ModeSymlink != 0 {
+				fsFiles[entry.Name()] = entry
+			}
 		}
 	}
 
@@ -236,6 +241,20 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		fsMtime := info.ModTime().Unix()
 		fsSize := info.Size()
 
+		changed := false
+		if exists {
+			if fsMtime > dbState.Mtime {
+				changed = true
+			} else if info.Mode()&os.ModeSymlink != 0 {
+				if target, rlErr := os.Readlink(filepath.Join(dirPath, name)); rlErr == nil && target != dbState.SymlinkTarget {
+					changed = true
+				}
+			} else if dbState.SymlinkTarget != "" {
+				// Replaced a symlink with a regular file (even within the same second)
+				changed = true
+			}
+		}
+
 		if !exists {
 			c.newFiles.Add(1)
 			c.newBytes.Add(fsSize)
@@ -245,7 +264,7 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 				BackupID: c.CurrentBackupID,
 				Deleted:  false,
 			}
-		} else if fsMtime > dbState.Mtime {
+		} else if changed {
 			c.changedFiles.Add(1)
 			c.changedBytes.Add(fsSize)
 			c.JobChan <- FileJob{

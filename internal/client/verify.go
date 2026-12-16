@@ -54,10 +54,11 @@ type VerifyOptions struct {
 }
 
 type expectedBackupFile struct {
-	RelPath   string
-	FullPath  string
-	Size      int64
-	PlainHash string
+	RelPath       string
+	FullPath      string
+	Size          int64
+	PlainHash     string
+	SymlinkTarget string
 }
 
 // VerifyBackupAgainstDir compares files recorded in backup.db (as of opts.BackupID,
@@ -164,6 +165,9 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 		if d.IsDir() {
 			return nil
 		}
+		if typ := d.Type(); !typ.IsRegular() && typ&os.ModeSymlink == 0 {
+			return nil // Skip FIFOs, sockets, and device nodes
+		}
 		if _, skip := excludedSet[path]; skip {
 			return nil
 		}
@@ -202,7 +206,7 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 		exp := expectedMap[relSlash]
 		localPath := filepath.Join(absLocalDir, filepath.FromSlash(relSlash))
 
-		info, err := os.Stat(localPath)
+		info, err := os.Lstat(localPath)
 		if err != nil {
 			if os.IsNotExist(err) {
 				report.MissingCount++
@@ -217,10 +221,61 @@ func VerifyBackupAgainstDir(ctx context.Context, database *sql.DB, opts VerifyOp
 				report.Diffs = append(report.Diffs, VerifyDiff{
 					RelPath:    relSlash,
 					Kind:       VerifyChanged,
-					Reason:     fmt.Sprintf("cannot stat: %v", err),
+					Reason:     fmt.Sprintf("cannot lstat: %v", err),
 					BackupSize: exp.Size,
 				})
 			}
+			continue
+		}
+
+		isSymlink := info.Mode()&os.ModeSymlink != 0
+		if exp.SymlinkTarget != "" {
+			if !isSymlink {
+				report.ChangedCount++
+				report.Diffs = append(report.Diffs, VerifyDiff{
+					RelPath:    relSlash,
+					Kind:       VerifyChanged,
+					Reason:     "expected symlink, found non-symlink",
+					BackupSize: exp.Size,
+					LocalSize:  info.Size(),
+				})
+				continue
+			}
+			actualTarget, rlErr := os.Readlink(localPath)
+			if rlErr != nil {
+				report.ChangedCount++
+				report.Diffs = append(report.Diffs, VerifyDiff{
+					RelPath:    relSlash,
+					Kind:       VerifyChanged,
+					Reason:     fmt.Sprintf("readlink error: %v", rlErr),
+					BackupSize: exp.Size,
+				})
+				continue
+			}
+			if actualTarget == exp.SymlinkTarget {
+				report.IdenticalCount++
+			} else {
+				report.ChangedCount++
+				report.Diffs = append(report.Diffs, VerifyDiff{
+					RelPath:    relSlash,
+					Kind:       VerifyChanged,
+					Reason:     fmt.Sprintf("symlink target mismatch (backup=%q, local=%q)", exp.SymlinkTarget, actualTarget),
+					BackupSize: exp.Size,
+					LocalSize:  int64(len(actualTarget)),
+				})
+			}
+			continue
+		}
+
+		if isSymlink {
+			report.ChangedCount++
+			report.Diffs = append(report.Diffs, VerifyDiff{
+				RelPath:    relSlash,
+				Kind:       VerifyChanged,
+				Reason:     "expected regular file, found symlink",
+				BackupSize: exp.Size,
+				LocalSize:  info.Size(),
+			})
 			continue
 		}
 
@@ -300,7 +355,7 @@ func queryBackupTreeFiles(ctx context.Context, database *sql.DB, backupRoot stri
 
 	if targetBackupID > 0 {
 		query = `
-			SELECT d.full_path, f.filename, v.size, v.hash_plain
+			SELECT d.full_path, f.filename, v.size, v.hash_plain, COALESCE(v.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
@@ -314,7 +369,7 @@ func queryBackupTreeFiles(ctx context.Context, database *sql.DB, backupRoot stri
 		args = append(args, targetBackupID)
 	} else {
 		query = `
-			SELECT d.full_path, f.filename, v.size, v.hash_plain
+			SELECT d.full_path, f.filename, v.size, v.hash_plain, COALESCE(v.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
@@ -343,7 +398,7 @@ func queryBackupTreeFiles(ctx context.Context, database *sql.DB, backupRoot stri
 	for rows.Next() {
 		var dPath, fName string
 		var ef expectedBackupFile
-		if err := rows.Scan(&dPath, &fName, &ef.Size, &ef.PlainHash); err != nil {
+		if err := rows.Scan(&dPath, &fName, &ef.Size, &ef.PlainHash, &ef.SymlinkTarget); err != nil {
 			return nil, err
 		}
 		ef.FullPath = filepath.Join(dPath, fName)

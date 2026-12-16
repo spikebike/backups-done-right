@@ -50,11 +50,12 @@ type FileArchive struct {
 	Deleted   bool
 	Mtime     int64
 	Size      int64
-	UID       uint32
-	GID       uint32
-	Mode      uint32
-	PlainHash string
-	Chunks    []ChunkArchive
+	UID           uint32
+	GID           uint32
+	Mode          uint32
+	PlainHash     string
+	SymlinkTarget string
+	Chunks        []ChunkArchive
 }
 
 type ChunkArchive struct {
@@ -496,6 +497,42 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 		fileGID = stat.Gid
 	}
 	fileMode = info.Mode().Perm()
+
+	// Handle symbolic links without following them (handles file symlinks,
+	// directory symlinks, relative links, and dangling links safely with 0 blobs).
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return fmt.Errorf("readlink error: %w", err)
+		}
+		targetSize := int64(len(target))
+		p.ArchiveChan <- FileArchive{
+			DirPath:       job.DirPath,
+			FileName:      job.FileName,
+			BackupID:      job.BackupID,
+			Deleted:       false,
+			Mtime:         info.ModTime().Unix(),
+			Size:          targetSize,
+			UID:           fileUID,
+			GID:           fileGID,
+			Mode:          uint32(fileMode),
+			PlainHash:     hex.EncodeToString(crypto.Hash([]byte(target))),
+			SymlinkTarget: target,
+		}
+		if p.Stats != nil {
+			p.Stats.AddFileRead(targetSize)
+		}
+		return nil
+	}
+
+	// Skip non-regular special files (FIFOs/named pipes, sockets, device nodes)
+	// so os.Open can never hang or error on them.
+	if !info.Mode().IsRegular() {
+		if p.Verbose {
+			log.Printf("Skipping non-regular file: %s (mode=%v)", fullPath, info.Mode())
+		}
+		return nil
+	}
 
 	// 2. Open file for streaming
 	inFile, err := os.Open(fullPath)

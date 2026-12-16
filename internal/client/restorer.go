@@ -79,6 +79,42 @@ func ResolveRestorePath(outputDir, relativePath, baseTargetPath string) (string,
 	return filepath.Join(outputDir, cleanedRel), nil
 }
 
+// ensureNoSymlinkParent verifies that no existing intermediate directory component
+// between outputDir and outPath is a symbolic link, preventing symlink-traversal
+// writes outside outputDir when restoring directories containing symlinks.
+func ensureNoSymlinkParent(outputDir, outPath string) error {
+	absRoot, err := filepath.Abs(filepath.Clean(outputDir))
+	if err != nil {
+		return err
+	}
+	absOut, err := filepath.Abs(filepath.Clean(outPath))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absRoot, filepath.Dir(absOut))
+	if err != nil || rel == "." {
+		return nil
+	}
+	cur := absRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break // Remaining parent dirs don't exist yet and will be created by MkdirAll
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to traverse symlinked parent directory %q", cur)
+		}
+	}
+	return nil
+}
+
 // NewRestorer creates a new Restorer.
 func NewRestorer(db *sql.DB, rpcClient RPCClient, key []byte, outputDir string, verbose bool) *Restorer {
 	return &Restorer{
@@ -158,16 +194,41 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		return fmt.Errorf("database error looking up file version: %w", err)
 	}
 
+	// 3. Prepare the output path (strictly confined inside r.OutputDir to prevent path traversal)
+	outPath, err := ResolveRestorePath(r.OutputDir, relativePath, baseTargetPath)
+	if err != nil {
+		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
+	}
+
+	// Handle symbolic links directly from backup.db metadata (0 blobs needed).
+	if meta.SymlinkTarget != "" {
+		if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
+			return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+			return fmt.Errorf("failed to create output directory: %w", err)
+		}
+		_ = os.Remove(outPath) // Replace any existing file or symlink cleanly
+		if err := os.Symlink(meta.SymlinkTarget, outPath); err != nil {
+			return fmt.Errorf("failed to create symlink %s -> %s: %w", outPath, meta.SymlinkTarget, err)
+		}
+		if fileUID != 0 || fileGID != 0 {
+			_ = os.Lchown(outPath, fileUID, fileGID)
+		}
+		if r.Verbose {
+			log.Printf("Restored symlink %s -> %s", relativePath, meta.SymlinkTarget)
+		}
+		return nil
+	}
+
+	if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
+		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
+	}
+
 	// 2. Get the list of encrypted chunk hashes for this file, in order
 	chunkHashes, err := GetFileChunkHashes(r.DB, ctx, versionID)
 	if err != nil {
 		return fmt.Errorf("database error looking up file chunks: %w", err)
-	}
-
-	// 3. Prepare the output file (strictly confined inside r.OutputDir to prevent path traversal)
-	outPath, err := ResolveRestorePath(r.OutputDir, relativePath, baseTargetPath)
-	if err != nil {
-		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 	}
 
 	if len(chunkHashes) == 0 && originalSize == 0 {

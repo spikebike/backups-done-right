@@ -9,15 +9,16 @@ import (
 // --- Crawler Queries ---
 
 type dirFileState struct {
-	Mtime int64
-	Size  int64
+	Mtime         int64
+	Size          int64
+	SymlinkTarget string
 }
 
-// getDirectoryFileStates fetches the latest modification time and size for each
+// getDirectoryFileStates fetches the latest modification time, size, and symlink target for each
 // active file in dirPath.
 func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime, v.size
+		SELECT f.filename, v.mtime, v.size, COALESCE(v.symlink_target, '')
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
@@ -34,7 +35,7 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 	for rows.Next() {
 		var name string
 		var st dirFileState
-		if err := rows.Scan(&name, &st.Mtime, &st.Size); err == nil {
+		if err := rows.Scan(&name, &st.Mtime, &st.Size, &st.SymlinkTarget); err == nil {
 			dbFiles[name] = st
 		}
 	}
@@ -126,17 +127,17 @@ func insertFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64,
 	return fileID, res.Err
 }
 
-// insertFileVersion syncronously inserts a file version and returns its ID.
-func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime int64, size int64, plainHash string, uid, gid uint32, mode uint32) (int64, error) {
+// insertFileVersion synchronously inserts a file version and returns its ID.
+func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime int64, size int64, plainHash string, uid, gid uint32, mode uint32, symlinkTarget string) (int64, error) {
 	resChan := make(chan db.DBResult)
 	var versionID int64
 	dbJobChan <- db.DBJob{
 		Query: `
-			INSERT INTO file_versions (file_id, backup_id, mtime, size, hash_plain, uid, gid, mode)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO file_versions (file_id, backup_id, mtime, size, hash_plain, uid, gid, mode, symlink_target)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING id
 		`,
-		Args:       []interface{}{fileID, backupID, mtime, size, plainHash, uid, gid, mode},
+		Args:       []interface{}{fileID, backupID, mtime, size, plainHash, uid, gid, mode, symlinkTarget},
 		ResultChan: resChan,
 		Scan: func(row *sql.Row) error {
 			return row.Scan(&versionID)
@@ -250,9 +251,10 @@ type FileVersionMeta struct {
 	VersionID    int64
 	OriginalSize int64
 	Mtime        int64
-	UID          int
-	GID          int
-	Mode         uint32
+	UID           int
+	GID           int
+	Mode          uint32
+	SymlinkTarget string
 }
 
 // GetFileVersionMeta fetches the requested version.
@@ -261,20 +263,20 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, mtime, uid, gid, mode 
+			SELECT id, size, mtime, uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? AND backup_id <= ?
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode)
+		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, mtime, uid, gid, mode 
+			SELECT id, size, mtime, uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? 
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode)
+		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	}
 	return meta, err
 }
@@ -342,8 +344,9 @@ type BackedUpFileEntry struct {
 	BackupID     int64
 	Size         int64
 	Mtime        int64
-	Deleted      bool
-	VersionCount int
+	Deleted       bool
+	VersionCount  int
+	SymlinkTarget string
 }
 
 // ListBackedUpFiles lists files present in the client SQLite manifest, filtered
@@ -355,7 +358,8 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 	if targetBackupID > 0 {
 		query = `
 			SELECT d.full_path, f.filename, v.backup_id, v.size, v.mtime, f.deleted,
-			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.backup_id <= ?) AS ver_cnt
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id AND vc.backup_id <= ?) AS ver_cnt,
+			       COALESCE(v.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
@@ -370,7 +374,8 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 	} else {
 		query = `
 			SELECT d.full_path, f.filename, v.backup_id, v.size, v.mtime, f.deleted,
-			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id) AS ver_cnt
+			       (SELECT COUNT(*) FROM file_versions vc WHERE vc.file_id = f.id) AS ver_cnt,
+			       COALESCE(v.symlink_target, '')
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
 			JOIN file_versions v ON v.id = (
@@ -405,7 +410,7 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 		var dPath, fName string
 		var e BackedUpFileEntry
 		var delInt int
-		if err := rows.Scan(&dPath, &fName, &e.BackupID, &e.Size, &e.Mtime, &delInt, &e.VersionCount); err != nil {
+		if err := rows.Scan(&dPath, &fName, &e.BackupID, &e.Size, &e.Mtime, &delInt, &e.VersionCount, &e.SymlinkTarget); err != nil {
 			return nil, err
 		}
 		e.Deleted = delInt != 0
