@@ -41,6 +41,20 @@
 | `spool_dir` | string | `spool` | **Legacy.** Previously used for temp encryption. No longer used. |
 | `upload_dir` | string | `upload` | **Legacy.** Previously used for upload staging. No longer used. |
 
+## retention
+Configures Grandfather-Father-Son (GFS) per-file version retention applied by `client prune` (and optionally at the end of `client backup` when `auto_prune: true`). A version is kept if **any** enabled rule selects it, and live (non-deleted) files always keep at least their latest version.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `keep_all` | bool | false | If `true`, never expire historical file versions (`client prune` only deletes orphaned server blobs) |
+| `keep_last` | int | 1 | Keep the newest `N` versions of each file |
+| `keep_daily` | int | 7 | Keep the newest version per calendar day for the last `N` days with changes |
+| `keep_weekly` | int | 4 | Keep the newest version per ISO week for the last `N` weeks with changes |
+| `keep_monthly` | int | 12 | Keep the newest version per calendar month for the last `N` months with changes |
+| `keep_yearly` | int | 3 | Keep the newest version per calendar year for the last `N` years with changes |
+| `keep_deleted_days` | int | 30 | Days to retain versions of deleted files before expiring them (`0` = keep forever) |
+| `auto_prune` | bool | false | If `true`, automatically apply retention and prune after every clean `client backup` |
+
 ## backup_directories
 A list of directories to back up by default if none are specified on the command line. Each entry supports an optional list of exclusion paths.
 
@@ -78,6 +92,13 @@ pipeline:
 
 storage:
   sqlite_path: "backup.db"
-  spool_dir: "spool"
-  upload_dir: "upload"
+
+retention:
+  keep_last: 1
+  keep_daily: 7
+  keep_weekly: 4
+  keep_monthly: 12
+  keep_yearly: 3
+  keep_deleted_days: 30
+  auto_prune: false
 ```

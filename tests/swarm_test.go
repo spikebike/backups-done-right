@@ -117,3 +117,36 @@ func TestSwarmMixedPieceSizes64_128_256MiB(t *testing.T) {
 	}
 	t.Log(logBuf.String())
 }
+
+func TestSwarmDemo5Peers3Plus1WithStatusWeb(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping multi-node demo swarm E2E test in -short mode")
+	}
+
+	cfg, err := swarmtest.LoadScenarioConfig(filepath.Join("..", "scenarios", "demo_5peers_3plus1.yaml"))
+	if err != nil {
+		t.Fatalf("LoadScenarioConfig: %v", err)
+	}
+	// Skip interactive human wait timers in automated test runs.
+	cfg.StatusWeb.StartDelaySeconds = 0
+	cfg.StatusWeb.EndDelaySeconds = 0
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	cluster, err := swarmtest.NewCluster(ctx, cfg, t.TempDir(), &logBuf)
+	if err != nil {
+		t.Fatalf("NewCluster: %v", err)
+	}
+	defer cluster.Close()
+
+	if err := cluster.RunScenario(ctx); err != nil {
+		t.Log(logBuf.String())
+		t.Fatalf("Demo 5-peer 3+1 RunScenario failed: %v", err)
+	}
+	if cluster.StatusWebURL == "" {
+		t.Fatalf("expected StatusWebURL to be populated during demo scenario")
+	}
+	t.Log(logBuf.String())
+}

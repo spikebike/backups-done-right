@@ -68,6 +68,14 @@ type ScenarioConfig struct {
 		EvictionSeconds        int    `yaml:"eviction_seconds"`         // Eviction window before RepairWorker marks pieces lost
 		RecoveryTimeoutSeconds int    `yaml:"recovery_timeout_seconds"` // Max wait for a surviving peer to connect and deliver the recovery shard
 	} `yaml:"disaster_recovery"`
+
+	StatusWeb struct {
+		Enabled           bool   `yaml:"enabled"`             // Start an embedded live status web dashboard on p1
+		ListenAddress     string `yaml:"listen_address"`      // Bind address (default "127.0.0.1:0" for an ephemeral free port)
+		RefreshSeconds    int    `yaml:"refresh_seconds"`     // Browser auto-refresh interval in seconds (default 2)
+		StartDelaySeconds int    `yaml:"start_delay_seconds"` // Wait N seconds after printing URL before launching uploads
+		EndDelaySeconds   int    `yaml:"end_delay_seconds"`   // Optional pause after completion so user can inspect final dashboard state
+	} `yaml:"status_web"`
 }
 
 // LoadScenarioConfig reads a YAML swarm scenario file and applies sensible defaults.
@@ -167,6 +175,14 @@ func (c *ScenarioConfig) ApplyDefaults() {
 		}
 		if c.DisasterRecovery.RecoveryTimeoutSeconds <= 0 {
 			c.DisasterRecovery.RecoveryTimeoutSeconds = 60
+		}
+	}
+	if c.StatusWeb.Enabled {
+		if c.StatusWeb.ListenAddress == "" {
+			c.StatusWeb.ListenAddress = "127.0.0.1:0"
+		}
+		if c.StatusWeb.RefreshSeconds <= 0 {
+			c.StatusWeb.RefreshSeconds = 2
 		}
 	}
 }

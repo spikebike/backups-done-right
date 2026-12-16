@@ -11,7 +11,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"p2p-backup/internal/config"
@@ -45,6 +47,7 @@ type Engine struct {
 	KeepLocalCopy              bool
 	KeepDeletedMinutes         int
 	KeepMetadataMinutes        int
+	PurgeClientDays            int
 	DisableClientDelete        bool
 	WasteThreshold             float64
 	GCIntervalMinutes          int
@@ -93,6 +96,8 @@ type Engine struct {
 	PeerRequireSubnetDiversity bool
 	PreferredTransport         string
 	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
+	PullPieceFunc              func(ctx context.Context, peerID int64, checksumHex string, out io.Writer) error // Optional test override for PullPiece
+	ChallengePieceFunc         func(ctx context.Context, peerID int64, pieceHash []byte, offset uint64) ([]byte, error) // Optional test override for ChallengePiece
 	// Peer Management
 	LocalPeerNode         rpc.PeerNode
 	ActivePeers           map[int64]rpc.PeerNode
@@ -114,9 +119,11 @@ type Engine struct {
 	outboundPeerMu         sync.Mutex
 	outboundPeerQueues     map[int64]*peerUploadQueue
 	outboundActiveWG       sync.WaitGroup
+	gcMu                   sync.Mutex // Prevents concurrent overlapping GC sweeps
 	pendingInboundStreams  sync.Map
 	StreamBufferPool      sync.Pool
 	DHT                   *dht.IpfsDHT // Shared DHT for peer lookups
+	PeersAdopted          atomic.Int64 // Total peers promoted to trusted via AdoptionWorker since startup
 }
 
 // EngineConfig holds all configuration parameters for the server Engine.
@@ -140,6 +147,7 @@ type EngineConfig struct {
 	ChallengesPerPiece         int
 	KeepDeletedMinutes         int
 	KeepMetadataMinutes        int
+	PurgeClientDays            int
 	DisableClientDelete        bool
 	WasteThreshold             float64
 	GCIntervalMinutes          int
@@ -181,6 +189,8 @@ type EngineConfig struct {
 	PeerRequireSubnetDiversity bool
 	PreferredTransport         string
 	PingPeerFunc               func(ctx context.Context, pid peer.ID) (time.Duration, error)
+	PullPieceFunc              func(ctx context.Context, peerID int64, checksumHex string, out io.Writer) error // Optional test override for PullPiece
+	ChallengePieceFunc         func(ctx context.Context, peerID int64, pieceHash []byte, offset uint64) ([]byte, error) // Optional test override for ChallengePiece
 }
 
 // NewEngine creates a new server Engine from the provided configuration.
@@ -207,10 +217,10 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.ChallengesPerPiece = 8
 	}
 	if cfg.WasteThreshold <= 0 {
-		cfg.WasteThreshold = 0.5
+		cfg.WasteThreshold = 0.25 // Repack sealed shards when >= 25% wasted (< 75% live)
 	}
 	if cfg.GCIntervalMinutes <= 0 {
-		cfg.GCIntervalMinutes = 720 // 12 hours
+		cfg.GCIntervalMinutes = 60 // 60 minutes default
 	}
 	if cfg.SelfBackupIntervalMinutes <= 0 {
 		cfg.SelfBackupIntervalMinutes = 60 // 1 hour
@@ -323,6 +333,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		KeepLocalCopy:              cfg.KeepLocalCopy,
 		KeepDeletedMinutes:         cfg.KeepDeletedMinutes,
 		KeepMetadataMinutes:        cfg.KeepMetadataMinutes,
+		PurgeClientDays:            cfg.PurgeClientDays,
 		DisableClientDelete:        cfg.DisableClientDelete,
 		WasteThreshold:             cfg.WasteThreshold,
 		GCIntervalMinutes:          cfg.GCIntervalMinutes,
@@ -368,6 +379,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		PeerRequireSubnetDiversity: cfg.PeerRequireSubnetDiversity,
 		PreferredTransport:         p2p.NormalizePreferredTransport(cfg.PreferredTransport),
 		PingPeerFunc:               cfg.PingPeerFunc,
+		PullPieceFunc:              cfg.PullPieceFunc,
+		ChallengePieceFunc:         cfg.ChallengePieceFunc,
 		pendingItems:               make(map[string]rpc.Metadata),
 		inFlightShardWrites:        make(map[int64]int),
 		pendingSealShards:          make(map[int64]bool),
@@ -921,9 +934,111 @@ func (e *Engine) Hash(data []byte) []byte {
 	return crypto.Hash(data)
 }
 
-// EnsureShardLocal ensures that all data piece files for a shard exist on the local disk.
-// If any are missing, it attempts to reconstruct them from the swarm.
+// EnsureShardLocal ensures that all data piece files for a shard exist on local
+// storage. If any are missing, it pulls a cryptographically random N pieces in
+// parallel across all N+K holders (preventing slow or parity peers from dodging
+// retrieval) with automatic standby failover and peer penalties.
 func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
+	return e.ensureShardLocal(ctx, shardID, false)
+}
+
+// EnsureShardLocalForGC reconstructs a missing shard for GC: it first issues a
+// 32-byte Proof-of-Storage challenge to ALL N+K shard members in parallel
+// (penalizing any failing/corrupt peer), then pulls a cryptographically random N
+// pieces from the healthy members with standby failover.
+func (e *Engine) EnsureShardLocalForGC(ctx context.Context, shardID int64) error {
+	return e.ensureShardLocal(ctx, shardID, true)
+}
+
+// challengeAllShardMembers issues one 32-byte Proof-of-Storage challenge in parallel
+// to every peer holding an uploaded piece of shardID, recording pass/fail/unavailable
+// results and returning the set of piece indices whose challenge failed.
+func (e *Engine) challengeAllShardMembers(ctx context.Context, shardID int64) map[int]bool {
+	failedPieces := make(map[int]bool)
+	if e.Host == nil && e.ChallengePieceFunc == nil {
+		return failedPieces
+	}
+
+	rows, err := e.DB.QueryContext(ctx, `
+		SELECT pc.id, pc.piece_index, pc.peer_id, pc.offset, pc.expected_data, pc.piece_hash
+		FROM piece_challenges pc
+		JOIN outbound_pieces op ON pc.shard_id = op.shard_id AND pc.piece_index = op.piece_index AND pc.peer_id = op.peer_id
+		WHERE pc.shard_id = ? AND op.status = 'uploaded'
+		GROUP BY pc.peer_id, pc.piece_index
+	`, shardID)
+	if err != nil {
+		return failedPieces
+	}
+	type shardChallenge struct {
+		challengeID  int64
+		pieceIndex   int
+		peerID       int64
+		offset       int
+		expectedData []byte
+		hashHex      string
+	}
+	var challenges []shardChallenge
+	for rows.Next() {
+		var c shardChallenge
+		if err := rows.Scan(&c.challengeID, &c.pieceIndex, &c.peerID, &c.offset, &c.expectedData, &c.hashHex); err == nil {
+			challenges = append(challenges, c)
+		}
+	}
+	rows.Close()
+
+	if len(challenges) == 0 {
+		return failedPieces
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, ch := range challenges {
+		wg.Add(1)
+		go func(c shardChallenge) {
+			defer wg.Done()
+			cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			hashBytes, _ := hex.DecodeString(c.hashHex)
+			start := time.Now()
+			var received []byte
+			var cErr error
+			if e.ChallengePieceFunc != nil {
+				received, cErr = e.ChallengePieceFunc(cCtx, c.peerID, hashBytes, uint64(c.offset))
+			} else {
+				client, dialErr := e.GetOrDialPeer(cCtx, c.peerID)
+				if dialErr != nil {
+					cErr = dialErr
+				} else {
+					received, cErr = client.ChallengePiece(cCtx, hashBytes, uint64(c.offset))
+					_ = client.Close()
+				}
+			}
+			rtt := time.Since(start)
+
+			status := "fail"
+			if cErr != nil {
+				status = "unavailable"
+			} else if bytes.Equal(received, c.expectedData) {
+				status = "pass"
+				e.RecordPeerRTT(ctx, c.peerID, rtt)
+			}
+
+			e.RecordChallengeResult(ctx, c.peerID, shardID, c.pieceIndex, status)
+			_, _ = e.DB.ExecContext(ctx, "DELETE FROM piece_challenges WHERE id = ?", c.challengeID)
+
+			if status != "pass" {
+				mu.Lock()
+				failedPieces[c.pieceIndex] = true
+				mu.Unlock()
+			}
+		}(ch)
+	}
+	wg.Wait()
+	return failedPieces
+}
+
+func (e *Engine) ensureShardLocal(ctx context.Context, shardID int64, challengeAllFirst bool) error {
 	isMirrored := e.IsShardMirrored(ctx, shardID)
 
 	var parentShardHash string
@@ -1029,10 +1144,17 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 
 	if piecesFound < e.DataShards {
 		if e.Verbose {
-			log.Printf("EnsureShardLocal: Shard %d missing pieces locally (have %d/%d). Attempting swarm reconstruction.", shardID, piecesFound, e.DataShards)
+			log.Printf("EnsureShardLocal: Shard %d missing pieces locally (have %d/%d). Attempting parallel swarm reconstruction.", shardID, piecesFound, e.DataShards)
 		}
 
-		// 2. Find which peers have which pieces
+		// When collecting a shard for GC, challenge ALL N+K shard members first so
+		// every holder proves possession (preventing slow/parity peers from cheating).
+		var challengeFailed map[int]bool
+		if challengeAllFirst {
+			challengeFailed = e.challengeAllShardMembers(ctx, shardID)
+		}
+
+		// 2. Find which peers hold pieces of this shard.
 		rows, err := e.DB.QueryContext(ctx, `
 			SELECT op.piece_index, op.peer_id, p.public_key
 			FROM outbound_pieces op
@@ -1044,56 +1166,145 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 		}
 		defer rows.Close()
 
-		type pieceInfo struct {
+		type pieceCandidate struct {
 			index      int
 			peerID     int64
 			peerPubKey string
+			pieceHash  string
 		}
-		var pieces []pieceInfo
+		var healthyCands []pieceCandidate
+		var demotedCands []pieceCandidate
 		for rows.Next() {
-			var p pieceInfo
+			var p pieceCandidate
 			if err := rows.Scan(&p.index, &p.peerID, &p.peerPubKey); err == nil {
-				pieces = append(pieces, p)
+				if p.index < 0 || p.index >= len(shardsData) || shardsData[p.index] != nil {
+					continue
+				}
+				p.pieceHash = e.GetPieceHash(ctx, shardID, p.index, p.peerID)
+				if p.pieceHash == "" {
+					continue
+				}
+				if challengeFailed[p.index] {
+					demotedCands = append(demotedCands, p)
+				} else {
+					healthyCands = append(healthyCands, p)
+				}
 			}
 		}
 		rows.Close()
 
-		for _, p := range pieces {
-			if piecesFound >= e.DataShards {
-				break
+		// Cryptographically shuffle healthy candidates so a random N out of all N+K
+		// shard holders are selected for full-piece download (preventing peers from
+		// dodging retrieval bandwidth via artificial latency or parity placement).
+		// Any peers that failed the pre-GC challenge are shuffled at the tail as last-resort standbys.
+		shuffleCandidates := func(s []pieceCandidate) {
+			for i := len(s) - 1; i > 0; i-- {
+				j := cryptoRandIntn(i + 1)
+				s[i], s[j] = s[j], s[i]
 			}
-			if p.index < 0 || p.index >= len(shardsData) || shardsData[p.index] != nil {
-				continue
-			}
+		}
+		shuffleCandidates(healthyCands)
+		shuffleCandidates(demotedCands)
+		candidates := append(healthyCands, demotedCands...)
 
-			pieceHash := e.GetPieceHash(ctx, shardID, p.index, p.peerID)
-			if pieceHash == "" {
-				continue
-			}
+		pullFn := e.PullPiece
+		if e.PullPieceFunc != nil {
+			pullFn = e.PullPieceFunc
+		}
 
-			buf := new(bytes.Buffer)
-			if err := e.PullPiece(ctx, p.peerID, pieceHash, buf); err != nil {
-				log.Printf("EnsureShardLocal: failed to download piece %d from peer %d: %v", p.index, p.peerID, err)
-				continue
-			}
-			data := buf.Bytes()
+		type pullOutcome struct {
+			cand    pieceCandidate
+			data    []byte
+			err     error
+			corrupt bool
+		}
 
-			// Verify wire (peer-encrypted) hash before decrypting
-			if hex.EncodeToString(e.Hash(data)) != pieceHash {
-				log.Printf("EnsureShardLocal: hash mismatch for piece %d from peer %d", p.index, p.peerID)
-				continue
-			}
+		needed := e.DataShards - piecesFound
+		pullCtx, cancelPulls := context.WithCancel(ctx)
+		defer cancelPulls()
 
-			// Unwrap per-peer XChaCha20 stream encryption before Reed-Solomon reconstruction
-			if e.peerEncryptionEnabled() {
-				if err := XORPeerPieceBytes(data, e.MasterKey, p.peerPubKey, parentShardHash, shardSeq, p.index); err != nil {
-					log.Printf("EnsureShardLocal: failed to decrypt piece %d from peer %d: %v", p.index, p.peerID, err)
+		resCh := make(chan pullOutcome, len(candidates))
+		nextIdx := 0
+		inFlight := 0
+
+		launchOne := func() bool {
+			for nextIdx < len(candidates) {
+				c := candidates[nextIdx]
+				nextIdx++
+				if shardsData[c.index] != nil {
 					continue
 				}
+				inFlight++
+				go func(cand pieceCandidate) {
+					pCtx, pCancel := context.WithTimeout(pullCtx, 60*time.Second)
+					defer pCancel()
+
+					buf := new(bytes.Buffer)
+					if err := pullFn(pCtx, cand.peerID, cand.pieceHash, buf); err != nil {
+						isCorrupt := strings.Contains(err.Error(), "checksum mismatch") || strings.Contains(err.Error(), "hash mismatch")
+						resCh <- pullOutcome{cand: cand, err: err, corrupt: isCorrupt}
+						return
+					}
+					data := buf.Bytes()
+
+					// Verify wire (peer-encrypted) BLAKE3 hash before decrypting.
+					if hex.EncodeToString(e.Hash(data)) != cand.pieceHash {
+						resCh <- pullOutcome{cand: cand, err: fmt.Errorf("hash mismatch for piece %d", cand.index), corrupt: true}
+						return
+					}
+
+					// Unwrap per-peer XChaCha20 stream encryption before Reed-Solomon reconstruction.
+					if e.peerEncryptionEnabled() {
+						if err := XORPeerPieceBytes(data, e.MasterKey, cand.peerPubKey, parentShardHash, shardSeq, cand.index); err != nil {
+							resCh <- pullOutcome{cand: cand, err: fmt.Errorf("decrypt piece %d: %w", cand.index, err)}
+							return
+						}
+					}
+
+					resCh <- pullOutcome{cand: cand, data: data}
+				}(c)
+				return true
+			}
+			return false
+		}
+
+		// Launch strictly `needed` pulls in parallel (0% wasted download bandwidth on healthy peers).
+		for i := 0; i < needed; i++ {
+			if !launchOne() {
+				break
+			}
+		}
+
+		for inFlight > 0 {
+			out := <-resCh
+			inFlight--
+
+			if out.err != nil {
+				// Penalize failing/corrupt peers so their reputation/trust tier degrades,
+				// unless this pull was cancelled simply because we already got N valid pieces.
+				if pullCtx.Err() == nil {
+					if out.corrupt {
+						log.Printf("EnsureShardLocal: CORRUPT piece %d from peer %d: %v (penalizing peer)", out.cand.index, out.cand.peerID, out.err)
+						e.RecordChallengeResult(ctx, out.cand.peerID, shardID, out.cand.index, "fail")
+					} else {
+						log.Printf("EnsureShardLocal: failed to download piece %d from peer %d: %v (recording unavailable)", out.cand.index, out.cand.peerID, out.err)
+						e.RecordChallengeResult(ctx, out.cand.peerID, shardID, out.cand.index, "unavailable")
+					}
+				}
+				if piecesFound < e.DataShards {
+					launchOne()
+				}
+				continue
 			}
 
-			shardsData[p.index] = data
-			piecesFound++
+			e.RecordChallengeResult(ctx, out.cand.peerID, shardID, out.cand.index, "ok")
+			if shardsData[out.cand.index] == nil {
+				shardsData[out.cand.index] = out.data
+				piecesFound++
+			}
+			if piecesFound >= e.DataShards {
+				cancelPulls()
+			}
 		}
 	}
 
@@ -1101,14 +1312,23 @@ func (e *Engine) EnsureShardLocal(ctx context.Context, shardID int64) error {
 		return fmt.Errorf("failed to download enough pieces for reconstruction (have %d, need %d)", piecesFound, e.DataShards)
 	}
 
-	// Reconstruct missing pieces
-	rs, err := reedsolomon.New(e.DataShards, e.ParityShards)
-	if err != nil {
-		return err
+	// Skip RS reconstruction math completely when all N data pieces (0..DataShards-1)
+	// were retrieved directly!
+	allDataPresent := true
+	for i := 0; i < e.DataShards; i++ {
+		if shardsData[i] == nil {
+			allDataPresent = false
+			break
+		}
 	}
-
-	if err := rs.Reconstruct(shardsData); err != nil {
-		return fmt.Errorf("RS reconstruction failed: %w", err)
+	if !allDataPresent {
+		rs, err := reedsolomon.New(e.DataShards, e.ParityShards)
+		if err != nil {
+			return err
+		}
+		if err := rs.Reconstruct(shardsData); err != nil {
+			return fmt.Errorf("RS reconstruction failed: %w", err)
+		}
 	}
 
 	// Save reconstructed data pieces back to store
@@ -1381,10 +1601,186 @@ func (e *Engine) IngestItemsStreamed(ctx context.Context, clientPubKey string, h
 	writesReleased = true
 
 	if clientPubKey != "" && clientPubKey != "insecure-local-client" {
-		e.DB.ExecContext(ctx, "UPDATE clients SET current_storage_size = current_storage_size + ? WHERE public_key = ?", size, clientPubKey)
+		e.DB.ExecContext(ctx, "UPDATE clients SET current_storage_size = current_storage_size + ?, last_seen = CURRENT_TIMESTAMP WHERE public_key = ?", size, clientPubKey)
 	}
 
 	delete(e.pendingItems, hash)
+	return nil
+}
+
+// RepackBlob moves an existing live blob from oldShardID into the server's active
+// open shard (sealing, RS-encoding, and dispatching to OutboundWorker automatically
+// whenever the new shard fills). It verifies BLAKE3(data) == hash before writing,
+// preserves original blobs/blob_owners metadata untouched, and atomically swaps
+// blob_locations in SQLite so a crash mid-repack never loses live data.
+func (e *Engine) RepackBlob(ctx context.Context, oldShardID int64, hash string, data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("repack blob %s: empty payload", hash)
+	}
+	if actual := hex.EncodeToString(e.Hash(data)); actual != hash {
+		return fmt.Errorf("repack blob %s: BLAKE3 integrity mismatch (got %s)", hash, actual)
+	}
+
+	// 1. PHASE 1: Space reservation in the active open shard (LOCKED)
+	e.mu.Lock()
+
+	// Ensure the blob is still located in oldShardID (could have been moved/deleted concurrently).
+	var stillThere int
+	if err := e.DB.QueryRowContext(ctx, "SELECT 1 FROM blob_locations WHERE shard_id = ? AND blob_hash = ? LIMIT 1", oldShardID, hash).Scan(&stillThere); err != nil {
+		e.mu.Unlock()
+		return nil
+	}
+
+	now := time.Now().UTC()
+	if err := e.hydrateActiveShardLocked(ctx, now); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	if e.activeShardID == 0 || e.activeShardID == oldShardID {
+		res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", now.Unix())
+		if err != nil {
+			e.mu.Unlock()
+			return err
+		}
+		e.activeShardID, _ = res.LastInsertId()
+		e.activeShardSize = 0
+	}
+
+	remaining := int64(len(data))
+	var reservations []ShardReservation
+	var sealedShards []int64
+	touchedShards := make(map[int64]struct{})
+	targetPieceSize := e.ShardSize / int64(e.DataShards)
+	if targetPieceSize == 0 {
+		targetPieceSize = 1
+	}
+
+	for remaining > 0 {
+		if e.activeShardSize >= e.ShardSize {
+			totalPieces := e.DataShards + e.ParityShards
+			_, _ = e.DB.ExecContext(ctx, "UPDATE shards SET size = ?, status = 'sealed', total_pieces = ? WHERE id = ?", e.activeShardSize, totalPieces, e.activeShardID)
+			sealedShards = append(sealedShards, e.activeShardID)
+
+			res, err := e.DB.ExecContext(ctx, "INSERT INTO shards (status, size, sequence) VALUES ('open', 0, ?)", time.Now().Unix())
+			if err != nil {
+				e.mu.Unlock()
+				return err
+			}
+			e.activeShardID, _ = res.LastInsertId()
+			e.activeShardSize = 0
+			e.activeShardOpenedAt = time.Time{}
+			e.activeShardLastWriteAt = time.Time{}
+		}
+
+		if e.activeShardSize == 0 {
+			e.activeShardOpenedAt = now
+		}
+		e.activeShardLastWriteAt = now
+
+		spaceInShard := e.ShardSize - e.activeShardSize
+		pieceIndex := int(e.activeShardSize / targetPieceSize)
+		localOffset := e.activeShardSize % targetPieceSize
+		spaceInPiece := targetPieceSize - localOffset
+
+		toWrite := remaining
+		if toWrite > spaceInShard {
+			toWrite = spaceInShard
+		}
+		if toWrite > spaceInPiece {
+			toWrite = spaceInPiece
+		}
+
+		reservations = append(reservations, ShardReservation{
+			ShardID:    e.activeShardID,
+			PieceIndex: pieceIndex,
+			Offset:     localOffset,
+			Length:     toWrite,
+		})
+		touchedShards[e.activeShardID] = struct{}{}
+
+		e.activeShardSize += toWrite
+		remaining -= toWrite
+	}
+
+	if e.inFlightShardWrites == nil {
+		e.inFlightShardWrites = make(map[int64]int)
+	}
+	if e.pendingSealShards == nil {
+		e.pendingSealShards = make(map[int64]bool)
+	}
+	for sid := range touchedShards {
+		e.inFlightShardWrites[sid]++
+	}
+	for _, sid := range sealedShards {
+		if e.inFlightShardWrites[sid] > 0 {
+			e.pendingSealShards[sid] = true
+		} else {
+			e.wg.Add(1)
+			go e.sealShard(sid)
+		}
+	}
+
+	_, _ = e.DB.ExecContext(ctx, "UPDATE shards SET size = ? WHERE id = ?", e.activeShardSize, e.activeShardID)
+	e.mu.Unlock()
+
+	writesReleased := false
+	defer func() {
+		if !writesReleased {
+			e.finishInFlightShardWrites(touchedShards)
+		}
+	}()
+
+	// 2. PHASE 2: Write verified blob segments to SpoolDir (UNLOCKED)
+	if err := os.MkdirAll(e.SpoolDir, 0755); err != nil {
+		return err
+	}
+	var pos int64
+	for _, res := range reservations {
+		shardPath := filepath.Join(e.SpoolDir, fmt.Sprintf("shard_%d_piece_%d", res.ShardID, res.PieceIndex))
+		f, err := os.OpenFile(shardPath, os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		nw, werr := f.WriteAt(data[pos:pos+res.Length], res.Offset)
+		cerr := f.Close()
+		if werr != nil {
+			return fmt.Errorf("repack write failed at offset %d: %w", res.Offset, werr)
+		}
+		if int64(nw) != res.Length {
+			return fmt.Errorf("repack short write: wrote %d, expected %d", nw, res.Length)
+		}
+		if cerr != nil {
+			return cerr
+		}
+		pos += res.Length
+	}
+
+	// 3. PHASE 3: Atomically swap blob_locations from oldShardID -> new shard(s)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tx, err := e.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM blob_locations WHERE shard_id = ? AND blob_hash = ?", oldShardID, hash); err != nil {
+		return err
+	}
+	for i, res := range reservations {
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO blob_locations (blob_hash, shard_id, piece_index, offset, length, sequence) VALUES (?, ?, ?, ?, ?, ?)",
+			hash, res.ShardID, res.PieceIndex, res.Offset, res.Length, i); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	e.finishInFlightShardWritesLocked(touchedShards)
+	writesReleased = true
 	return nil
 }
 
@@ -1791,6 +2187,114 @@ func (e *Engine) UndeleteClientBlobs(ctx context.Context, callerPubKey string, c
 		`, h, h); err != nil {
 			return 0, err
 		}
+	}
+
+	if len(hashes) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE clients
+			SET current_storage_size = COALESCE((
+				SELECT SUM(b.size)
+				FROM blob_owners o
+				JOIN blobs b ON b.hash = o.blob_hash
+				WHERE o.client_id = ? AND o.deleted_at IS NULL
+			), 0)
+			WHERE id = ?
+		`, clientID, clientID); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(hashes)), nil
+}
+
+// PurgeClientBlobs soft-deletes all active blob ownerships for clientID (including
+// special metadata bundles), decrements blobs.ref_count (preserving any shared
+// deduplicated chunks still owned by other clients), and marks the client blocked.
+// Blobs remain recoverable via UndeleteClientBlobs during the KeepDeletedMinutes
+// / KeepMetadataMinutes grace window before GCWorker reclaims their shards.
+// Admin authorization is strictly required.
+func (e *Engine) PurgeClientBlobs(ctx context.Context, callerPubKey string, clientID uint64) (int64, error) {
+	if err := e.RequireAdmin(callerPubKey); err != nil {
+		return 0, err
+	}
+	if clientID == 0 {
+		return 0, fmt.Errorf("invalid client ID")
+	}
+	return e.purgeClientByID(ctx, clientID)
+}
+
+func (e *Engine) purgeClientByID(ctx context.Context, clientID uint64) (int64, error) {
+	var exists int
+	if err := e.DB.QueryRowContext(ctx, "SELECT 1 FROM clients WHERE id = ?", clientID).Scan(&exists); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, fmt.Errorf("client ID %d not found", clientID)
+		}
+		return 0, err
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tx, err := e.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT blob_hash
+		FROM blob_owners
+		WHERE client_id = ? AND deleted_at IS NULL
+	`, clientID)
+	if err != nil {
+		return 0, err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err == nil {
+			hashes = append(hashes, h)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE blob_owners SET deleted_at = CURRENT_TIMESTAMP WHERE client_id = ? AND deleted_at IS NULL",
+		clientID,
+	); err != nil {
+		return 0, err
+	}
+
+	for _, h := range hashes {
+		var remaining int
+		if err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM blob_owners WHERE blob_hash = ? AND deleted_at IS NULL",
+			h,
+		).Scan(&remaining); err != nil {
+			return 0, err
+		}
+		if remaining > 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE blobs SET ref_count = ? WHERE hash = ?", remaining, h); err != nil {
+				return 0, err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, "UPDATE blobs SET ref_count = 0, deleted_at = CURRENT_TIMESTAMP WHERE hash = ?", h); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		"UPDATE clients SET status = 'blocked', current_storage_size = 0 WHERE id = ?",
+		clientID,
+	); err != nil {
+		return 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2365,14 +2869,15 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 		log.Printf("GetStatus: failed to count shards: %v", err)
 	}
 
-	// 2. Replication stats (checking outbound_pieces per sealed shard)
-	// For mirrored shards: we want at least 2 copies.
-	// For standard shards: we want DataShards + ParityShards unique pieces.
+	// 2. Replication stats & off-site storage still needed for unreplicated/partial shards
+	// For mirrored shards: we want at least 2 copies of size s.size.
+	// For standard shards: we want DataShards + ParityShards unique pieces of size PieceSize().
 	query := `
 		SELECT 
 			COUNT(CASE WHEN is_full = 1 THEN 1 END) as fully_replicated,
 			COUNT(CASE WHEN is_full = 0 AND piece_count > 0 THEN 1 END) as partially_replicated,
-			COUNT(CASE WHEN is_full = 0 AND piece_count = 0 THEN 1 END) as unreplicated
+			COUNT(CASE WHEN is_full = 0 AND piece_count = 0 THEN 1 END) as unreplicated,
+			COALESCE(SUM(storage_needed_bytes), 0) as storage_needed_bytes
 		FROM (
 			SELECT 
 				s.id, 
@@ -2382,7 +2887,11 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 					WHEN s.mirrored = 1 AND COUNT(DISTINCT op.peer_id) >= 2 THEN 1
 					WHEN s.mirrored = 0 AND COUNT(DISTINCT op.piece_index) >= ? THEN 1
 					ELSE 0 
-				END as is_full
+				END as is_full,
+				CASE
+					WHEN s.mirrored = 1 THEN MAX(0, 2 - COUNT(DISTINCT op.peer_id)) * s.size
+					ELSE MAX(0, ? - COUNT(DISTINCT op.piece_index)) * ?
+				END as storage_needed_bytes
 			FROM shards s
 			LEFT JOIN outbound_pieces op ON s.id = op.shard_id AND op.status = 'uploaded'
 			WHERE s.status = 'sealed'
@@ -2390,13 +2899,18 @@ func (e *Engine) GetStatus(ctx context.Context) (rpc.StatusInfo, error) {
 		)
 	`
 	requiredPieces := e.DataShards + e.ParityShards
-	err = e.DB.QueryRowContext(ctx, query, requiredPieces).Scan(
+	pieceSize := e.PieceSize()
+	var storageNeeded int64
+	err = e.DB.QueryRowContext(ctx, query, requiredPieces, requiredPieces, pieceSize).Scan(
 		&status.FullyReplicatedShards,
 		&status.PartiallyReplicatedShards,
 		&status.UnreplicatedShards,
+		&storageNeeded,
 	)
 	if err != nil && err != sql.ErrNoRows {
 		log.Printf("GetStatus: failed to count replication: %v", err)
+	} else if !e.StandaloneMode && storageNeeded > 0 {
+		status.StorageNeededBytes = uint64(storageNeeded)
 	}
 
 	// 3. Hosted Peer Shards (shards other people have sent us)

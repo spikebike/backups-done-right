@@ -528,6 +528,7 @@ func (c *CapnpRPCClient) GetStatus(ctx context.Context) (rpc.StatusInfo, error) 
 		AdoptingPeers:             status.AdoptingPeers(),
 		RejectedPeers:             status.RejectedPeers(),
 		RequiredPeers:             status.RequiredPeers(),
+		StorageNeededBytes:        status.StorageNeededBytes(),
 	}, nil
 }
 
@@ -721,6 +722,33 @@ func (c *CapnpRPCClient) UndeleteClient(ctx context.Context, id uint64, sinceSec
 	msg, _ := res.Error()
 	if !res.Success() {
 		return 0, fmt.Errorf("server rejected undelete: %s", msg)
+	}
+	count, _ := strconv.ParseInt(strings.TrimSpace(msg), 10, 64)
+	return count, nil
+}
+
+// PurgeClient blocks client id and soft-deletes all of its owned blobs
+// (including special metadata bundles), preserving deduplicated blobs still
+// owned by other clients. Blobs remain recoverable via UndeleteClient during
+// keep_deleted_minutes before GC reclaims their shards. Requires server admin
+// privileges.
+func (c *CapnpRPCClient) PurgeClient(ctx context.Context, id uint64) (int64, error) {
+	req, release := c.clientStub.UpdateClient(ctx, func(p rpc.BackupServer_updateClient_Params) error {
+		p.SetId(id)
+		p.SetStatus("purge")
+		p.SetMaxStorageSize(0)
+		return nil
+	})
+	defer release()
+
+	res, err := req.Struct()
+	if err != nil {
+		return 0, fmt.Errorf("failed to read PurgeClient results: %w", err)
+	}
+
+	msg, _ := res.Error()
+	if !res.Success() {
+		return 0, fmt.Errorf("server rejected purge: %s", msg)
 	}
 	count, _ := strconv.ParseInt(strings.TrimSpace(msg), 10, 64)
 	return count, nil

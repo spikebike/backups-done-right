@@ -97,4 +97,15 @@ type StatusInfo struct {
 	AdoptingPeers             uint32
 	RejectedPeers             uint32
 	RequiredPeers             uint32
+	StorageNeededBytes        uint64
+}
+
+// PeersNeeded returns how many additional trusted peers are needed to reach
+// RequiredPeers (DataShards + ParityShards) for full replication, or 0 if
+// already met (or in standalone mode where RequiredPeers == 0).
+func (s StatusInfo) PeersNeeded() uint32 {
+	if s.RequiredPeers > s.TrustedPeers {
+		return s.RequiredPeers - s.TrustedPeers
+	}
+	return 0
 }

@@ -53,6 +53,32 @@ func (v *verbosity) IsBoolFlag() bool {
 	return true
 }
 
+// verbosityDouble implements flag.Value for -vv, setting verbosity to at least 2.
+type verbosityDouble struct {
+	v *verbosity
+}
+
+func (d verbosityDouble) String() string {
+	if d.v == nil {
+		return "false"
+	}
+	return fmt.Sprintf("%t", *d.v >= 2)
+}
+
+func (d verbosityDouble) Set(s string) error {
+	if s == "false" || s == "0" {
+		return nil
+	}
+	if *d.v < 2 {
+		*d.v = 2
+	}
+	return nil
+}
+
+func (d verbosityDouble) IsBoolFlag() bool {
+	return true
+}
+
 func main() {
 	// Parse command-line flags
 	configPath := flag.String("config", "client.yaml", "Path to the client configuration file")
@@ -64,7 +90,8 @@ func main() {
 	serverKeyFlag := flag.String("server-key", "", "Override expected server ECDSA P-384 public key hex")
 	serverPQKeyFlag := flag.String("server-pq-key", "", "Override expected server ML-DSA-87 fingerprint hex")
 	var v verbosity
-	flag.Var(&v, "v", "Enable verbose logging (use -v -v for extra verbosity)")
+	flag.Var(&v, "v", "Verbose output: print once-a-minute progress totals during backup (use -vv or -v -v for per-file logging)")
+	flag.Var(verbosityDouble{&v}, "vv", "Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)")
 	dbPath := flag.String("db", "backup.db", "Path to the local SQLite database")
 	flag.Usage = printTopUsage
 	flag.Parse()
@@ -153,6 +180,7 @@ func main() {
 	isAddClientCmd := (command == "addclient")
 	isUpdateClientCmd := (command == "updateclient")
 	isUndeleteCmd := (command == "undelete")
+	isPurgeClientCmd := (command == "purgeclient")
 	isListClientsCmd := (command == "listclients")
 	isKeygenCmd := (command == "keygen")
 	isGenSharedKeyCmd := (command == "gen-shared-key")
@@ -220,8 +248,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -233,7 +261,11 @@ func main() {
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
 		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
+		backupFS.Var(&v, "v", "Print once-a-minute progress totals (use -vv or -v -v for per-file logging)")
+		backupFS.Var(verbosityDouble{&v}, "vv", "Extra verbose per-file and per-batch logging (same as -v -v)")
 		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
+		verbose = v > 0
+		extraVerbose = v > 1
 		isBackupDryRun = *dryRunFlag
 		isBackupSeal = *sealFlag
 
@@ -798,6 +830,29 @@ func main() {
 		return
 	}
 
+	if isPurgeClientCmd {
+		purgeCmd := flag.NewFlagSet("purgeclient", flag.ExitOnError)
+		parsedArgs, _ := parseSubcommandFlags(purgeCmd, args[1:])
+		if len(parsedArgs) < 1 {
+			log.Fatalf("Usage: client purgeclient <client_id>")
+		}
+
+		clientID, err := strconv.ParseUint(parsedArgs[0], 10, 64)
+		if err != nil {
+			log.Fatalf("Invalid client ID: %v", err)
+		}
+
+		ctx := context.Background()
+		purged, err := rpcClient.PurgeClient(ctx, clientID)
+		if err != nil {
+			log.Fatalf("Purge failed: %v", err)
+		}
+		log.Printf("Purged %d blob(s) for client %d (client status set to 'blocked'). Shared dedup blobs owned by other clients were preserved; use 'client undelete %d' before keep_deleted_minutes expires to recover.", purged, clientID, clientID)
+
+		database.Close()
+		return
+	}
+
 	if isAddClientCmd {
 		addCmd := flag.NewFlagSet("addclient", flag.ExitOnError)
 		maxGB := addCmd.Uint64("max", 0, "Set maximum storage quota in GB (0 = unlimited)")
@@ -847,13 +902,23 @@ func main() {
 			if len(notes) > 0 {
 				peerExtra = " (" + strings.Join(notes, ", ") + ")"
 			}
-			fmt.Printf("Peers:                         %d trusted / %d needed for full replication%s\n",
+			fmt.Printf("Peers:                         %d trusted / %d required for full replication%s\n",
 				status.TrustedPeers, status.RequiredPeers, peerExtra)
+			fmt.Printf("Peers Needed:                  %d\n", status.PeersNeeded())
 		} else {
 			fmt.Printf("Peers:                         standalone mode (P2P disabled)\n")
 		}
 		fmt.Printf("Sealed Shards:                 %d total (%d fully replicated, %d partially replicated, %d awaiting peers)\n",
 			status.TotalShards, status.FullyReplicatedShards, status.PartiallyReplicatedShards, status.UnreplicatedShards)
+		if status.RequiredPeers > 0 {
+			needingShards := status.PartiallyReplicatedShards + status.UnreplicatedShards
+			if status.StorageNeededBytes > 0 {
+				fmt.Printf("Storage Needed:                %s (for %d unreplicated/partial shard(s))\n",
+					formatHumanBytes(status.StorageNeededBytes), needingShards)
+			} else {
+				fmt.Printf("Storage Needed:                0 B (all sealed shards replicated)\n")
+			}
+		}
 		fmt.Printf("Partial Open Shard:            %s\n", formatPartialShardStatus(status))
 		fmt.Printf("Hosted Peer Shards:            %d\n", status.HostedPeerShards)
 		fmt.Println("=========================================")
@@ -900,8 +965,7 @@ func main() {
 
 	if isPruneCmd {
 		ctx := context.Background()
-		runPrune(ctx, database, rpcClient)
-		database.Close()
+		runPrune(ctx, args[1:], cfg, database, rpcClient, actualDBPath, *configPath, masterKey, verbose)
 		return
 	}
 
@@ -980,7 +1044,14 @@ func main() {
 		if scanThreads <= 0 {
 			scanThreads = 4
 		}
-		crawler := client.NewCrawler(database, dbJobChan, backupPaths, jobChan, scanThreads, verbose)
+		// Snapshot prior directory/file counts from backup.db before this backup modifies them,
+		// so incremental runs can display progress percentages based on the previous backup.
+		var prevCounts client.PreviousBackupCounts
+		if verbose {
+			prevCounts = client.QueryPreviousBackupCounts(database, backupPaths)
+		}
+
+		crawler := client.NewCrawler(database, dbJobChan, backupPaths, jobChan, scanThreads, extraVerbose)
 		crawler.ExcludeSQLiteDB(actualDBPath)
 		for _, s := range backupSources {
 			if len(s.Excludes) > 0 {
@@ -1011,14 +1082,19 @@ func main() {
 			uploaderThreads = 2
 		}
 
-		uploader := client.NewUploader(dbJobChan, uploadChan, rpcClient, uploaderThreads, batchSize, *fakeUpload, verbose, backupID, stats)
-		stateManager := client.NewStateManager(database, dbJobChan, archiveChan, verbose)
+		uploader := client.NewUploader(dbJobChan, uploadChan, rpcClient, uploaderThreads, batchSize, *fakeUpload, extraVerbose, backupID, stats)
+		stateManager := client.NewStateManager(database, dbJobChan, archiveChan, extraVerbose)
 
-		cryptoPool := client.NewCryptoPool(dataKey, cryptoThreads, uploadChan, archiveChan, verbose, enableCompression, stats, batchSize, uploaderThreads)
+		cryptoPool := client.NewCryptoPool(dataKey, cryptoThreads, uploadChan, archiveChan, extraVerbose, enableCompression, stats, batchSize, uploaderThreads)
 		cryptoPool.SetBlockSize(blockSize)
 
-		if verbose {
+		if extraVerbose {
 			log.Println("Pipeline components initialized. Starting threads...")
+		}
+
+		var stopProgress func()
+		if verbose {
+			stopProgress = client.StartBackupProgressReporter(context.Background(), time.Minute, crawler, prevCounts, jobChan, stats, log.Printf)
 		}
 
 		go stateManager.Start()
@@ -1036,7 +1112,7 @@ func main() {
 		// Wait for CryptoPool to finish processing all jobs
 		cryptoPool.Wait()
 
-		if verbose {
+		if extraVerbose {
 			log.Println("Crypto workers finished. Closing upload channel...")
 		}
 
@@ -1048,6 +1124,10 @@ func main() {
 		uploader.Wait()
 
 		stateManager.Wait()
+
+		if stopProgress != nil {
+			stopProgress()
+		}
 
 		// Record final backup status and end_time, then drain DBWriter before
 		// checkpointing and closing SQLite so no buffered writes are lost.
@@ -1074,6 +1154,17 @@ func main() {
 			log.Println("Backup process completed successfully.")
 		} else {
 			fmt.Println("Backup completed.")
+		}
+
+		// Optional automatic retention prune after a clean backup (before uploading backup.db)
+		if cfg.Retention.AutoPrune && !*fakeUpload && uploader.FailedBatches() == 0 {
+			policy := client.RetentionPolicyFromConfig(cfg)
+			if pruneRes, pErr := client.ExecutePrune(context.Background(), database, rpcClient, policy, client.PruneOptions{}); pErr != nil {
+				log.Printf("Warning: Auto-prune failed: %v", pErr)
+			} else if pruneRes.ExpiredVersions > 0 || pruneRes.DeletedServerBlobs > 0 {
+				fmt.Printf("Auto-prune: expired %d version(s) (%d deleted file(s)), marked %d server blob(s) deleted (%d versions kept).\n",
+					pruneRes.ExpiredVersions, pruneRes.ExpiredDeletedFiles, pruneRes.DeletedServerBlobs, pruneRes.KeptVersions)
+			}
 		}
 
 		// Checkpoint WAL and close the database so backup.db is self-contained for metadata upload
@@ -1567,57 +1658,98 @@ func uploadMetadata(ctx context.Context, filePaths []string, key []byte, rpcClie
 	return nil
 }
 
-func runPrune(ctx context.Context, database *sql.DB, rpcClient client.RPCClient) {
-	log.Println("Starting garbage collection (prune)...")
+func runPrune(ctx context.Context, subArgs []string, cfg *config.ClientConfig, database *sql.DB, rpcClient client.RPCClient, dbPath string, cfgPath string, masterKey []byte, verbose bool) {
+	fs := flag.NewFlagSet("prune", flag.ExitOnError)
+	dryRunFlag := fs.Bool("dry-run", false, "Preview versions and server blobs that would be pruned without modifying backup.db or deleting on server")
+	keepAllFlag := fs.Bool("keep-all", false, "Keep all historical file versions (only prune orphaned server blobs)")
+	keepLastFlag := fs.Int("keep-last", -1, "Keep the newest N versions of each file")
+	keepDailyFlag := fs.Int("keep-daily", -1, "Keep 1 version/day for the last N days with changes")
+	keepWeeklyFlag := fs.Int("keep-weekly", -1, "Keep 1 version/week for the last N ISO weeks with changes")
+	keepMonthlyFlag := fs.Int("keep-monthly", -1, "Keep 1 version/month for the last N months with changes")
+	keepYearlyFlag := fs.Int("keep-yearly", -1, "Keep 1 version/year for the last N years with changes")
+	keepDeletedDaysFlag := fs.Int("keep-deleted-days", -1, "Days to retain deleted files before expiring them (0 = keep forever)")
+	_, _ = parseSubcommandFlags(fs, subArgs)
 
-	// 1. Ask server for all hashes it holds for us
-	log.Println("Fetching blob list from server...")
-	serverHashes, err := rpcClient.ListAllItems(ctx)
-	if err != nil {
-		log.Fatalf("Failed to fetch server blobs: %v", err)
-	}
-
-	// 2. Query our local database for active hashes across all versions
-	log.Println("Querying local database for active chunks...")
-	rows, err := database.QueryContext(ctx, `
-		SELECT DISTINCT hash_encrypted FROM file_blobs
-	`)
-	if err != nil {
-		log.Fatalf("Failed to query active local blobs: %v", err)
-	}
-
-	activeHashes := make(map[string]bool)
-	for rows.Next() {
-		var hash string
-		if err := rows.Scan(&hash); err != nil {
-			log.Fatalf("Failed to scan hash: %v", err)
+	policy := client.RetentionPolicyFromConfig(cfg)
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "keep-all":
+			policy.KeepAll = *keepAllFlag
+		case "keep-last":
+			if *keepLastFlag >= 0 {
+				policy.KeepLast = *keepLastFlag
+			}
+		case "keep-daily":
+			if *keepDailyFlag >= 0 {
+				policy.KeepDaily = *keepDailyFlag
+			}
+		case "keep-weekly":
+			if *keepWeeklyFlag >= 0 {
+				policy.KeepWeekly = *keepWeeklyFlag
+			}
+		case "keep-monthly":
+			if *keepMonthlyFlag >= 0 {
+				policy.KeepMonthly = *keepMonthlyFlag
+			}
+		case "keep-yearly":
+			if *keepYearlyFlag >= 0 {
+				policy.KeepYearly = *keepYearlyFlag
+			}
+		case "keep-deleted-days":
+			if *keepDeletedDaysFlag >= 0 {
+				policy.KeepDeletedDays = *keepDeletedDaysFlag
+			}
 		}
-		activeHashes[hash] = true
-	}
-	rows.Close()
+	})
 
-	// 3. Find orphans
-	var orphanHashes []string
-	for _, serverHash := range serverHashes {
-		if !activeHashes[serverHash] {
-			orphanHashes = append(orphanHashes, serverHash)
-		}
+	if policy.KeepAll {
+		fmt.Println("Retention policy: keep-all (orphan server blobs only)")
+	} else {
+		fmt.Printf("Retention policy: keep_last=%d keep_daily=%d keep_weekly=%d keep_monthly=%d keep_yearly=%d keep_deleted_days=%d\n",
+			policy.KeepLast, policy.KeepDaily, policy.KeepWeekly, policy.KeepMonthly, policy.KeepYearly, policy.KeepDeletedDays)
 	}
 
-	if len(orphanHashes) == 0 {
-		log.Println("Server is perfectly synchronized. No orphaned blobs to prune.")
+	res, err := client.ExecutePrune(ctx, database, rpcClient, policy, client.PruneOptions{
+		DryRun: *dryRunFlag,
+	})
+	if err != nil {
+		database.Close()
+		log.Fatalf("Prune failed: %v", err)
+	}
+
+	if res.DryRun {
+		fmt.Printf("[DRY-RUN] Evaluated %d file(s): would keep %d version(s), expire %d version(s) (%d deleted file(s)), and mark %d of %d server blob(s) deleted.\n",
+			res.TotalFilesEvaluated, res.KeptVersions, res.ExpiredVersions, res.ExpiredDeletedFiles, res.OrphanBlobsToDelete, res.ServerBlobsChecked)
+		database.Close()
 		return
 	}
 
-	log.Printf("Found %d orphaned blobs on the server. Sending delete command...", len(orphanHashes))
-
-	// 4. Send delete command
-	err = rpcClient.DeleteItems(ctx, orphanHashes)
-	if err != nil {
-		log.Fatalf("Failed to delete orphaned blobs: %v", err)
+	if res.ExpiredVersions == 0 && res.ExpiredDeletedFiles == 0 && res.DeletedServerBlobs == 0 {
+		fmt.Printf("Nothing to prune (%d version(s) across %d file(s) kept; %d server blob(s) in sync).\n",
+			res.KeptVersions, res.TotalFilesEvaluated, res.ServerBlobsChecked)
+		database.Close()
+		return
 	}
 
-	log.Println("Prune complete. Orphaned blobs marked for deletion on server.")
+	fmt.Printf("Prune complete: kept %d version(s), expired %d version(s) (%d deleted file(s)), and marked %d of %d server blob(s) for deletion.\n",
+		res.KeptVersions, res.ExpiredVersions, res.ExpiredDeletedFiles, res.DeletedServerBlobs, res.ServerBlobsChecked)
+
+	// Re-upload updated backup.db metadata bundle when local history changed.
+	if res.ExpiredVersions > 0 || res.ExpiredDeletedFiles > 0 {
+		_, _ = database.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+		database.Close()
+		if len(masterKey) > 0 && dbPath != "" {
+			metadataFiles := []string{dbPath}
+			if cfgPath != "" {
+				metadataFiles = append(metadataFiles, cfgPath)
+			}
+			if err := uploadMetadata(ctx, metadataFiles, masterKey, rpcClient, verbose); err != nil {
+				log.Printf("Warning: Failed to upload updated metadata backup after prune: %v", err)
+			}
+		}
+		return
+	}
+	database.Close()
 }
 
 // parseSubcommandFlags parses flags with fs even when flags appear after or
@@ -1753,7 +1885,7 @@ func printTopUsage() {
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
 	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
 	fmt.Println("  recover [destination]           Recover this host's backup.db and client.yaml from server")
-	fmt.Println("  prune                           Mark this host's unreferenced blobs as deleted on the server")
+	fmt.Println("  prune [flags]                   Apply GFS version retention and mark unreferenced server blobs deleted")
 	fmt.Println("  reset                           Clear local dedup cache and mtimes to force a full re-scan")
 	fmt.Println("  identity                        Show this host's P-384 and ML-DSA-87 public keys")
 	fmt.Println("  bench [options]                 Benchmark in-memory hashing, compression, and encryption throughput (zero I/O)")
@@ -1768,6 +1900,7 @@ func printTopUsage() {
 	fmt.Println("  addclient <key> <status> [--max=GB]     Manually authorize a client by P-384 Public Key")
 	fmt.Println("  updateclient <id> <status> [--max=GB]   Update a client's status ('trusted', 'blocked') and quota")
 	fmt.Println("  undelete <id> [--since 7d]              Restore soft-deleted blobs for a client before GC expiration")
+	fmt.Println("  purgeclient <id>                        Block a decommissioned client and soft-delete all of its blobs")
 	fmt.Println("  listpeers                       Show all actively tracked P2P swarm peers and their metrics")
 	fmt.Println("  addpeer <multiaddr|addr:port>   Discover and add a remote P2P storage peer")
 	fmt.Println("  updatepeer <id> <status> [--max=GB]     Update a peer's status ('trusted', 'blocked') and quota")
@@ -1795,10 +1928,12 @@ func hasHelpFlag(subArgs []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch cmd {
 	case "backup":
-		fmt.Println("Usage: client [global options] backup [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
+		fmt.Println("Usage: client [global options] backup [-v|-vv] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
 		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
 		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
 		fmt.Println("\nOptions:")
+		fmt.Println("  -v         Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
+		fmt.Println("  -vv        Extra verbose per-file and per-batch logging (same as -v -v)")
 		fmt.Println("  --list     List all previous backup snapshots recorded in local backup.db (offline)")
 		fmt.Println("  --dry-run  Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
 		fmt.Println("             deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
@@ -1850,8 +1985,17 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("\nDisplay server runtime, shard replication, and queue metrics (admin client required).")
 		return true
 	case "prune":
-		fmt.Println("Usage: client [global options] prune")
-		fmt.Println("\nFind blobs owned by this client on the server that are no longer referenced in backup.db and mark them deleted.")
+		fmt.Println("Usage: client [global options] prune [flags]")
+		fmt.Println("\nApply GFS version retention rules to backup.db and mark unreferenced blobs deleted on the server.")
+		fmt.Println("\nOptions (override retention: in client.yaml):")
+		fmt.Println("  --dry-run                Preview versions and server blobs to prune without deleting anything")
+		fmt.Println("  --keep-all               Keep all historical file versions (only prune orphaned server blobs)")
+		fmt.Println("  --keep-last int          Keep the newest N versions of each file (default 1)")
+		fmt.Println("  --keep-daily int         Keep 1 version/day for the last N days with changes (default 7)")
+		fmt.Println("  --keep-weekly int        Keep 1 version/week for the last N ISO weeks with changes (default 4)")
+		fmt.Println("  --keep-monthly int       Keep 1 version/month for the last N months with changes (default 12)")
+		fmt.Println("  --keep-yearly int        Keep 1 version/year for the last N years with changes (default 3)")
+		fmt.Println("  --keep-deleted-days int  Days to retain deleted files before expiring (default 30; 0 = keep forever)")
 		return true
 	case "reset":
 		fmt.Println("Usage: client [global options] reset")
@@ -1883,6 +2027,12 @@ func printSubcommandHelp(cmd string) bool {
 		fmt.Println("Restores both unique and shared deduplicated blob ownership without changing the client's status (e.g., stays 'blocked').")
 		fmt.Println("\nOptions:")
 		fmt.Println("  --since string  Only restore blobs deleted within this window (e.g., 7d, 24h, 30m; omit to restore all retained blobs)")
+		return true
+	case "purgeclient":
+		fmt.Println("Usage: client [global options] purgeclient <client_id>")
+		fmt.Println("\nBlock a decommissioned or abandoned client and soft-delete all of its owned blobs (including metadata bundles) (admin client required).")
+		fmt.Println("Deduplicated blobs still owned by other clients in the same host group are preserved.")
+		fmt.Println("Blobs remain recoverable via 'client undelete <client_id>' until keep_deleted_minutes expires and GC reclaims their shards.")
 		return true
 	case "listclients":
 		fmt.Println("Usage: client [global options] listclients")

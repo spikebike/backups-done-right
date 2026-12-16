@@ -58,6 +58,7 @@ func (e *Engine) AuthorizeClient(ctx context.Context, pubKeyHex string) (status 
 	if pqKey != "" {
 		_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET pq_public_key = ? WHERE public_key = ? AND pq_public_key = ''", pqKey, pubKeyHex)
 	}
+	_, _ = e.DB.ExecContext(ctx, "UPDATE clients SET last_seen = CURRENT_TIMESTAMP WHERE public_key = ?", pubKeyHex)
 
 	err = e.DB.QueryRowContext(ctx, "SELECT status, max_storage_size, current_storage_size FROM clients WHERE public_key = ?", pubKeyHex).Scan(&status, &quotaBytes, &currentSize)
 	if err == sql.ErrNoRows {

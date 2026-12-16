@@ -116,6 +116,7 @@ func (u *Uploader) uploadWorker(workerID int) {
 	defer u.uploadWg.Done()
 
 	for pending := range u.uploadPipelineChan {
+		uploadedOK := false
 		if len(pending.Items) > 0 {
 			if u.FakeUpload {
 				if u.Verbose {
@@ -147,10 +148,15 @@ func (u *Uploader) uploadWorker(workerID int) {
 					log.Printf("[Upload Pump %d] Failed to upload stream to server: %v", workerID, err)
 					// Note: On failure, we might lose DB sync status for this batch. Production versions should retry.
 				} else {
-					// Track upload stats
+					uploadedOK = true
+					// Track upload stats (bytes per chunk; files via FileTracker when present)
 					if u.Stats != nil {
-						for _, item := range pending.Items {
-							u.Stats.AddFileUploaded(int64(len(item.Data)))
+						for i, item := range pending.Items {
+							if i < len(pending.Jobs) && pending.Jobs[i].FileTracker != nil {
+								u.Stats.AddBytesUploaded(int64(len(item.Data)))
+							} else {
+								u.Stats.AddFileUploaded(int64(len(item.Data)))
+							}
 						}
 					}
 					// Update database with upload count
@@ -159,17 +165,26 @@ func (u *Uploader) uploadWorker(workerID int) {
 			}
 		}
 
-		// Always release buffers back to pool
-		releaseBatch(pending.Jobs)
+		// Always release buffers back to pool and finalize per-file upload tracking
+		finishBatch(pending.Jobs, uploadedOK)
 	}
 }
 
-// releaseBatch returns all pooled ciphertext buffers to the free-list
+// releaseBatch returns pooled ciphertext buffers without marking chunks uploaded.
 func releaseBatch(batch []UploadJob) {
+	finishBatch(batch, false)
+}
+
+// finishBatch returns all pooled ciphertext buffers to the free-list and notifies per-file trackers.
+func finishBatch(batch []UploadJob, uploaded bool) {
 	for i := range batch {
 		if batch[i].Release != nil {
 			batch[i].Release()
 			batch[i].Release = nil
+		}
+		if batch[i].FileTracker != nil {
+			batch[i].FileTracker.ChunkDone(uploaded)
+			batch[i].FileTracker = nil
 		}
 	}
 }
@@ -210,7 +225,7 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 		if err != nil {
 			u.failedBatches.Add(1)
 			log.Printf("[Offer Pipeline %d] Failed to prepare upload: %v", workerID, err)
-			releaseBatch(batch) // Abort, release all back to pool.
+			finishBatch(batch, false) // Abort, release all back to pool.
 			return
 		}
 	}
@@ -243,7 +258,7 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 	}
 
 	// Immediately release unneeded jobs since we don't have to upload them
-	releaseBatch(unneededJobs)
+	finishBatch(unneededJobs, false)
 
 	// Send to data pump pipeline for upload
 	u.uploadPipelineChan <- pendingUpload{

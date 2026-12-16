@@ -32,13 +32,14 @@ const (
 	cipherOverhead = crypto.NonceSizeX + 16
 )
 
-// UploadJob represents a blob that is ready to be uploaded.
+// UploadJob represents an encrypted chunk that is ready to be uploaded.
 type UploadJob struct {
-	Hash      string // Blob hash
-	Size      int64  // Blob size
-	Data      []byte // Encrypted data in memory
-	IsSpecial bool
-	Release   func() // Returns the Data buffer to the pool (nil if not pooled)
+	Hash        string             // Blob hash
+	Size        int64              // Blob size
+	Data        []byte             // Encrypted data in memory
+	IsSpecial   bool
+	Release     func()             // Returns the Data buffer to the pool (nil if not pooled)
+	FileTracker *FileUploadTracker // Optional per-file upload progress tracker
 }
 
 // FileArchive represents a completed file ready to be saved to local state.
@@ -148,6 +149,7 @@ type chunkWorkItem struct {
 	state    *largeFileState
 	sem      chan struct{}
 	fileWG   *sync.WaitGroup
+	tracker  *FileUploadTracker
 }
 
 type largeFileState struct {
@@ -368,7 +370,7 @@ func (p *CryptoPool) chunkWorker(workerID int) {
 
 	for item := range p.chunkJobChan {
 		if !item.state.aborted.Load() {
-			ca, err := p.processChunk(item.seq, item.buf[:item.rawLen], zstdEncoder, &compressBuf)
+			ca, err := p.processChunk(item.seq, item.buf[:item.rawLen], zstdEncoder, &compressBuf, item.tracker)
 			if err != nil {
 				item.state.recordError(err)
 			} else {
@@ -381,7 +383,7 @@ func (p *CryptoPool) chunkWorker(workerID int) {
 	}
 }
 
-func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zstd.Encoder, compressBuf *[]byte) (ChunkArchive, error) {
+func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zstd.Encoder, compressBuf *[]byte, tracker *FileUploadTracker) (ChunkArchive, error) {
 	// Compress with zstd (reuses worker-local buffer) if enabled
 	var chunk []byte
 	if p.Compress {
@@ -445,6 +447,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		p.sessionCache.complete(plainHashHex, entry, encHashHex)
 
 		// Queue for upload (In-Memory) — uploader calls Release to return buffer
+		tracker.AddChunk()
 		pool := p
 		p.UploadChan <- UploadJob{
 			Hash:      encHashHex,
@@ -454,6 +457,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 			Release: func() {
 				pool.releaseCipherBuf(ciphertext)
 			},
+			FileTracker: tracker,
 		}
 	}
 
@@ -525,8 +529,11 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 	//    - Large files fan out chunk compression/hashing/encryption across all
 	//      shared chunk workers so a single giant file saturates multiple cores.
 	//    - Small/medium files run inline with zero extra channel overhead.
+	tracker := NewFileUploadTracker(p.Stats)
+	defer tracker.FinishReading()
+
 	if p.chunkJobChan != nil && info.Size() > threshold {
-		if err := p.processLargeFileChunks(inFile, info.Size(), fullPlainHasher, &archive); err != nil {
+		if err := p.processLargeFileChunks(inFile, info.Size(), fullPlainHasher, &archive, tracker); err != nil {
 			return err
 		}
 	} else {
@@ -540,7 +547,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 				rawChunk := chunkBuf[:n]
 				fullPlainHasher.Write(rawChunk) // Full file hash uses raw data
 
-				ca, procErr := p.processChunk(sequence, rawChunk, zstdEncoder, compressBuf)
+				ca, procErr := p.processChunk(sequence, rawChunk, zstdEncoder, compressBuf, tracker)
 				if procErr != nil {
 					return procErr
 				}
@@ -567,7 +574,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 	return nil
 }
 
-func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive) error {
+func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive, tracker *FileUploadTracker) error {
 	blockSize := int64(p.BlockSize)
 	if blockSize <= 0 {
 		blockSize = defaultBlockSize
@@ -596,12 +603,13 @@ func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, ful
 			fullPlainHasher.Write(buf[:n])
 			fileWG.Add(1)
 			p.chunkJobChan <- chunkWorkItem{
-				seq:    sequence,
-				buf:    buf,
-				rawLen: n,
-				state:  state,
-				sem:    inFlightSem,
-				fileWG: &fileWG,
+				seq:     sequence,
+				buf:     buf,
+				rawLen:  n,
+				state:   state,
+				sem:     inFlightSem,
+				fileWG:  &fileWG,
+				tracker: tracker,
 			}
 			sequence++
 		} else {

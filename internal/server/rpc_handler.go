@@ -177,6 +177,7 @@ func (a *backupServerAdapter) GetStatus(ctx context.Context, call rpc.BackupServ
 	s.SetAdoptingPeers(status.AdoptingPeers)
 	s.SetRejectedPeers(status.RejectedPeers)
 	s.SetRequiredPeers(status.RequiredPeers)
+	s.SetStorageNeededBytes(status.StorageNeededBytes)
 	return nil
 }
 
@@ -313,6 +314,16 @@ func (a *backupServerAdapter) UpdateClient(ctx context.Context, call rpc.BackupS
 			_ = res.SetError(err.Error())
 		} else {
 			_ = res.SetError(fmt.Sprintf("%d", restored))
+		}
+		return nil
+	}
+	if status == "purge" {
+		purged, err := a.engine.PurgeClientBlobs(ctx, a.clientPubKey, call.Args().Id())
+		res.SetSuccess(err == nil)
+		if err != nil {
+			_ = res.SetError(err.Error())
+		} else {
+			_ = res.SetError(fmt.Sprintf("%d", purged))
 		}
 		return nil
 	}

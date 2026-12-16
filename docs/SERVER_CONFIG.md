@@ -1,5 +1,7 @@
 # Server Configuration (`server.yaml`)
 
+> **CLI Logging Flags:** Run `./server -v` to log a once-a-minute status line summarizing uptime, fully replicated shards, shards needing replication, open shard fill, hosted peer shards, peers needed, and peers adopted in the last minute. Run `./server -vv` (or `./server -v -v`) to also enable detailed per-piece, per-shard, and per-worker debug logging.
+
 ## top-level
 | Parameter | Type | Description |
 |-----------|------|-------------|
@@ -45,8 +47,9 @@
 | `keep_deleted_minutes` | int | 43200 | Minutes to retain blobs after client deletes them before garbage collection (default 30 days) |
 | `keep_metadata_minutes` | int | 43200 | Minutes to retain special recovery metadata bundles (`backup.db` + server rescue shards) before GC (default 30 days; clients cannot delete `special=1` blobs) |
 | `disable_client_delete` | bool | false | Append-only ransomware defense: reject `DeleteItems` (`client prune`) from non-admin clients so a compromised host cannot trigger GC expiration even over long dwell times |
-| `waste_threshold` | float64 | 0.5 | Percentage (0.0 to 1.0) of deleted bytes in a shard required to trigger GC repacking |
-| `gc_interval_minutes` | int | 720 | How often to run the background GC worker (default 12 hours) |
+| `waste_threshold` | float64 | 0.25 | Fraction (0.0 to 1.0) of expired/wasted bytes in a sealed shard required to trigger GC repacking (default `0.25`, i.e. repack shards that are less than 75% live) |
+| `gc_interval_minutes` | int | 60 | How often to run the background GC worker (default 60 minutes) |
+| `purge_client_days` | int | 0 | Automatically block and soft-delete all blobs (including metadata bundles) of non-admin, non-peer clients not seen for this many days during GC sweeps. Set to `0` (default) to disable automatic client purging. Soft-deleted blobs remain recoverable via `client undelete <id>` during `keep_deleted_minutes` before GC reclaims their shards. |
 | `self_backup_interval_minutes` | int | 60 | How often to backup the server's own database to the swarm (default 60 minutes / 1 hour) |
 | `seal_idle_minutes` | int | 15 | Automatically seal a partially filled open shard after this many minutes with no new writes so small/incremental backups replicate off-site promptly. Set to `0` to disable. |
 | `max_open_shard_minutes` | int | 1440 | Maximum age (in minutes, default 24 hours) a partially filled open shard may stay unsealed even under steady trickle writes. Set to `0` to disable. |
@@ -104,6 +107,16 @@ Controls the graduated outbound storage quota ramp for DHT-adopted peers (`is_ma
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `tiers` | []object | *(14-day schedule)* | Ordered list of `{min_age_seconds, min_pass_streak, max_pieces}` rules (`max_pieces: 0` = unlimited). Defaults to 4 → 16 → 64 → 256 → unlimited pieces over 0s / 24h / 72h / 7d / 14d. |
+
+## status_web
+Optional read-only HTTP status dashboard (`GET /` and `GET /api/status`) displaying live open-shard fill, replication health, peer traffic sparklines, and peer Proof-of-Storage stats in a browser. Disabled by default.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `enabled` | bool | false | Enable the read-only local HTTP status dashboard |
+| `listen_address` | string | `127.0.0.1:8081` | Address and port to bind (defaults to loopback-only; use `127.0.0.1:0` for an ephemeral free port) |
+| `refresh_seconds` | int | 10 | Default browser auto-refresh interval in seconds |
+| `auth_token` | string | — | Optional shared secret required via `Authorization: Bearer <token>` or HTTP Basic Auth password (recommended if binding beyond `127.0.0.1`) |
 
 ## Recommended Settings by Machine Class
 
@@ -174,8 +187,9 @@ storage:
   queue_dir: "server_queue"
   keep_local_copy: true
   keep_deleted_minutes: 60
-  waste_threshold: 0.3
-  gc_interval_minutes: 360
+  waste_threshold: 0.25
+  gc_interval_minutes: 60
+  purge_client_days: 0         # Set e.g. 30 to auto-purge inactive clients not seen for 30 days (0 = disabled)
   self_backup_interval_minutes: 60
   untrusted_peer_upload_limit_mb: 1024
   

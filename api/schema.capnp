@@ -45,6 +45,7 @@ struct LocalServerStatus {
   adoptingPeers @11 :UInt32;
   rejectedPeers @12 :UInt32;
   requiredPeers @13 :UInt32;
+  storageNeededBytes @14 :UInt64;
 }
 
 # Metadata for a remote Peer currently active in the database

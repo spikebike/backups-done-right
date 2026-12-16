@@ -45,6 +45,17 @@ type ClientConfig struct {
 		UploadDir  string `yaml:"upload_dir"`
 	} `yaml:"storage"`
 
+	Retention struct {
+		KeepAll         bool `yaml:"keep_all,omitempty"`          // If true, never expire historical versions (prune only deletes orphaned server blobs)
+		KeepLast        *int `yaml:"keep_last,omitempty"`         // Keep the newest N versions of each file (default 1)
+		KeepDaily       *int `yaml:"keep_daily,omitempty"`        // Keep 1 version/day for the last N days with changes (default 7)
+		KeepWeekly      *int `yaml:"keep_weekly,omitempty"`       // Keep 1 version/week for the last N ISO weeks with changes (default 4)
+		KeepMonthly     *int `yaml:"keep_monthly,omitempty"`      // Keep 1 version/month for the last N months with changes (default 12)
+		KeepYearly      *int `yaml:"keep_yearly,omitempty"`       // Keep 1 version/year for the last N years with changes (default 3)
+		KeepDeletedDays *int `yaml:"keep_deleted_days,omitempty"` // Days to retain versions of deleted files before expiring (default 30; 0 = keep forever)
+		AutoPrune       bool `yaml:"auto_prune,omitempty"`        // If true, automatically run retention prune at the end of `client backup`
+	} `yaml:"retention,omitempty"`
+
 	BackupDirectories []BackupSource `yaml:"backup_directories"`
 }
 
@@ -87,6 +98,14 @@ const (
 	DefaultMaxOpenShardMinutes = 1440 // 24 hours
 
 	DefaultPreferredTransport = "tcp"
+
+	// Default client GFS version retention policy applied by `client prune`.
+	DefaultRetentionKeepLast        = 1
+	DefaultRetentionKeepDaily       = 7
+	DefaultRetentionKeepWeekly      = 4
+	DefaultRetentionKeepMonthly     = 12
+	DefaultRetentionKeepYearly      = 3
+	DefaultRetentionKeepDeletedDays = 30
 )
 
 // ServerConfig represents the configuration for the zero-knowledge server node.
@@ -127,6 +146,7 @@ type ServerConfig struct {
 		KeepLocalCopy              bool    `yaml:"keep_local_copy"`              // If false, deletes local 256MB shards after P2P sync
 		KeepDeletedMinutes         int     `yaml:"keep_deleted_minutes"`         // Minutes to keep blobs after client deletes them
 		KeepMetadataMinutes        int     `yaml:"keep_metadata_minutes"`        // Minutes to keep server rescue bundles & client backup.db after update (default 30 days)
+		PurgeClientDays            int     `yaml:"purge_client_days"`            // Automatically purge blobs of inactive clients not seen for N days (default 0 = disabled)
 		DisableClientDelete        bool    `yaml:"disable_client_delete"`        // Append-only mode: reject DeleteItems (prune) from non-admin clients to protect against ransomware
 		WasteThreshold             float64 `yaml:"waste_threshold"`              // Percentage (0.0 to 1.0) of deleted bytes to trigger GC
 		MaxStorageGB               int     `yaml:"max_storage_gb"`               // Maximum total disk space to use for all shards
@@ -168,6 +188,13 @@ type ServerConfig struct {
 	TrustRamp struct {
 		Tiers []TrustTierConfig `yaml:"tiers"` // Optional custom graduated trust ramp tiers (empty = production 14-day schedule)
 	} `yaml:"trust_ramp"`
+
+	StatusWeb struct {
+		Enabled        bool   `yaml:"enabled"`         // Optional read-only HTTP status dashboard (default false)
+		ListenAddress  string `yaml:"listen_address"`  // Bind address (default "127.0.0.1:8081")
+		RefreshSeconds int    `yaml:"refresh_seconds"` // Browser auto-refresh interval in seconds (default 10)
+		AuthToken      string `yaml:"auth_token"`      // Optional Bearer / Basic Auth password when binding beyond loopback
+	} `yaml:"status_web"`
 
 	AllowedClients []string     `yaml:"allowed_clients"`
 	Peers          []PeerConfig `yaml:"peers"`
@@ -295,4 +322,56 @@ func (c *ClientConfig) EffectivePreferredTransport() string {
 		return "quic"
 	}
 	return DefaultPreferredTransport
+}
+
+func effectiveRetentionInt(ptr *int, def int) int {
+	if ptr == nil {
+		return def
+	}
+	if *ptr < 0 {
+		return 0
+	}
+	return *ptr
+}
+
+func (c *ClientConfig) EffectiveKeepLast() int {
+	if c == nil {
+		return DefaultRetentionKeepLast
+	}
+	return effectiveRetentionInt(c.Retention.KeepLast, DefaultRetentionKeepLast)
+}
+
+func (c *ClientConfig) EffectiveKeepDaily() int {
+	if c == nil {
+		return DefaultRetentionKeepDaily
+	}
+	return effectiveRetentionInt(c.Retention.KeepDaily, DefaultRetentionKeepDaily)
+}
+
+func (c *ClientConfig) EffectiveKeepWeekly() int {
+	if c == nil {
+		return DefaultRetentionKeepWeekly
+	}
+	return effectiveRetentionInt(c.Retention.KeepWeekly, DefaultRetentionKeepWeekly)
+}
+
+func (c *ClientConfig) EffectiveKeepMonthly() int {
+	if c == nil {
+		return DefaultRetentionKeepMonthly
+	}
+	return effectiveRetentionInt(c.Retention.KeepMonthly, DefaultRetentionKeepMonthly)
+}
+
+func (c *ClientConfig) EffectiveKeepYearly() int {
+	if c == nil {
+		return DefaultRetentionKeepYearly
+	}
+	return effectiveRetentionInt(c.Retention.KeepYearly, DefaultRetentionKeepYearly)
+}
+
+func (c *ClientConfig) EffectiveKeepDeletedDays() int {
+	if c == nil {
+		return DefaultRetentionKeepDeletedDays
+	}
+	return effectiveRetentionInt(c.Retention.KeepDeletedDays, DefaultRetentionKeepDeletedDays)
 }

@@ -13,6 +13,7 @@ import (
 
 // CrawlMetrics tracks file/byte counts classified during a directory crawl.
 type CrawlMetrics struct {
+	DirsWalked     int64
 	UnchangedFiles int64
 	UnchangedBytes int64
 	NewFiles       int64
@@ -53,6 +54,7 @@ type Crawler struct {
 	CurrentBackupID int64
 	Verbose         bool
 
+	dirsWalked     atomic.Int64
 	unchangedFiles atomic.Int64
 	unchangedBytes atomic.Int64
 	newFiles       atomic.Int64
@@ -66,6 +68,7 @@ type Crawler struct {
 // Metrics returns a snapshot of the files and bytes classified by the crawler.
 func (c *Crawler) Metrics() CrawlMetrics {
 	return CrawlMetrics{
+		DirsWalked:     c.dirsWalked.Load(),
 		UnchangedFiles: c.unchangedFiles.Load(),
 		UnchangedBytes: c.unchangedBytes.Load(),
 		NewFiles:       c.newFiles.Load(),
@@ -191,6 +194,7 @@ func (c *Crawler) crawlerWorker(dirQueue chan string, wg *sync.WaitGroup) {
 // syncDirectory compares the filesystem state with the database state for a single directory.
 // Returns a slice of found subdirectories to be enqueued.
 func (c *Crawler) syncDirectory(dirPath string) []string {
+	c.dirsWalked.Add(1)
 	var subDirs []string
 
 	// 1. Fetch DB state for this directory by joining on full_path (100% read-only)

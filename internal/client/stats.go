@@ -8,11 +8,12 @@ import (
 
 // BackupStats tracks performance metrics during a backup run.
 type BackupStats struct {
-	StartTime     time.Time
-	FilesRead     atomic.Int64
-	BytesRead     atomic.Int64
-	FilesUploaded atomic.Int64
-	BytesUploaded atomic.Int64
+	StartTime         time.Time
+	FilesRead         atomic.Int64
+	BytesRead         atomic.Int64
+	FilesQueuedUpload atomic.Int64
+	FilesUploaded     atomic.Int64
+	BytesUploaded     atomic.Int64
 }
 
 // NewBackupStats creates a new BackupStats instance with the start time set to now.
@@ -28,10 +29,81 @@ func (s *BackupStats) AddFileRead(bytes int64) {
 	s.BytesRead.Add(bytes)
 }
 
-// AddFileUploaded records a blob being uploaded.
+// AddBytesUploaded records transmitted ciphertext bytes without incrementing FilesUploaded.
+func (s *BackupStats) AddBytesUploaded(bytes int64) {
+	s.BytesUploaded.Add(bytes)
+}
+
+// AddFileUploaded records a file being uploaded (used when no per-file tracker is attached).
 func (s *BackupStats) AddFileUploaded(bytes int64) {
 	s.FilesUploaded.Add(1)
 	s.BytesUploaded.Add(bytes)
+}
+
+// FileUploadTracker tracks a single file across one or more queued upload chunks so
+// BackupStats.FilesQueuedUpload and BackupStats.FilesUploaded count actual files
+// (not internal chunks/blobs) even when large files are processed concurrently.
+type FileUploadTracker struct {
+	stats     *BackupStats
+	remaining atomic.Int64
+	hadChunks atomic.Bool
+	uploaded  atomic.Bool
+}
+
+// NewFileUploadTracker initializes a tracker with an active reader reference.
+// Callers must call FinishReading once all chunks of the file have been queued (or aborted).
+func NewFileUploadTracker(stats *BackupStats) *FileUploadTracker {
+	if stats == nil {
+		return nil
+	}
+	t := &FileUploadTracker{stats: stats}
+	t.remaining.Store(1)
+	return t
+}
+
+// AddChunk registers one chunk queued for upload for this file.
+// Must be called BEFORE sending the chunk's UploadJob to UploadChan.
+func (t *FileUploadTracker) AddChunk() {
+	if t == nil {
+		return
+	}
+	t.remaining.Add(1)
+	if !t.hadChunks.Swap(true) {
+		t.stats.FilesQueuedUpload.Add(1)
+	}
+}
+
+// ChunkDone marks one queued chunk finished. Set uploaded=true if the chunk was
+// actually transmitted to the server (false if deduplicated or failed).
+func (t *FileUploadTracker) ChunkDone(uploaded bool) {
+	if t == nil {
+		return
+	}
+	if uploaded {
+		t.uploaded.Store(true)
+	}
+	if t.remaining.Add(-1) == 0 {
+		t.finalize()
+	}
+}
+
+// FinishReading releases the initial reader reference for this file.
+func (t *FileUploadTracker) FinishReading() {
+	if t == nil {
+		return
+	}
+	if t.remaining.Add(-1) == 0 {
+		t.finalize()
+	}
+}
+
+func (t *FileUploadTracker) finalize() {
+	if t.hadChunks.Load() {
+		t.stats.FilesQueuedUpload.Add(-1)
+	}
+	if t.uploaded.Load() {
+		t.stats.FilesUploaded.Add(1)
+	}
 }
 
 // PrintSummary prints a human-readable performance report.

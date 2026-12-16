@@ -304,12 +304,12 @@ type LocalServerStatus capnp.Struct
 const LocalServerStatus_TypeID = 0x9d7d8c69388ea5f1
 
 func NewLocalServerStatus(s *capnp.Segment) (LocalServerStatus, error) {
-	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0})
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 80, PointerCount: 0})
 	return LocalServerStatus(st), err
 }
 
 func NewRootLocalServerStatus(s *capnp.Segment) (LocalServerStatus, error) {
-	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0})
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 80, PointerCount: 0})
 	return LocalServerStatus(st), err
 }
 
@@ -457,12 +457,20 @@ func (s LocalServerStatus) SetRequiredPeers(v uint32) {
 	capnp.Struct(s).SetUint32(68, v)
 }
 
+func (s LocalServerStatus) StorageNeededBytes() uint64 {
+	return capnp.Struct(s).Uint64(72)
+}
+
+func (s LocalServerStatus) SetStorageNeededBytes(v uint64) {
+	capnp.Struct(s).SetUint64(72, v)
+}
+
 // LocalServerStatus_List is a list of LocalServerStatus.
 type LocalServerStatus_List = capnp.StructList[LocalServerStatus]
 
 // NewLocalServerStatus creates a new list of LocalServerStatus.
 func NewLocalServerStatus_List(s *capnp.Segment, sz int32) (LocalServerStatus_List, error) {
-	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 72, PointerCount: 0}, sz)
+	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 80, PointerCount: 0}, sz)
 	return capnp.StructList[LocalServerStatus](l), err
 }
 

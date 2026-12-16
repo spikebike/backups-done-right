@@ -128,6 +128,7 @@ func (e *Engine) runAdoptionCycle(ctx context.Context) {
 				    adoption_next_check_at = NULL
 				WHERE id = ?
 			`, t.totalStages, t.id)
+			e.PeersAdopted.Add(1)
 			e.cleanupAdoptionPieces(ctx, t.id)
 		}
 	}

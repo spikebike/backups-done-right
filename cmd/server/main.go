@@ -48,10 +48,37 @@ func (v *verbosity) IsBoolFlag() bool {
 	return true
 }
 
+// verbosityDouble implements flag.Value for -vv, setting verbosity to at least 2.
+type verbosityDouble struct {
+	v *verbosity
+}
+
+func (d verbosityDouble) String() string {
+	if d.v == nil {
+		return "false"
+	}
+	return fmt.Sprintf("%t", *d.v >= 2)
+}
+
+func (d verbosityDouble) Set(s string) error {
+	if s == "false" || s == "0" {
+		return nil
+	}
+	if *d.v < 2 {
+		*d.v = 2
+	}
+	return nil
+}
+
+func (d verbosityDouble) IsBoolFlag() bool {
+	return true
+}
+
 func main() {
 	configPath := flag.String("config", "server.yaml", "Path to the server configuration file")
 	var v verbosity
-	flag.Var(&v, "v", "Enable verbose logging (use -v -v for extra verbosity)")
+	flag.Var(&v, "v", "Verbose output: print once-a-minute shard and peer status summary (use -vv or -v -v for detailed worker logging)")
+	flag.Var(verbosityDouble{&v}, "vv", "Extra verbose output: detailed per-piece, per-shard, and per-worker logging (same as -v -v)")
 	flag.Parse()
 
 	// Handle subcommands
@@ -202,12 +229,12 @@ func main() {
 
 	wasteThreshold := cfg.Storage.WasteThreshold
 	if wasteThreshold <= 0 {
-		wasteThreshold = 0.5
+		wasteThreshold = 0.25 // Repack sealed shards when >= 25% wasted (< 75% live)
 	}
 
 	gcIntervalMinutes := cfg.Storage.GCIntervalMinutes
 	if gcIntervalMinutes <= 0 {
-		gcIntervalMinutes = 720 // 12 hours default
+		gcIntervalMinutes = 60 // 60 minutes default
 	}
 
 	// Parse listen port
@@ -327,11 +354,12 @@ func main() {
 		P2PHost:                    p2pHost,
 		ListenAddress:              listenAddr,
 		UntrustedPeerUploadLimitMB: cfg.Storage.UntrustedPeerUploadLimitMB,
-		Verbose:                    verbose,
+		Verbose:                    extraVerbose,
 		ExtraVerbose:               extraVerbose,
 		ChallengesPerPiece:         challengesPerPiece,
 		KeepDeletedMinutes:         keepDeletedMinutes,
 		KeepMetadataMinutes:        keepMetadataMinutes,
+		PurgeClientDays:            cfg.Storage.PurgeClientDays,
 		DisableClientDelete:        cfg.Storage.DisableClientDelete,
 		WasteThreshold:             wasteThreshold,
 		GCIntervalMinutes:          gcIntervalMinutes,
@@ -415,6 +443,10 @@ func main() {
 		go engine.StartAdoptionWorker(ctx)
 	}
 
+	if verbose {
+		go engine.StartStatusReporter(ctx, time.Minute, nil)
+	}
+
 	p2pHost.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
 		defer s.Close()
 
@@ -453,12 +485,9 @@ func main() {
 		// Create a single bootstrap client that implements both via NewServer() helper
 		bootstrapClient := capnp.NewClient(combinedHandler.NewServer())
 
-		if verbose {
+		if extraVerbose {
 			log.Printf("Identified %s stream from %s... (client_status=%s, quota=%d/%d MB)",
 				s.Protocol(), pubKeyHex[:16], status, current/(1024*1024), quota/(1024*1024))
-		}
-
-		if extraVerbose {
 			log.Printf("Public Key: %s", pubKeyHex)
 		}
 
@@ -484,6 +513,21 @@ func main() {
 	p2pHost.SetStreamHandler(p2p.ProtocolStream, func(s network.Stream) {
 		engine.HandleUnifiedStream(s)
 	})
+
+	if cfg.StatusWeb.Enabled {
+		sws, err := server.StartStatusWebServer(ctx, engine, server.StatusWebConfig{
+			ListenAddress:  cfg.StatusWeb.ListenAddress,
+			RefreshSeconds: cfg.StatusWeb.RefreshSeconds,
+			AuthToken:      cfg.StatusWeb.AuthToken,
+			NodeName:       cfg.ContactInfo,
+		})
+		if err != nil {
+			log.Printf("Warning: failed to start status web dashboard: %v", err)
+		} else {
+			defer sws.Close()
+			fmt.Printf("Status dashboard listening at %s (read-only)\n", sws.URL())
+		}
+	}
 
 	// Wait for termination signal so DHT routing table flushes cleanly to SQLite before host closes.
 	sigCh := make(chan os.Signal, 1)

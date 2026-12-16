@@ -12,7 +12,8 @@ Options:
   -server string         Override server address (host:port or multiaddr, useful for bare-metal recover)
   -server-key string     Override expected server ECDSA P-384 public key hex
   -server-pq-key string  Override expected server ML-DSA-87 fingerprint hex
-  -v                     Enable verbose logging (use -v -v to display Public Keys)
+  -v                     Verbose output: once-a-minute backup progress totals (use -vv or -v -v for per-file logging)
+  -vv                    Extra verbose output: per-file and per-batch pipeline logging (same as -v -v)
   -fake-upload           Simulate upload without connecting to server
 ```
 
@@ -86,13 +87,15 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 
 ### backup
 ```
-client backup <dir1> [dir2] ...
+client backup [-v|-vv] <dir1> [dir2] ...
 client backup --seal [dir1 dir2 ...]
 client backup --dry-run [dir1 dir2 ...]
 client backup --list
 ```
 Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
+- `-v`: print a once-a-minute progress line with elapsed runtime, directories/files walked, backup size, changed files/bytes (churn), files queued for encryption and upload, and files/bytes uploaded. On incremental runs of previously backed-up directories, prints `Progress percentages based on previous backup (...)` and includes directory/file completion percentages.
+- `-vv` (or `-v -v`): includes the once-a-minute progress line plus detailed per-file and per-batch pipeline logging.
 - `--seal`: immediately seal the server's active partial open shard after backup completes so the new data is erasure-coded and pushed off-site right away instead of waiting to fill a full shard or hit the server's `storage.seal_idle_minutes` auto-seal timer.
 - `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, and needing-upload counts/sizes — without uploading any data or modifying `backup.db` or server state.
 - `--list` (offline): shows all previous backups with their IDs, timestamps, and file counts.
@@ -145,9 +148,13 @@ Display server runtime metrics and P2P swarm state: uptime, peer counts (trusted
 
 ### prune
 ```
-client prune
+client prune [--dry-run] [--keep-all] [--keep-last N] [--keep-daily N] [--keep-weekly N] [--keep-monthly N] [--keep-yearly N] [--keep-deleted-days N]
 ```
-Find blobs stored on the server that are no longer referenced by any backup and request their deletion. Identifies orphans by comparing the server-side blob list against the client's local database.
+Apply Grandfather-Father-Son (GFS) version retention rules from `retention:` in `client.yaml` (defaults: `keep_last=1`, `keep_daily=7`, `keep_weekly=4`, `keep_monthly=12`, `keep_yearly=3`, `keep_deleted_days=30`) to `backup.db`, then mark any unreferenced blobs for soft-deletion on the server and upload the updated `backup.db` metadata snapshot.
+- `--dry-run`: preview how many versions, deleted files, and server blobs would be pruned without modifying `backup.db` or deleting anything on the server.
+- `--keep-all`: preserve all historical versions and only prune truly orphaned server blobs.
+- Any `--keep-*` flag overrides the corresponding setting from `client.yaml` for that run.
+- Live (non-deleted) files always keep at least their latest version, and if the server rejects deletion (e.g. `storage.disable_client_delete: true`), `backup.db` is left untouched.
 
 ### reset
 ```
@@ -190,12 +197,14 @@ Manage remote P2P storage peers on the server. Valid peer statuses: `trusted`, `
 - `addpeer`: manually registered peers bypass all automatic DHT RTT and subnet diversity limits.
 - `listpeers`: displays active (manual and trusted) peers separately from discovered/pending/rejected DHT peers, including each peer's measured `RTT` (libp2p ping + ongoing `ChallengePiece` EWMA) and any adoption rejection `Reason` (such as `RTT too low (0.4ms < 4.0ms)` or `Same subnet (203.0.113.0/24)`).
 
-### addclient / updateclient / undelete / listclients
+### addclient / updateclient / undelete / purgeclient / listclients
 ```
 client addclient <public_key_hex> <status> [--max=GB]
 client updateclient <id> <status> [--max=GB]
 client undelete <id> [--since 7d]
+client purgeclient <id>
 client listclients
 ```
 Manage authorized backup clients on the server (requires the client's key to match `admin_public_key` in `server.yaml`).
 - `undelete <id> [--since 7d]`: cancels soft-deletions (such as a malicious `client prune` during a ransomware incident) within the `keep_deleted_minutes` retention window, restoring both unique and shared deduplicated blob ownership for that client without changing its `status` (e.g. a `blocked` host stays `blocked`). Omit `--since` to restore all retained soft-deleted blobs.
+- `purgeclient <id>`: blocks a decommissioned or abandoned client (`status = 'blocked'`, `current_storage_size = 0`) and soft-deletes all of its owned blobs (including `special = 1` recovery metadata bundles). Deduplicated blobs still owned by other clients in the same host group are preserved. Soft-deleted blobs remain recoverable via `client undelete <id>` until `keep_deleted_minutes` expires and `GCWorker` reclaims their shards. To automate this for long-inactive clients, set `storage.purge_client_days` in `server.yaml` (default `0` = disabled).

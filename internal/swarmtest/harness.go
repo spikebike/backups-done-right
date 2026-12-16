@@ -77,6 +77,7 @@ type Cluster struct {
 	BootstrapHost host.Host
 	BootstrapDHT  *dht.IpfsDHT
 	BootstrapAddr string
+	StatusWebURL  string // Populated when ScenarioConfig.StatusWeb.Enabled is true
 
 	mu    sync.RWMutex
 	Nodes []*PeerNode
@@ -602,6 +603,37 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 			return err
 		}
 
+		// Optional live HTTP status dashboard for interactive demos (attached to p1).
+		if cfg.StatusWeb.Enabled && len(trustedNodes) > 0 {
+			sws, err := server.StartStatusWebServer(ctx, trustedNodes[0].Engine, server.StatusWebConfig{
+				ListenAddress:  cfg.StatusWeb.ListenAddress,
+				RefreshSeconds: cfg.StatusWeb.RefreshSeconds,
+				NodeName:       fmt.Sprintf("%s (%s)", trustedNodes[0].Name, cfg.Name),
+			})
+			if err != nil {
+				return fmt.Errorf("start status web server: %w", err)
+			}
+			defer sws.Close()
+			c.StatusWebURL = sws.URL()
+
+			fmt.Fprintf(c.out, "\n======================================================================\n")
+			fmt.Fprintf(c.out, "  Live Status Dashboard (node %s): %s\n", trustedNodes[0].Name, sws.URL())
+			if cfg.StatusWeb.StartDelaySeconds > 0 {
+				fmt.Fprintf(c.out, "  Open the URL above in your browser — demo starts in %d seconds...\n", cfg.StatusWeb.StartDelaySeconds)
+			}
+			fmt.Fprintf(c.out, "======================================================================\n")
+
+			if cfg.StatusWeb.StartDelaySeconds > 0 {
+				timer := time.NewTimer(time.Duration(cfg.StatusWeb.StartDelaySeconds) * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+
 		// Upload FilesPerClient files in parallel across all trusted clients
 		fmt.Fprintf(c.out, "\n[Phase 1] Uploading %d files (%d KiB each) on each of %d trusted clients...\n",
 			cfg.FilesPerClient, cfg.FileSizeBytes/1024, len(trustedNodes))
@@ -758,6 +790,15 @@ func (c *Cluster) RunScenario(ctx context.Context) error {
 	}
 
 	fmt.Fprintf(c.out, "\nScenario %q COMPLETED SUCCESSFULLY in %s!\n", cfg.Name, time.Since(c.StartTime).Round(time.Millisecond))
+	if cfg.StatusWeb.Enabled && cfg.StatusWeb.EndDelaySeconds > 0 && c.StatusWebURL != "" {
+		fmt.Fprintf(c.out, "Keeping status dashboard open at %s for %ds (press Ctrl-C to exit)...\n", c.StatusWebURL, cfg.StatusWeb.EndDelaySeconds)
+		timer := time.NewTimer(time.Duration(cfg.StatusWeb.EndDelaySeconds) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 	return nil
 }
 
