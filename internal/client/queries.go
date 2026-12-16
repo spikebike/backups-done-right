@@ -3,6 +3,10 @@ package client
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"p2p-backup/internal/db"
 )
 
@@ -177,46 +181,74 @@ func markDirectoryBackedUp(dbJobChan chan<- db.DBJob, backupID, dirID int64) {
 // --- Restorer Queries ---
 
 // CheckRestorableFile checks if a specific file exists to be restored.
+// CheckRestorableFile checks if a specific file exists at dirPath/fileName
+// (as of targetBackupID when > 0, or currently active when 0).
 func CheckRestorableFile(db *sql.DB, ctx context.Context, dirPath, fileName string, targetBackupID int64) (int, error) {
+	dirPath = filepath.Clean(dirPath)
 	var count int
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT COUNT(*) 
+			SELECT COUNT(*)
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
-			WHERE d.full_path LIKE '%' || ? AND f.filename = ?
-		`, dirPath, fileName).Scan(&count)
+			WHERE d.full_path = ? AND f.filename = ?
+			  AND EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = f.id AND v.backup_id <= ?)
+		`, dirPath, fileName, targetBackupID).Scan(&count)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT COUNT(*) 
+			SELECT COUNT(*)
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
-			WHERE d.full_path LIKE '%' || ? AND f.filename = ? AND f.deleted = 0
+			WHERE d.full_path = ? AND f.filename = ? AND f.deleted = 0
 		`, dirPath, fileName).Scan(&count)
 	}
 	return count, err
 }
 
-// FindRestorablePaths finds all files under a directory prefix to restore.
+// FindRestorablePaths finds all files inside targetPath or its strict child
+// subdirectories (avoiding sibling prefix collisions like /data/photos matching
+// /data/photos_old, and respecting targetBackupID so files created in later
+// backups are excluded).
 func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, targetBackupID int64) ([]string, error) {
-	var rows *sql.Rows
-	var err error
-	if targetBackupID > 0 {
-		rows, err = db.QueryContext(ctx, `
-			SELECT d.full_path, f.filename
-			FROM files f
-			JOIN directories d ON f.dir_id = d.id
-			WHERE d.full_path LIKE '%' || ? || '%'
-		`, targetPath)
+	targetPath = filepath.Clean(targetPath)
+	sep := string(os.PathSeparator)
+
+	var wherePath string
+	var args []any
+	if strings.HasSuffix(targetPath, sep) {
+		// Filesystem root such as "/" or "C:\"
+		wherePath = "d.full_path LIKE ?"
+		args = append(args, targetPath+"%")
 	} else {
-		rows, err = db.QueryContext(ctx, `
+		prefix := targetPath + sep
+		upper := targetPath + string(sep[0]+1)
+		wherePath = "(d.full_path = ? OR (d.full_path >= ? AND d.full_path < ?))"
+		args = append(args, targetPath, prefix, upper)
+	}
+
+	var query string
+	if targetBackupID > 0 {
+		query = `
 			SELECT d.full_path, f.filename
 			FROM files f
 			JOIN directories d ON f.dir_id = d.id
-			WHERE d.full_path LIKE '%' || ? || '%' AND f.deleted = 0
-		`, targetPath)
+			WHERE ` + wherePath + `
+			  AND EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id = f.id AND v.backup_id <= ?)
+			ORDER BY d.full_path ASC, f.filename ASC
+		`
+		args = append(args, targetBackupID)
+	} else {
+		query = `
+			SELECT d.full_path, f.filename
+			FROM files f
+			JOIN directories d ON f.dir_id = d.id
+			WHERE ` + wherePath + ` AND f.deleted = 0
+			ORDER BY d.full_path ASC, f.filename ASC
+		`
 	}
+
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -228,19 +260,20 @@ func FindRestorablePaths(db *sql.DB, ctx context.Context, targetPath string, tar
 		if err := rows.Scan(&dPath, &fName); err != nil {
 			return nil, err
 		}
-		files = append(files, dPath+"/"+fName) // Simple join
+		files = append(files, filepath.Join(dPath, fName))
 	}
-	return files, nil
+	return files, rows.Err()
 }
 
-// GetFileIDByPathAndName fetches the file ID.
+// GetFileIDByPathAndName fetches the file ID for exact dirPath + fileName.
 func GetFileIDByPathAndName(db *sql.DB, ctx context.Context, dirPath, fileName string) (int64, error) {
+	dirPath = filepath.Clean(dirPath)
 	var fileID int64
 	err := db.QueryRowContext(ctx, `
 		SELECT f.id
 		FROM files f
 		JOIN directories d ON f.dir_id = d.id
-		WHERE d.full_path LIKE '%' || ? AND f.filename = ?
+		WHERE d.full_path = ? AND f.filename = ?
 		LIMIT 1
 	`, dirPath, fileName).Scan(&fileID)
 	return fileID, err

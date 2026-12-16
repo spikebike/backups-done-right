@@ -168,3 +168,74 @@ func TestListBackedUpFiles(t *testing.T) {
 		t.Fatalf("unexpected prefix result: %+v", filtered)
 	}
 }
+
+func TestFindRestorablePathsExactBoundaryAndBackupID(t *testing.T) {
+	ctx := context.Background()
+	database, err := clientdb.InitClientDB(":memory:")
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	_, err = database.Exec(`
+		INSERT INTO backups (id, start_time, status) VALUES
+		  (1, '2026-12-01 10:00:00', 'completed'),
+		  (2, '2026-12-02 10:00:00', 'completed');
+		INSERT INTO directories (id, full_path, first_seen, last_seen) VALUES
+		  (1, '/data/photos',          '2026-12-01 10:00:00', '2026-12-02 10:00:00'),
+		  (2, '/data/photos/2026',     '2026-12-01 10:00:00', '2026-12-02 10:00:00'),
+		  (3, '/data/photos_old',      '2026-12-01 10:00:00', '2026-12-02 10:00:00'),
+		  (4, '/mnt/data/photos',      '2026-12-01 10:00:00', '2026-12-02 10:00:00');
+		INSERT INTO files (id, dir_id, filename, deleted) VALUES
+		  (1, 1, 'a.jpg', 0),
+		  (2, 2, 'b.jpg', 0),
+		  (3, 2, 'later.jpg', 0),
+		  (4, 3, 'sibling.jpg', 0),
+		  (5, 4, 'other_mount.jpg', 0);
+		INSERT INTO file_versions (id, file_id, backup_id, mtime, size, hash_plain) VALUES
+		  (1, 1, 1, 100, 10, 'h1'),
+		  (2, 2, 1, 100, 10, 'h2'),
+		  (3, 3, 2, 200, 10, 'h3'),
+		  (4, 4, 1, 100, 10, 'h4'),
+		  (5, 5, 1, 100, 10, 'h5');
+	`)
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	// Latest restore of /data/photos must NOT include /data/photos_old or /mnt/data/photos.
+	gotLatest, err := FindRestorablePaths(database, ctx, "/data/photos", 0)
+	if err != nil {
+		t.Fatalf("FindRestorablePaths latest: %v", err)
+	}
+	wantLatest := []string{"/data/photos/a.jpg", "/data/photos/2026/b.jpg", "/data/photos/2026/later.jpg"}
+	if len(gotLatest) != len(wantLatest) {
+		t.Fatalf("latest paths = %v, want %v", gotLatest, wantLatest)
+	}
+	for i := range wantLatest {
+		if gotLatest[i] != wantLatest[i] {
+			t.Fatalf("latest[%d] = %q, want %q", i, gotLatest[i], wantLatest[i])
+		}
+	}
+
+	// Point-in-time restore (-b 1) must also exclude later.jpg (created only in backup #2).
+	gotB1, err := FindRestorablePaths(database, ctx, "/data/photos", 1)
+	if err != nil {
+		t.Fatalf("FindRestorablePaths b1: %v", err)
+	}
+	wantB1 := []string{"/data/photos/a.jpg", "/data/photos/2026/b.jpg"}
+	if len(gotB1) != len(wantB1) || gotB1[0] != wantB1[0] || gotB1[1] != wantB1[1] {
+		t.Fatalf("backup #1 paths = %v, want %v", gotB1, wantB1)
+	}
+
+	// CheckRestorableFile respects exact dir path and targetBackupID.
+	if cnt, _ := CheckRestorableFile(database, ctx, "/data/photos/2026", "later.jpg", 1); cnt != 0 {
+		t.Fatalf("expected later.jpg not restorable at backup #1, got count=%d", cnt)
+	}
+	if cnt, _ := CheckRestorableFile(database, ctx, "/data/photos/2026", "later.jpg", 2); cnt != 1 {
+		t.Fatalf("expected later.jpg restorable at backup #2, got count=%d", cnt)
+	}
+	if cnt, _ := CheckRestorableFile(database, ctx, "/data/photos", "other_mount.jpg", 0); cnt != 0 {
+		t.Fatalf("expected exact dir check not to match /mnt/data/photos, got count=%d", cnt)
+	}
+}
