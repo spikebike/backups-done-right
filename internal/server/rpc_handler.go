@@ -278,6 +278,7 @@ func (a *backupServerAdapter) ListPeers(ctx context.Context, call rpc.BackupServ
 		cp.SetSource(p.Source)
 		cp.SetRttMs(p.RTTMs)
 		cp.SetRejectionReason(p.RejectionReason)
+		cp.SetAvailableStorageBytes(p.AvailableStorageBytes)
 	}
 	return nil
 }
@@ -420,23 +421,28 @@ func (a *peerNodeAdapter) Announce(ctx context.Context, call rpc.PeerNode_announ
 	args := call.Args()
 	addr, _ := args.ListenAddress()
 	contact, _ := args.ContactInfo()
+	availBytes := args.AvailableStorageBytes()
 	// Incoming unsolicited peers default to source="dht" (is_manual=0) so they
 	// undergo adoption and the graduated trust ramp; ON CONFLICT preserves
 	// existing is_manual=1 / source="manual" for user-added peers.
 	peerID, err := a.engine.AnnouncePeer(ctx, a.clientPubKey, addr, contact, "dht")
 	if err == nil && peerID > 0 {
+		a.engine.RecordPeerAvailableStorage(ctx, peerID, availBytes)
+
 		callback := args.Callback()
 		if callback.IsValid() {
 			a.engine.RegisterActivePeer(peerID, callback.AddRef())
 
-			// 2. Reciprocal Announce: Tell the initiator who WE are.
+			// 2. Reciprocal Announce: Tell the initiator who WE are and our available storage headroom.
 			// We call this synchronously so the initiator's database is updated
 			// before this RPC returns success. We use a short timeout to prevent deadlocks.
+			myAvail := a.engine.AdvertisedAvailableStorage(ctx, a.clientPubKey)
 			subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			_, announceRel := callback.Announce(subCtx, func(p rpc.PeerNode_announce_Params) error {
 				p.SetListenAddress(a.engine.ListenAddress)
 				p.SetContactInfo(a.engine.ContactInfo)
+				p.SetAvailableStorageBytes(myAvail)
 				return nil
 			})
 			if announceRel != nil {

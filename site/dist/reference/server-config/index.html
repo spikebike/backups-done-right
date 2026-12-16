@@ -320,6 +320,12 @@
 <td>Hours an unreachable peer stays offline before <code dir="auto">RepairWorker</code> marks its pieces <code dir="auto">'lost'</code> and re-replicates them (<code dir="auto">peer_eviction_seconds</code> overrides in seconds for testing)</td>
 </tr>
 <tr>
+<td><code dir="auto">max_storage_gb</code></td>
+<td>int</td>
+<td>0</td>
+<td>Maximum total storage (in GB) used across local shards and hosted peer pieces (<code dir="auto">0</code> = unlimited). Remaining available headroom is advertised in peer <code dir="auto">Announce</code> handshakes (coarse power-of-2 bucket to untrusted peers, exact bytes to trusted peers, <code dir="auto">FULL</code> when reached) so peers skip full servers and prefer peers with free space.</td>
+</tr>
+<tr>
 <td><code dir="auto">untrusted_peer_upload_limit_mb</code></td>
 <td>int</td>
 <td>1024</td>

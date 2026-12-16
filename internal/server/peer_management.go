@@ -226,14 +226,15 @@ func (e *Engine) MaybeStartAdoption(ctx context.Context, peerID int64) {
 		ipAddr         string
 		pubKeyHex      string
 		rttMs          float64
+		availBytes     int64
 		status         string
 		adoptionStatus string
 	)
 	err := e.DB.QueryRowContext(ctx, `
-		SELECT is_manual, source, ip_address, public_key, rtt_ms, status, adoption_status
+		SELECT is_manual, source, ip_address, public_key, rtt_ms, available_storage_bytes, status, adoption_status
 		FROM peers
 		WHERE id = ?
-	`, peerID).Scan(&isManual, &source, &ipAddr, &pubKeyHex, &rttMs, &status, &adoptionStatus)
+	`, peerID).Scan(&isManual, &source, &ipAddr, &pubKeyHex, &rttMs, &availBytes, &status, &adoptionStatus)
 	if err != nil {
 		return
 	}
@@ -241,9 +242,21 @@ func (e *Engine) MaybeStartAdoption(ctx context.Context, peerID int64) {
 		return
 	}
 
-	// Only apply off-site RTT & subnet diversity gates to automatic DHT adoption;
-	// manually added peers bypass all limitations.
+	// Only apply off-site RTT, subnet diversity, and full-storage gates to automatic
+	// DHT adoption; manually added peers bypass all limitations.
 	if isManual == 0 && source == "dht" {
+		if availBytes < 0 {
+			reason := "Peer storage full (0 B available)"
+			_, _ = e.DB.ExecContext(ctx, `
+				UPDATE peers
+				SET status = 'rejected',
+				    adoption_status = 'rejected',
+				    rejection_reason = ?
+				WHERE id = ? AND adoption_status IN ('none', 'rejected')
+			`, reason, peerID)
+			log.Printf("Adoption: Rejecting DHT peer %d (%s): %s", peerID, ipAddr, reason)
+			return
+		}
 		var pid peer.ID
 		if p, perr := crypto.PeerIDFromPubKeyHex(pubKeyHex); perr == nil {
 			pid = p
@@ -584,6 +597,15 @@ func (e *Engine) AnnouncePeer(ctx context.Context, pubKeyHex, listenAddress, con
 	return e.GetPeerIDByPubKey(ctx, pubKeyHex)
 }
 
+// RecordPeerAvailableStorage stores a peer's advertised available storage bytes
+// (0 = unknown/uncapped, -1 = full, >0 = advertised headroom bytes).
+func (e *Engine) RecordPeerAvailableStorage(ctx context.Context, peerID int64, availableBytes int64) {
+	if e.DB == nil || peerID <= 0 {
+		return
+	}
+	_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET available_storage_bytes = ? WHERE id = ?", availableBytes, peerID)
+}
+
 type PeerDBInfo struct {
 	ID                  int64
 	Address             string
@@ -605,14 +627,15 @@ type PeerDBInfo struct {
 	ChallengesPassed    uint32
 	ConnectionsOk       uint32
 	IntegrityAttempts   uint32
-	RTTMs               float64
-	RejectionReason     string
+	RTTMs                 float64
+	RejectionReason       string
+	AvailableStorageBytes int64
 }
 
 func (e *Engine) ListPeers(ctx context.Context) ([]PeerDBInfo, error) {
 	// Query all peers from the registry.
 	// We include peers we dial out to AND peers that dial in to us.
-	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, status, first_seen, COALESCE(last_seen, ''), max_storage_size, current_storage_size, outbound_storage_size, inbound_bytes, outbound_bytes, contact_info, total_shards, current_shards, is_manual, source, rtt_ms, rejection_reason FROM peers ORDER BY last_seen DESC")
+	rows, err := e.DB.QueryContext(ctx, "SELECT id, ip_address, public_key, status, first_seen, COALESCE(last_seen, ''), max_storage_size, current_storage_size, outbound_storage_size, inbound_bytes, outbound_bytes, contact_info, total_shards, current_shards, is_manual, source, rtt_ms, rejection_reason, available_storage_bytes FROM peers ORDER BY last_seen DESC")
 	if err != nil {
 		return nil, err
 	}
@@ -621,7 +644,7 @@ func (e *Engine) ListPeers(ctx context.Context) ([]PeerDBInfo, error) {
 	var peers []PeerDBInfo
 	for rows.Next() {
 		var p PeerDBInfo
-		if err := rows.Scan(&p.ID, &p.Address, &p.PublicKey, &p.Status, &p.FirstSeen, &p.LastSeen, &p.MaxStorageSize, &p.CurrentStorageSize, &p.OutboundStorageSize, &p.InboundBytes, &p.OutboundBytes, &p.ContactInfo, &p.TotalShards, &p.CurrentShards, &p.IsManual, &p.Source, &p.RTTMs, &p.RejectionReason); err != nil {
+		if err := rows.Scan(&p.ID, &p.Address, &p.PublicKey, &p.Status, &p.FirstSeen, &p.LastSeen, &p.MaxStorageSize, &p.CurrentStorageSize, &p.OutboundStorageSize, &p.InboundBytes, &p.OutboundBytes, &p.ContactInfo, &p.TotalShards, &p.CurrentShards, &p.IsManual, &p.Source, &p.RTTMs, &p.RejectionReason, &p.AvailableStorageBytes); err != nil {
 			return nil, err
 		}
 		peers = append(peers, p)
@@ -697,11 +720,12 @@ func (e *Engine) GetOrDialPeer(ctx context.Context, peerID int64) (*CapnpPeerCli
 	// Register it so others can reuse this connection
 	e.RegisterActivePeer(peerID, client.clientStub.AddRef())
 
-	// Announce our own listener address so they can dial us back.
+	// Announce our own listener address and available storage headroom so they can dial us back.
 	if e.ListenAddress != "" {
 		cbHandler := NewRPCHandler(e, pubKeyHex)
 		cbNode := rpc.PeerNode(capnp.NewClient(cbHandler.NewServer()))
-		if err := client.Announce(ctx, e.ListenAddress, e.ContactInfo, cbNode); err != nil {
+		myAvail := e.AdvertisedAvailableStorage(ctx, pubKeyHex)
+		if err := client.Announce(ctx, e.ListenAddress, e.ContactInfo, myAvail, cbNode); err != nil {
 			log.Printf("Warning: failed to auto-announce to peer %d: %v", peerID, err)
 		}
 		cbNode.Release()

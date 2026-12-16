@@ -344,11 +344,12 @@ func (c *CapnpPeerClient) ListSpecialItems(ctx context.Context) ([]rpc.Metadata,
 	return pieces, nil
 }
 
-func (c *CapnpPeerClient) Announce(ctx context.Context, listenAddr, contactInfo string, callback rpc.PeerNode) error {
+func (c *CapnpPeerClient) Announce(ctx context.Context, listenAddr, contactInfo string, availableStorageBytes int64, callback rpc.PeerNode) error {
 	req, release := c.clientStub.Announce(ctx, func(p rpc.PeerNode_announce_Params) error {
 		p.SetListenAddress(listenAddr)
 		p.SetContactInfo(contactInfo)
 		p.SetCallback(callback)
+		p.SetAvailableStorageBytes(availableStorageBytes)
 		return nil
 	})
 	defer release()

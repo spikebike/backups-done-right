@@ -700,9 +700,9 @@ func main() {
 
 		header := func(title string) {
 			fmt.Printf("\n=== %s ===\n", title)
-			fmt.Printf("%-3s | %-20s | %-10s | %-7s | %-8s | %-11s | %-12s | %-10s | %-10s | %-7s | %-7s | %-20s | %-19s | %s\n",
-				"ID", "IP Address", "Status", "Source", "RTT", "Inbound Pcs", "Outbound Pcs", "Inbound MB", "Outbound MB", "Uptime", "Pass%", "Contact", "Last Seen", "Reason")
-			fmt.Println(strings.Repeat("-", 195))
+			fmt.Printf("%-3s | %-20s | %-10s | %-7s | %-8s | %-10s | %-11s | %-12s | %-10s | %-10s | %-7s | %-7s | %-20s | %-19s | %s\n",
+				"ID", "IP Address", "Status", "Source", "RTT", "Avail", "Inbound Pcs", "Outbound Pcs", "Inbound MB", "Outbound MB", "Uptime", "Pass%", "Contact", "Last Seen", "Reason")
+			fmt.Println(strings.Repeat("-", 208))
 		}
 
 		renderPeers := func(list []client.PeerMeta) {
@@ -718,8 +718,14 @@ func main() {
 				if p.RTTMs > 0 {
 					rttStr = fmt.Sprintf("%.1fms", p.RTTMs)
 				}
-				fmt.Printf("%-3d | %-20s | %-10s | %-7s | %-8s | %-11d | %-12d | %10.2f | %10.2f | %5.1f%% | %5.1f%% | %-20s | %-19s | %s\n",
-					p.ID, p.IPAddress, p.Status, p.Source, rttStr,
+				availStr := "-"
+				if p.AvailableStorageBytes < 0 {
+					availStr = "FULL"
+				} else if p.AvailableStorageBytes > 0 {
+					availStr = formatHumanBytes(uint64(p.AvailableStorageBytes))
+				}
+				fmt.Printf("%-3d | %-20s | %-10s | %-7s | %-8s | %-10s | %-11d | %-12d | %10.2f | %10.2f | %5.1f%% | %5.1f%% | %-20s | %-19s | %s\n",
+					p.ID, p.IPAddress, p.Status, p.Source, rttStr, availStr,
 					p.CurrentShards,
 					p.OutboundStorageSize/(256*1024*1024),
 					float64(p.InboundBytes)/(1024*1024),

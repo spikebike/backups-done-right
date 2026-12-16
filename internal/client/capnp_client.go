@@ -469,8 +469,9 @@ func (c *CapnpRPCClient) ListPeers(ctx context.Context) ([]PeerMeta, error) {
 			ChallengesPassed:    cp.ChallengesPassed(),
 			ConnectionsOk:       cp.ConnectionsOk(),
 			IntegrityAttempts:   cp.IntegrityAttempts(),
-			RTTMs:               cp.RttMs(),
-			RejectionReason:     rejectionReason,
+			RTTMs:                 cp.RttMs(),
+			RejectionReason:       rejectionReason,
+			AvailableStorageBytes: cp.AvailableStorageBytes(),
 		})
 	}
 	return peers, nil

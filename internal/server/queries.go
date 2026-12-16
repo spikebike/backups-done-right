@@ -39,6 +39,59 @@ func (e *Engine) CheckGlobalStorageLimit(ctx context.Context, additionalBytes in
 	return nil
 }
 
+// CoarseStorageBucket rounds positive available bytes down to a power-of-2
+// bucket (in GiB, MiB, or KiB) so untrusted peers receive an honest capacity
+// hint without leaking exact backup growth rates. Returns -1 when availBytes <= 0.
+func CoarseStorageBucket(availBytes int64) int64 {
+	if availBytes <= 0 {
+		return -1
+	}
+	const (
+		kib = int64(1024)
+		mib = int64(1024 * 1024)
+		gib = int64(1024 * 1024 * 1024)
+	)
+	unit := kib
+	switch {
+	case availBytes >= gib:
+		unit = gib
+	case availBytes >= mib:
+		unit = mib
+	case availBytes < kib:
+		return availBytes
+	}
+	n := availBytes / unit
+	var p int64 = 1
+	for p<<1 > 0 && p<<1 <= n {
+		p <<= 1
+	}
+	return p * unit
+}
+
+// AdvertisedAvailableStorage returns the available storage headroom this server
+// advertises to targetPeerPubKey in Announce RPCs:
+//   - 0  : no storage.max_storage_gb cap configured (uncapped)
+//   - -1 : storage.max_storage_gb is full (<= 0 bytes remaining)
+//   - >0 : exact remaining bytes for trusted peers, or CoarseStorageBucket(avail)
+//          for untrusted/new peers.
+func (e *Engine) AdvertisedAvailableStorage(ctx context.Context, targetPeerPubKey string) int64 {
+	if e.MaxStorageBytes <= 0 {
+		return 0
+	}
+	localTotal, peerTotal := e.GetTotalStorageUsed(ctx)
+	avail := e.MaxStorageBytes - (localTotal + peerTotal)
+	if avail <= 0 {
+		return -1
+	}
+	if targetPeerPubKey != "" && e.DB != nil {
+		var status string
+		if err := e.DB.QueryRowContext(ctx, "SELECT status FROM peers WHERE public_key = ?", targetPeerPubKey).Scan(&status); err == nil && status == "trusted" {
+			return avail
+		}
+	}
+	return CoarseStorageBucket(avail)
+}
+
 // --- Peer Queries ---
 
 // CountUploadedPiecesForPeer returns number of uploaded outbound_pieces for a peer.

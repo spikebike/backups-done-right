@@ -55,6 +55,7 @@
 | `max_open_shard_minutes` | int | 1440 | Maximum age (in minutes, default 24 hours) a partially filled open shard may stay unsealed even under steady trickle writes. Set to `0` to disable. |
 | `peer_grace_period_hours` | int | 12 | Hours an offline peer is spared trust-tier demotion during reboots or hardware repair (`peer_grace_period_seconds` overrides in seconds for testing) |
 | `peer_eviction_hours` | int | 24 | Hours an unreachable peer stays offline before `RepairWorker` marks its pieces `'lost'` and re-replicates them (`peer_eviction_seconds` overrides in seconds for testing) |
+| `max_storage_gb` | int | 0 | Maximum total storage (in GB) used across local shards and hosted peer pieces (`0` = unlimited). Remaining available headroom is advertised in peer `Announce` handshakes (coarse power-of-2 bucket to untrusted peers, exact bytes to trusted peers, `FULL` when reached) so peers skip full servers and prefer peers with free space. |
 | `untrusted_peer_upload_limit_mb` | int | 1024 | Max MB an untrusted peer may store. Set to 0 to reject all untrusted peers |
 
 ### s3 (nested under storage)

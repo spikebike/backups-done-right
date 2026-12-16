@@ -488,12 +488,12 @@ type PeerInfo capnp.Struct
 const PeerInfo_TypeID = 0xbdf02a5900aaac37
 
 func NewPeerInfo(s *capnp.Segment) (PeerInfo, error) {
-	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8})
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 96, PointerCount: 8})
 	return PeerInfo(st), err
 }
 
 func NewRootPeerInfo(s *capnp.Segment) (PeerInfo, error) {
-	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8})
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 96, PointerCount: 8})
 	return PeerInfo(st), err
 }
 
@@ -777,12 +777,20 @@ func (s PeerInfo) SetRejectionReason(v string) error {
 	return capnp.Struct(s).SetText(7, v)
 }
 
+func (s PeerInfo) AvailableStorageBytes() int64 {
+	return int64(capnp.Struct(s).Uint64(88))
+}
+
+func (s PeerInfo) SetAvailableStorageBytes(v int64) {
+	capnp.Struct(s).SetUint64(88, uint64(v))
+}
+
 // PeerInfo_List is a list of PeerInfo.
 type PeerInfo_List = capnp.StructList[PeerInfo]
 
 // NewPeerInfo creates a new list of PeerInfo.
 func NewPeerInfo_List(s *capnp.Segment, sz int32) (PeerInfo_List, error) {
-	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 88, PointerCount: 8}, sz)
+	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 96, PointerCount: 8}, sz)
 	return capnp.StructList[PeerInfo](l), err
 }
 
@@ -4181,7 +4189,7 @@ func (c PeerNode) Announce(ctx context.Context, params func(PeerNode_announce_Pa
 		},
 	}
 	if params != nil {
-		s.ArgsSize = capnp.ObjectSize{DataSize: 0, PointerCount: 3}
+		s.ArgsSize = capnp.ObjectSize{DataSize: 8, PointerCount: 3}
 		s.PlaceArgs = func(s capnp.Struct) error { return params(PeerNode_announce_Params(s)) }
 	}
 
@@ -5374,12 +5382,12 @@ type PeerNode_announce_Params capnp.Struct
 const PeerNode_announce_Params_TypeID = 0x970a3bec59172c39
 
 func NewPeerNode_announce_Params(s *capnp.Segment) (PeerNode_announce_Params, error) {
-	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 0, PointerCount: 3})
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 8, PointerCount: 3})
 	return PeerNode_announce_Params(st), err
 }
 
 func NewRootPeerNode_announce_Params(s *capnp.Segment) (PeerNode_announce_Params, error) {
-	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 0, PointerCount: 3})
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 8, PointerCount: 3})
 	return PeerNode_announce_Params(st), err
 }
 
@@ -5469,12 +5477,20 @@ func (s PeerNode_announce_Params) SetCallback(v PeerNode) error {
 	return capnp.Struct(s).SetPtr(2, in.ToPtr())
 }
 
+func (s PeerNode_announce_Params) AvailableStorageBytes() int64 {
+	return int64(capnp.Struct(s).Uint64(0))
+}
+
+func (s PeerNode_announce_Params) SetAvailableStorageBytes(v int64) {
+	capnp.Struct(s).SetUint64(0, uint64(v))
+}
+
 // PeerNode_announce_Params_List is a list of PeerNode_announce_Params.
 type PeerNode_announce_Params_List = capnp.StructList[PeerNode_announce_Params]
 
 // NewPeerNode_announce_Params creates a new list of PeerNode_announce_Params.
 func NewPeerNode_announce_Params_List(s *capnp.Segment, sz int32) (PeerNode_announce_Params_List, error) {
-	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 0, PointerCount: 3}, sz)
+	l, err := capnp.NewCompositeList(s, capnp.ObjectSize{DataSize: 8, PointerCount: 3}, sz)
 	return capnp.StructList[PeerNode_announce_Params](l), err
 }
 

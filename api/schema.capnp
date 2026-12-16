@@ -71,6 +71,7 @@ struct PeerInfo {
   outboundBytes @18 :UInt64;
   rttMs @19 :Float64;
   rejectionReason @20 :Text;
+  availableStorageBytes @21 :Int64;
 }
 
 struct ClientInfo {
@@ -137,7 +138,7 @@ interface PeerNode @0xfe39e0e15b88669f {
   listSpecialItems @4 () -> (items :List(TransferMetadata));
 
   # 6. Peer Discovery.
-  announce @5 (listenAddress :Text, contactInfo :Text, callback :PeerNode) -> (success :Bool, listenAddress :Text, contactInfo :Text);
+  announce @5 (listenAddress :Text, contactInfo :Text, callback :PeerNode, availableStorageBytes :Int64) -> (success :Bool, listenAddress :Text, contactInfo :Text);
 
   # 7. Retrieval: Retrieve specific pieces by their checksums.
   downloadItems @6 (checksums :List(Data)) -> (items :List(TransferData), missing :List(Data));

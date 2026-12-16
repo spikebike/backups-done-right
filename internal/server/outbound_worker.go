@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -363,7 +364,7 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 
 	for _, job := range jobs {
 		query := `
-			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size, p.rtt_ms
+			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size, p.rtt_ms, p.available_storage_bytes
 			FROM peers p
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ?
 		`
@@ -410,28 +411,35 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 		}
 
 		type candidatePeer struct {
-			id            int64
-			ipAddr        string
-			status        string
-			isManual      int
-			source        string
-			trustTier     int
-			maxStorageGB  int64
-			outboundBytes int64
-			rttMs         float64
+			id             int64
+			ipAddr         string
+			status         string
+			isManual       int
+			source         string
+			trustTier      int
+			maxStorageGB   int64
+			outboundBytes  int64
+			rttMs          float64
+			availableBytes int64
 		}
 		var candidates []candidatePeer
 		for cRows.Next() {
 			var c candidatePeer
-			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes, &c.rttMs); err == nil {
-				// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
-				if !job.IsMirrored && c.status == "trusted" {
-					effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
-					if effectiveQuota < 0 {
-						continue // Quarantined due to repeated cryptographic failures
+			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes, &c.rttMs, &c.availableBytes); err == nil {
+				if !job.IsMirrored {
+					// Skip peers advertising explicitly full (-1) or insufficient headroom for this piece.
+					if c.availableBytes < 0 || (c.availableBytes > 0 && c.availableBytes < job.Size) {
+						continue
 					}
-					if effectiveQuota > 0 && c.outboundBytes+job.Size > effectiveQuota {
-						continue // Peer must sustain more challenge passes before higher quota
+					// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
+					if c.status == "trusted" {
+						effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
+						if effectiveQuota < 0 {
+							continue // Quarantined due to repeated cryptographic failures
+						}
+						if effectiveQuota > 0 && c.outboundBytes+job.Size > effectiveQuota {
+							continue // Peer must sustain more challenge passes before higher quota
+						}
 					}
 				}
 				candidates = append(candidates, c)
@@ -443,9 +451,20 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 			continue
 		}
 
+		// Headroom score: uncapped/unknown (0) ranks alongside high capacity so unconfigured
+		// peers aren't starved; peers with explicitly advertised headroom rank descending.
+		availScore := func(avail int64) int64 {
+			if avail == 0 {
+				return math.MaxInt64
+			}
+			return avail
+		}
+
 		// When peer_prefer_lowest_rtt is enabled, rank candidates by lowest RTT
 		// above peer_min_rtt_ms first, then unknown RTT, then below-min-RTT peers
-		// (e.g. manually added LAN peers), preserving last_seen DESC on ties.
+		// (e.g. manually added LAN peers), using available storage headroom as tie-breaker
+		// (and preserving last_seen DESC when both tie). When RTT preference is disabled,
+		// prefer peers with the most available storage headroom first.
 		if e.PeerPreferLowestRTT {
 			rttTier := func(rtt float64) int {
 				if rtt > 0 && (e.PeerMinRTTMs <= 0 || rtt >= e.PeerMinRTTMs) {
@@ -461,11 +480,23 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 				if ti != tj {
 					return ti < tj
 				}
-				if ti == 0 {
+				if ti == 0 && candidates[i].rttMs != candidates[j].rttMs {
 					return candidates[i].rttMs < candidates[j].rttMs
 				}
-				if ti == 2 {
+				if ti == 2 && candidates[i].rttMs != candidates[j].rttMs {
 					return candidates[i].rttMs > candidates[j].rttMs
+				}
+				ai, aj := availScore(candidates[i].availableBytes), availScore(candidates[j].availableBytes)
+				if ai != aj {
+					return ai > aj
+				}
+				return false
+			})
+		} else {
+			sort.SliceStable(candidates, func(i, j int) bool {
+				ai, aj := availScore(candidates[i].availableBytes), availScore(candidates[j].availableBytes)
+				if ai != aj {
+					return ai > aj
 				}
 				return false
 			})

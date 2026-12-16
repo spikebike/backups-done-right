@@ -81,7 +81,8 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		is_manual INTEGER NOT NULL DEFAULT 0, -- 1 if explicitly added by user
 		source TEXT NOT NULL DEFAULT 'manual', -- 'manual' or 'dht'
 		rtt_ms REAL NOT NULL DEFAULT 0,
-		rejection_reason TEXT NOT NULL DEFAULT ''
+		rejection_reason TEXT NOT NULL DEFAULT '',
+		available_storage_bytes INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS clients (
@@ -272,6 +273,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rtt_ms REAL NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN rejection_reason TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN available_storage_bytes INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE clients ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE blob_owners ADD COLUMN deleted_at DATETIME")
 	_, _ = db.Exec("ALTER TABLE outbound_pieces ADD COLUMN piece_hash TEXT NOT NULL DEFAULT ''")
