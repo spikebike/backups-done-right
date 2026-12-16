@@ -289,6 +289,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trust_tier INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN trusted_since DATETIME")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_pass_streak INTEGER NOT NULL DEFAULT 0")
+	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_pass_count INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN challenge_fail_count INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN offline_since DATETIME")
 	_, _ = db.Exec("ALTER TABLE peers ADD COLUMN pq_public_key TEXT NOT NULL DEFAULT ''")

@@ -33,7 +33,7 @@
 | `parity_shards_k` | int | 4 | Number of parity shards for Reed-Solomon encoding |
 | `target_piece_size_mb` | int | 256 | Size of each distributed piece in MB. Total shard = `data_shards_n × target_piece_size_mb` |
 | `target_piece_size_bytes` | int64 | — | Optional exact byte override for sub-MB pieces (primarily for accelerated testing; overrides `target_piece_size_mb` when > 0) |
-| `challenges_per_piece` | int | 8 | Number of Proof-of-Storage fingerprints generated per piece at upload |
+| `challenges_per_piece` | int | 16 (or 8 with `keep_local_copy: true`) | Number of Proof-of-Storage fingerprints generated per piece at upload (defaults to `16` when `keep_local_copy: false` since local replenishment isn't available, or `8` when `keep_local_copy: true`) |
 
 ## storage
 | Parameter | Type | Default | Description |
@@ -119,6 +119,8 @@ Minimal bilateral storage contracts exchanged between peers via `NegotiateContra
 | `max_contract_days` | int | 30 | Maximum contract term ceiling in days when doubling duration (`max_contract_seconds` overrides in seconds for testing) |
 | `renewal_notice_pct` | int | 25 | Final percentage of the contract term during which renewals and penalty-free pre-expiry migrations occur (1–50) |
 | `check_interval_seconds` | int | 300 | How often `ContractWorker` sweeps for due renewals and departing-peer migrations (default 5 minutes) |
+| `min_uptime_pct` | int | 90 | Target uptime percentage per contract term (default `90` → `10%` allowed downtime: `2.4h` on a 1-day contract, `16.8h` on a 1-week contract, `3 days` on a 30-day contract). Peers exceeding this downtime have their pieces evicted for repair and step down a trust tier (swarm-relative so local outages never penalize peers). |
+| `max_crypto_fail_pct` | float | 0.1 | Maximum tolerated cryptographic challenge failure rate in percent (default `0.1%`, i.e. 1 in 1,000) so an isolated bad disk sector on a long-term peer is repaired without destroying trust. Failures exceeding this rate immediately demote to `trust_tier = 0` and permanently quarantine (`trust_tier = -1`, evacuating remaining pieces) at 3 strikes. |
 | `decoy_renewals` | int | 0 | Optional secret decoy trial: when `> 0`, new DHT peers receive randomized zero-disk XChaCha20 decoy pieces for `1..decoy_renewals` completed renewals before real RS shard pieces are assigned (`0` = disabled) |
 
 ## status_web

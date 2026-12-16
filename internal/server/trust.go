@@ -259,6 +259,34 @@ func parseSQLiteTime(raw string) time.Time {
 	return time.Time{}
 }
 
+// PeerAllowedDowntime returns the acceptable downtime budget for peerID based on
+// its bilateral contract duration and ContractMinUptimePct (default 90% => 10%
+// downtime: 2.4h on a 1d contract, 16.8h on a 1w contract, 3d on a 30d contract).
+// If peerID has no contract row (e.g., manual peer or legacy test), falls back
+// to PeerGracePeriod (when set) or PeerEvictionDuration.
+func (e *Engine) PeerAllowedDowntime(ctx context.Context, peerID int64) time.Duration {
+	minUptime := e.ContractMinUptimePct
+	if minUptime <= 0 || minUptime >= 100 {
+		minUptime = 90
+	}
+	if e.DB != nil && peerID > 0 {
+		var durSec int64
+		if err := e.DB.QueryRowContext(ctx,
+			"SELECT duration_seconds FROM peer_contracts WHERE peer_id = ? AND duration_seconds > 0",
+			peerID,
+		).Scan(&durSec); err == nil && durSec > 0 {
+			return (time.Duration(durSec) * time.Second * time.Duration(100-minUptime)) / 100
+		}
+	}
+	if e.PeerGracePeriod > 0 {
+		return e.PeerGracePeriod
+	}
+	if e.PeerEvictionDuration > 0 {
+		return e.PeerEvictionDuration
+	}
+	return 0
+}
+
 // updatePeerTrustOnChallenge adjusts a peer's challenge pass streak, failure
 // count, and graduated trust tier in response to a Proof-of-Storage result.
 func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, status string, now time.Time) {
@@ -268,15 +296,15 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 
 	var isManual int
 	var source string
-	var trustTier, passStreak, failCount int
+	var trustTier, passStreak, passCount, failCount int
 	var trustedSince sql.NullString
 	var firstSeen sql.NullString
 	var offlineSince sql.NullString
 
 	err := e.DB.QueryRowContext(ctx, `
-		SELECT is_manual, source, trust_tier, challenge_pass_streak, challenge_fail_count, trusted_since, first_seen, offline_since
+		SELECT is_manual, source, trust_tier, challenge_pass_streak, challenge_pass_count, challenge_fail_count, trusted_since, first_seen, offline_since
 		FROM peers WHERE id = ?
-	`, peerID).Scan(&isManual, &source, &trustTier, &passStreak, &failCount, &trustedSince, &firstSeen, &offlineSince)
+	`, peerID).Scan(&isManual, &source, &trustTier, &passStreak, &passCount, &failCount, &trustedSince, &firstSeen, &offlineSince)
 	if err != nil {
 		return
 	}
@@ -290,6 +318,7 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 	switch status {
 	case "pass":
 		passStreak++
+		passCount++
 		newTier := trustTier
 		if isDHTPeer && trustTier >= 0 {
 			evaluated := EvaluateTrustTierWithRules(e.TrustTiers, since, passStreak, now.UTC())
@@ -299,27 +328,52 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			}
 		}
 		_, _ = e.DB.ExecContext(ctx,
-			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ?, offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
-			passStreak, newTier, peerID)
+			"UPDATE peers SET challenge_pass_streak = ?, challenge_pass_count = ?, trust_tier = ?, offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
+			passStreak, passCount, newTier, peerID)
 
 	case "ok":
-		// Successful upload/contact clears any offline grace-period tracking.
+		// Successful upload/contact clears any offline tracking.
 		_, _ = e.DB.ExecContext(ctx,
 			"UPDATE peers SET offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
 			peerID)
 
 	case "fail":
-		// Cryptographic proof that the peer returned wrong/corrupted bytes (no grace period).
-		passStreak = 0
+		// Cryptographic mismatch (the corrupted piece itself is already marked 'lost' for repair).
+		// Allow an isolated sector-corruption tolerance up to ContractMaxCryptoFailPct (default 0.1%)
+		// for established peers with high pass counts; anything above 0.1% demotes immediately and
+		// quarantines permanently (trust_tier = -1) after MaxCryptoFailsBeforeQuarantine (3) strikes.
 		failCount++
+		totalIntegrity := passCount + failCount
+		failPct := float64(failCount) * 100.0 / float64(totalIntegrity)
+		maxFailPct := e.ContractMaxCryptoFailPct
+		if maxFailPct <= 0 {
+			maxFailPct = 0.1
+		}
+
+		if failPct <= maxFailPct {
+			log.Printf("TrustRamp: Peer %d had isolated cryptographic failure (%d/%d = %.3f%% <= %.2f%% tolerance); piece repaired, trust_tier=%d preserved",
+				peerID, failCount, totalIntegrity, failPct, maxFailPct, trustTier)
+			_, _ = e.DB.ExecContext(ctx,
+				"UPDATE peers SET challenge_fail_count = ?, offline_since = NULL WHERE id = ?",
+				failCount, peerID)
+			return
+		}
+
+		passStreak = 0
 		newTier := trustTier
 		if isDHTPeer {
 			if failCount >= MaxCryptoFailsBeforeQuarantine {
 				newTier = TrustTierQuarantined
-				log.Printf("TrustRamp: Peer %d QUARANTINED after %d cryptographic challenge failures", peerID, failCount)
+				log.Printf("TrustRamp: Peer %d QUARANTINED after %d cryptographic challenge failures (%.2f%% > %.2f%%)",
+					peerID, failCount, failPct, maxFailPct)
+				// Evacuate all remaining pieces off the quarantined peer via non_renewing migration.
+				_, _ = e.DB.ExecContext(ctx,
+					"UPDATE peer_contracts SET status = ? WHERE peer_id = ? AND status = ?",
+					ContractStatusNonRenewing, peerID, ContractStatusActive)
 			} else {
 				newTier = 0
-				log.Printf("TrustRamp: Peer %d demoted to trust_tier=0 after cryptographic challenge failure (%d/%d)", peerID, failCount, MaxCryptoFailsBeforeQuarantine)
+				log.Printf("TrustRamp: Peer %d demoted to trust_tier=0 after cryptographic challenge failure (%d/%d, %.2f%% > %.2f%%)",
+					peerID, failCount, MaxCryptoFailsBeforeQuarantine, failPct, maxFailPct)
 			}
 		}
 		_, _ = e.DB.ExecContext(ctx,
@@ -329,7 +383,7 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 	case "unavailable":
 		// Swarm-relative liveness guard: do not punish a peer during our own local
 		// connectivity outage. If we have >= 2 trusted peers and NO other trusted peer
-		// has been reachable recently (within PeerGracePeriod or 10m), treat as local outage.
+		// has been reachable recently, treat as local outage.
 		if e.isLikelyLocalOutage(ctx, peerID, now) {
 			if e.Verbose {
 				log.Printf("TrustRamp: Skipping unavailability penalty for peer %d (all other trusted peers also unreachable — likely local outage)", peerID)
@@ -337,29 +391,30 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			return
 		}
 
-		// Track when this outage started so brief hardware repairs / reboots
-		// within PeerGracePeriod do not unfairly wipe a peer's trust tier.
+		// Contract-scaled downtime allowance (default 10% of contract duration = 90% uptime):
+		// e.g., 2.4h on 1d contract, 16.8h on 1w contract, 3d on 30d contract.
 		offAt := parseSQLiteTime(offlineSince.String)
 		if offAt.IsZero() {
 			offAt = now.UTC()
 			_, _ = e.DB.ExecContext(ctx, "UPDATE peers SET offline_since = ? WHERE id = ?", formatSQLiteTime(offAt), peerID)
 		}
 
-		if e.PeerGracePeriod > 0 && now.UTC().Sub(offAt) < e.PeerGracePeriod {
+		allowed := e.PeerAllowedDowntime(ctx, peerID)
+		if allowed > 0 && now.UTC().Sub(offAt) < allowed {
 			if e.Verbose {
-				log.Printf("TrustRamp: Peer %d unavailable (%s / %s grace period) — preserving trust_tier=%d",
-					peerID, now.UTC().Sub(offAt).Round(time.Second), e.PeerGracePeriod, trustTier)
+				log.Printf("TrustRamp: Peer %d unavailable (%s / %s allowed downtime) — preserving trust_tier=%d",
+					peerID, now.UTC().Sub(offAt).Round(time.Second), allowed.Round(time.Second), trustTier)
 			}
 			return
 		}
 
-		// Grace period elapsed: reset streak and step down one tier (floored at 0)
-		// so prolonged outages gradually reduce a peer's trust allocation.
+		// Exceeded allowed downtime budget: reset streak and step down one tier (floored at 0).
 		passStreak = 0
 		newTier := trustTier
 		if isDHTPeer && newTier > 0 {
 			newTier--
-			log.Printf("TrustRamp: Peer %d stepped down to trust_tier=%d after unavailability past grace period", peerID, newTier)
+			log.Printf("TrustRamp: Peer %d stepped down to trust_tier=%d after exceeding allowed downtime (%s)",
+				peerID, newTier, allowed.Round(time.Second))
 		}
 		_, _ = e.DB.ExecContext(ctx,
 			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",
@@ -382,7 +437,7 @@ func (e *Engine) isLikelyLocalOutage(ctx context.Context, excludePeerID int64, n
 		return false // Only 1 trusted peer (or query error): cannot distinguish via swarm
 	}
 
-	window := e.PeerGracePeriod
+	window := e.PeerAllowedDowntime(ctx, excludePeerID)
 	if window <= 0 {
 		window = 10 * time.Minute
 	}

@@ -357,3 +357,132 @@ func TestOfflineGracePeriodPreservesTrustTierThenDemotesAfterExpiry(t *testing.T
 		t.Fatalf("after 13h outage past 12h grace period: expected tier=1 streak=0, got tier=%d streak=%d", tier, streak)
 	}
 }
+
+func TestContractScaledDowntimeAllowanceAndEviction(t *testing.T) {
+	ctx := context.Background()
+	db, err := InitDB(filepath.Join(t.TempDir(), "contract_uptime.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	e := NewEngine(EngineConfig{
+		DB:                   db,
+		BlobStoreDir:         filepath.Join(t.TempDir(), "blobs"),
+		SpoolDir:             filepath.Join(t.TempDir(), "spool"),
+		QueueDir:             filepath.Join(t.TempDir(), "queue"),
+		ContractMinUptimePct: 90,
+	})
+	defer e.Wait()
+
+	now := time.Now().UTC()
+	// Peer 1: 1-week contract -> 10% downtime = 16.8h
+	// Peer 2: 30-day contract -> 10% downtime = 72h (3 days)
+	// Peer 3: healthy fresh peer so swarm-relative liveness guard knows local network is UP!
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO peers (id, public_key, ip_address, status, is_manual, source, trust_tier, challenge_pass_streak, last_seen) VALUES
+			(1, 'pk-week',    '/ip4/203.0.113.1/tcp/8080', 'trusted', 0, 'dht', 2, 20, ?),
+			(2, 'pk-month',   '/ip4/203.0.113.2/tcp/8080', 'trusted', 0, 'dht', 4, 200, ?),
+			(3, 'pk-healthy', '/ip4/203.0.113.3/tcp/8080', 'trusted', 0, 'dht', 4, 200, ?);
+		INSERT INTO peer_contracts (peer_id, quota_bytes, duration_seconds, started_at, expires_at, status) VALUES
+			(1, 4294967296, 604800,  ?, ?, 'active'),
+			(2, 8589934592, 2592000, ?, ?, 'active');
+		INSERT INTO shards (id, status, size, mirrored) VALUES (1, 'sealed', 2048, 0);
+		INSERT INTO outbound_pieces (shard_id, piece_index, peer_id, status, piece_hash) VALUES
+			(1, 0, 1, 'uploaded', 'h1'),
+			(1, 1, 2, 'uploaded', 'h2');
+	`, formatSQLiteTime(now.Add(-20*time.Hour)), formatSQLiteTime(now.Add(-20*time.Hour)), formatSQLiteTime(now),
+		formatSQLiteTime(now), formatSQLiteTime(now.Add(7*24*time.Hour)),
+		formatSQLiteTime(now), formatSQLiteTime(now.Add(30*24*time.Hour)))
+	if err != nil {
+		t.Fatalf("seed db: %v", err)
+	}
+
+	if got := e.PeerAllowedDowntime(ctx, 1); got != 60480*time.Second {
+		t.Fatalf("1-week peer allowed downtime = %v, want 16.8h (60480s)", got)
+	}
+	if got := e.PeerAllowedDowntime(ctx, 2); got != 72*time.Hour {
+		t.Fatalf("30-day peer allowed downtime = %v, want 72h", got)
+	}
+
+	// Both Peer 1 and Peer 2 have been unseen for 20h:
+	// - Peer 1 (16.8h budget) MUST have its piece evicted ('lost') by RepairWorker.
+	// - Peer 2 (72h budget) MUST keep its piece ('uploaded')!
+	e.TriggerRepair(ctx)
+
+	var st1, st2 string
+	_ = db.QueryRowContext(ctx, "SELECT status FROM outbound_pieces WHERE shard_id = 1 AND piece_index = 0 AND peer_id = 1").Scan(&st1)
+	_ = db.QueryRowContext(ctx, "SELECT status FROM outbound_pieces WHERE shard_id = 1 AND piece_index = 1 AND peer_id = 2").Scan(&st2)
+	if st1 != "lost" {
+		t.Fatalf("expected 1-week peer unseen for 20h (>16.8h) to be evicted ('lost'), got %q", st1)
+	}
+	if st2 != "uploaded" {
+		t.Fatalf("expected 30-day peer unseen for 20h (<72h) to remain 'uploaded', got %q", st2)
+	}
+}
+
+func TestProportionalCryptoFailToleranceAndQuarantineEvacuation(t *testing.T) {
+	ctx := context.Background()
+	db, err := InitDB(filepath.Join(t.TempDir(), "bitrot.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	e := NewEngine(EngineConfig{
+		DB:                       db,
+		BlobStoreDir:             filepath.Join(t.TempDir(), "blobs"),
+		SpoolDir:                 filepath.Join(t.TempDir(), "spool"),
+		QueueDir:                 filepath.Join(t.TempDir(), "queue"),
+		ContractMaxCryptoFailPct: 0.1, // 0.1% honest sector-corruption tolerance
+	})
+	defer e.Wait()
+
+	now := time.Now().UTC()
+	// Veteran peer with 2,000 lifetime passes at trust_tier=4 and an active 30-day contract.
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO peers (id, public_key, ip_address, status, is_manual, source, trust_tier, challenge_pass_streak, challenge_pass_count, challenge_fail_count, trusted_since)
+		VALUES (1, 'pk-vet', '/ip4/203.0.113.5/tcp/8080', 'trusted', 0, 'dht', 4, 200, 2000, 0, ?);
+		INSERT INTO peer_contracts (peer_id, quota_bytes, duration_seconds, started_at, expires_at, status)
+		VALUES (1, 8796093022208, 2592000, ?, ?, 'active');
+	`, formatSQLiteTime(now.Add(-30*24*time.Hour)), formatSQLiteTime(now), formatSQLiteTime(now.Add(30*24*time.Hour)))
+	if err != nil {
+		t.Fatalf("seed veteran: %v", err)
+	}
+
+	// 1st corrupted sector: 1 / 2001 = 0.05% <= 0.1% -> veteran keeps trust_tier=4!
+	e.updatePeerTrustOnChallenge(ctx, 1, "fail", now)
+	var tier, fails int
+	_ = db.QueryRowContext(ctx, "SELECT trust_tier, challenge_fail_count FROM peers WHERE id = 1").Scan(&tier, &fails)
+	if tier != 4 || fails != 1 {
+		t.Fatalf("after 1 isolated bitrot (0.05%% <= 0.1%%): expected tier=4 fails=1, got tier=%d fails=%d", tier, fails)
+	}
+
+	// 2nd fail: 2 / 2002 = 0.0999% <= 0.1% -> still tolerated.
+	e.updatePeerTrustOnChallenge(ctx, 1, "fail", now)
+	_ = db.QueryRowContext(ctx, "SELECT trust_tier, challenge_fail_count FROM peers WHERE id = 1").Scan(&tier, &fails)
+	if tier != 4 || fails != 2 {
+		t.Fatalf("after 2nd fail (0.0999%% <= 0.1%%): expected tier=4 fails=2, got tier=%d fails=%d", tier, fails)
+	}
+
+	// 3rd fail: 3 / 2003 = 0.15% > 0.1% AND fails == 3 -> QUARANTINED (-1) permanently & contract set to non_renewing!
+	e.updatePeerTrustOnChallenge(ctx, 1, "fail", now)
+	var cStatus string
+	_ = db.QueryRowContext(ctx, "SELECT trust_tier, challenge_fail_count FROM peers WHERE id = 1").Scan(&tier, &fails)
+	_ = db.QueryRowContext(ctx, "SELECT status FROM peer_contracts WHERE peer_id = 1").Scan(&cStatus)
+	if tier != TrustTierQuarantined || fails != 3 {
+		t.Fatalf("after 3rd fail (0.15%% > 0.1%%): expected quarantined (-1)/3, got tier=%d fails=%d", tier, fails)
+	}
+	if cStatus != ContractStatusNonRenewing {
+		t.Fatalf("expected quarantined peer's contract to flip to 'non_renewing' for evacuation, got %q", cStatus)
+	}
+
+	// Verify a quarantined peer can NEVER climb back up even after subsequent passes.
+	for i := 0; i < 20; i++ {
+		e.updatePeerTrustOnChallenge(ctx, 1, "pass", now)
+	}
+	_ = db.QueryRowContext(ctx, "SELECT trust_tier FROM peers WHERE id = 1").Scan(&tier)
+	if tier != TrustTierQuarantined {
+		t.Fatalf("quarantined peer must never regain trust_tier, got %d", tier)
+	}
+}

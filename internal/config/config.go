@@ -196,8 +196,10 @@ type ServerConfig struct {
 		MaxContractDays        int `yaml:"max_contract_days"`        // Max contract duration ceiling on renewal doubling (default 30 days)
 		MaxContractSeconds     int `yaml:"max_contract_seconds"`     // Optional seconds override for accelerated testing
 		RenewalNoticePct       int `yaml:"renewal_notice_pct"`       // Renew/migrate during final N% of term (default 25)
-		CheckIntervalSeconds   int `yaml:"check_interval_seconds"`   // Contract worker poll interval (default 300s)
-		DecoyRenewals          int `yaml:"decoy_renewals"`           // Optional secret decoy renewals before trusting new DHT peers with real shards (default 0 = disabled)
+		CheckIntervalSeconds   int     `yaml:"check_interval_seconds"`   // Contract worker poll interval (default 300s)
+		MinUptimePct           int     `yaml:"min_uptime_pct"`           // Target uptime % per contract term (default 90 => 10% allowed downtime: 2.4h/1d, 16.8h/1w, 3d/30d)
+		MaxCryptoFailPct       float64 `yaml:"max_crypto_fail_pct"`      // Max tolerated cryptographic challenge fail rate % for isolated sector corruption (default 0.1)
+		DecoyRenewals          int     `yaml:"decoy_renewals"`           // Optional secret decoy renewals before trusting new DHT peers with real shards (default 0 = disabled)
 	} `yaml:"contracts"`
 
 	StatusWeb struct {

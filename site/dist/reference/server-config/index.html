@@ -201,8 +201,8 @@
 <tr>
 <td><code dir="auto">challenges_per_piece</code></td>
 <td>int</td>
-<td>8</td>
-<td>Number of Proof-of-Storage fingerprints generated per piece at upload</td>
+<td>16 (or 8 with <code dir="auto">keep_local_copy: true</code>)</td>
+<td>Number of Proof-of-Storage fingerprints generated per piece at upload (defaults to <code dir="auto">16</code> when <code dir="auto">keep_local_copy: false</code> since local replenishment isn’t available, or <code dir="auto">8</code> when <code dir="auto">keep_local_copy: true</code>)</td>
 </tr>
 </tbody>
 </table>
@@ -587,6 +587,18 @@
 <td>int</td>
 <td>300</td>
 <td>How often <code dir="auto">ContractWorker</code> sweeps for due renewals and departing-peer migrations (default 5 minutes)</td>
+</tr>
+<tr>
+<td><code dir="auto">min_uptime_pct</code></td>
+<td>int</td>
+<td>90</td>
+<td>Target uptime percentage per contract term (default <code dir="auto">90</code> → <code dir="auto">10%</code> allowed downtime: <code dir="auto">2.4h</code> on a 1-day contract, <code dir="auto">16.8h</code> on a 1-week contract, <code dir="auto">3 days</code> on a 30-day contract). Peers exceeding this downtime have their pieces evicted for repair and step down a trust tier (swarm-relative so local outages never penalize peers).</td>
+</tr>
+<tr>
+<td><code dir="auto">max_crypto_fail_pct</code></td>
+<td>float</td>
+<td>0.1</td>
+<td>Maximum tolerated cryptographic challenge failure rate in percent (default <code dir="auto">0.1%</code>, i.e. 1 in 1,000) so an isolated bad disk sector on a long-term peer is repaired without destroying trust. Failures exceeding this rate immediately demote to <code dir="auto">trust_tier = 0</code> and permanently quarantine (<code dir="auto">trust_tier = -1</code>, evacuating remaining pieces) at 3 strikes.</td>
 </tr>
 <tr>
 <td><code dir="auto">decoy_renewals</code></td>

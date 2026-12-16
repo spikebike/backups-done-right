@@ -36,26 +36,42 @@ func (e *Engine) runRepairCycle(ctx context.Context) {
 		log.Println("RepairWorker: Starting swarm health check...")
 	}
 
-	// 1. Identify "Dead" Peers and mark their pieces as lost.
-	// A peer is dead if it hasn't been seen for PeerEvictionDuration (default 24h).
-	evictionSecs := int64(e.PeerEvictionDuration.Seconds())
-	if evictionSecs <= 0 {
+	// 1. Identify peers that exceeded their contract-scaled downtime budget (default 10%
+	// of contract duration = 90% uptime: 2.4h on 1d, 16.8h on 1w, 3d on 30d; falling back
+	// to PeerEvictionDuration for uncontracted peers) and mark their pieces as 'lost'.
+	defaultEvictionSecs := int64(e.PeerEvictionDuration.Seconds())
+	if defaultEvictionSecs <= 0 {
 		if e.PeerEvictionHours > 0 {
-			evictionSecs = int64(e.PeerEvictionHours) * 3600
+			defaultEvictionSecs = int64(e.PeerEvictionHours) * 3600
 		} else {
-			evictionSecs = 24 * 3600
+			defaultEvictionSecs = 24 * 3600
 		}
 	}
+	minUptime := e.ContractMinUptimePct
+	if minUptime <= 0 || minUptime >= 100 {
+		minUptime = 90
+	}
+	allowedPct := 100 - minUptime
+
 	_, err := e.DB.ExecContext(ctx, `
-		UPDATE outbound_pieces 
-		SET status = 'lost' 
-		WHERE status = 'uploaded' 
+		UPDATE outbound_pieces
+		SET status = 'lost'
+		WHERE status = 'uploaded'
 		AND peer_id IN (
-			SELECT id FROM peers 
-			WHERE last_seen < datetime('now', '-' || ? || ' seconds')
-			AND status != 'blocked'
+			SELECT p.id
+			FROM peers p
+			LEFT JOIN peer_contracts pc ON pc.peer_id = p.id
+			WHERE p.status != 'blocked'
+			  AND p.last_seen IS NOT NULL
+			  AND p.last_seen < datetime('now', '-' || (
+				CASE
+					WHEN pc.duration_seconds IS NOT NULL AND pc.duration_seconds > 0
+						THEN MAX(1, (pc.duration_seconds * ?) / 100)
+					ELSE ?
+				END
+			  ) || ' seconds')
 		)
-	`, evictionSecs)
+	`, allowedPct, defaultEvictionSecs)
 	if err != nil {
 		log.Printf("RepairWorker: failed to evict dead peers: %v", err)
 	}

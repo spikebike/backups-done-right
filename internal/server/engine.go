@@ -79,9 +79,11 @@ type Engine struct {
 	ContractInitialPieces   int
 	ContractInitialDuration time.Duration
 	ContractMaxDuration     time.Duration
-	ContractRenewalNotice   int // Percentage (1-50, default 25)
-	ContractCheckInterval   time.Duration
-	ContractDecoyRenewals   int // Max secret decoy renewals before trusting new DHT peers with real shards (0 = disabled)
+	ContractRenewalNotice    int     // Percentage (1-50, default 25)
+	ContractCheckInterval    time.Duration
+	ContractMinUptimePct     int     // Default 90 (10% allowed downtime per contract term)
+	ContractMaxCryptoFailPct float64 // Default 0.1 (0.1% bitrot tolerance before demotion/quarantine)
+	ContractDecoyRenewals    int     // Max secret decoy renewals before trusting new DHT peers with real shards (0 = disabled)
 	// Worker Intervals & Auto-Seal
 	OutboundInterval     time.Duration
 	ChallengeInterval    time.Duration
@@ -184,9 +186,11 @@ type EngineConfig struct {
 	ContractInitialPieces   int
 	ContractInitialDuration time.Duration
 	ContractMaxDuration     time.Duration
-	ContractRenewalNotice   int
-	ContractCheckInterval   time.Duration
-	ContractDecoyRenewals   int
+	ContractRenewalNotice    int
+	ContractCheckInterval    time.Duration
+	ContractMinUptimePct     int
+	ContractMaxCryptoFailPct float64
+	ContractDecoyRenewals    int
 	OutboundInterval        time.Duration
 	ChallengeInterval       time.Duration
 	DiscoveryInterval       time.Duration
@@ -227,7 +231,11 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.MaxConcurrentStreams = p2p.DefaultMaxConcurrentStreams()
 	}
 	if cfg.ChallengesPerPiece <= 0 {
-		cfg.ChallengesPerPiece = 8
+		if cfg.KeepLocalCopy {
+			cfg.ChallengesPerPiece = 8
+		} else {
+			cfg.ChallengesPerPiece = 16 // Double pre-sampled challenges when local copy is deleted after P2P sync
+		}
 	}
 	if cfg.WasteThreshold <= 0 {
 		cfg.WasteThreshold = 0.25 // Repack sealed shards when >= 25% wasted (< 75% live)
@@ -351,6 +359,14 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if contractCheckInterval <= 0 {
 		contractCheckInterval = 5 * time.Minute
 	}
+	contractMinUptimePct := cfg.ContractMinUptimePct
+	if contractMinUptimePct <= 0 || contractMinUptimePct >= 100 {
+		contractMinUptimePct = 90 // 10% allowed downtime per contract term
+	}
+	contractMaxCryptoFailPct := cfg.ContractMaxCryptoFailPct
+	if contractMaxCryptoFailPct <= 0 {
+		contractMaxCryptoFailPct = 0.1 // 0.1% tolerated isolated sector corruption
+	}
 
 	return &Engine{
 		DB:                         cfg.DB,
@@ -405,6 +421,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		ContractMaxDuration:        contractMaxDur,
 		ContractRenewalNotice:      contractRenewalNotice,
 		ContractCheckInterval:      contractCheckInterval,
+		ContractMinUptimePct:       contractMinUptimePct,
+		ContractMaxCryptoFailPct:   contractMaxCryptoFailPct,
 		ContractDecoyRenewals:      cfg.ContractDecoyRenewals,
 		OutboundInterval:           outboundInterval,
 		ChallengeInterval:          challengeInterval,

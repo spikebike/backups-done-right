@@ -214,7 +214,11 @@ func main() {
 
 	challengesPerPiece := cfg.ErasureCoding.ChallengesPerPiece
 	if challengesPerPiece <= 0 {
-		challengesPerPiece = 8
+		if cfg.Storage.KeepLocalCopy {
+			challengesPerPiece = 8
+		} else {
+			challengesPerPiece = 16
+		}
 	}
 
 	keepDeletedMinutes := cfg.Storage.KeepDeletedMinutes
@@ -404,6 +408,8 @@ func main() {
 		ContractMaxDuration:        contractMaxDur,
 		ContractRenewalNotice:      cfg.Contracts.RenewalNoticePct,
 		ContractCheckInterval:      time.Duration(cfg.Contracts.CheckIntervalSeconds) * time.Second,
+		ContractMinUptimePct:       cfg.Contracts.MinUptimePct,
+		ContractMaxCryptoFailPct:   cfg.Contracts.MaxCryptoFailPct,
 		ContractDecoyRenewals:      cfg.Contracts.DecoyRenewals,
 		OutboundInterval:           time.Duration(cfg.Workers.OutboundIntervalSeconds) * time.Second,
 		ChallengeInterval:          time.Duration(cfg.Workers.ChallengeIntervalSeconds) * time.Second,
