@@ -62,7 +62,8 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 	// 1. Replenish the pool if we have local copies of shards
 	e.replenishPool(ctx)
 
-	// 2. Pick ONE random challenge from the pool of uploaded pieces.
+	// 2. Pick ONE random challenge from the pool of uploaded pieces, skipping any
+	// peer still within its post-pass ChallengeCooldown window (default 10m; 0 = disabled).
 	// On half of cycles, prioritize DHT-adopted peers still climbing the
 	// graduated trust ramp so newcomers are verified aggressively while
 	// probationary (falling back to all peers if none are ramping).
@@ -75,6 +76,12 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 		WHERE op.status = 'uploaded'
 		  AND p.status != 'blocked'
 	`
+	var baseArgs []any
+	if e.ChallengeCooldown > 0 {
+		cutoff := formatSQLiteTime(time.Now().UTC().Add(-e.ChallengeCooldown))
+		baseQuery += " AND (p.last_challenge_pass_at IS NULL OR p.last_challenge_pass_at <= ?)"
+		baseArgs = append(baseArgs, cutoff)
+	}
 
 	var ch pendingChallenge
 	var err error = sql.ErrNoRows
@@ -84,12 +91,13 @@ func (e *Engine) runChallengeCycle(ctx context.Context) {
 		ORDER BY RANDOM()
 		LIMIT 1
 		`
-		err = e.DB.QueryRowContext(ctx, probQuery, TrustTierMax).Scan(
+		probArgs := append(append([]any{}, baseArgs...), TrustTierMax)
+		err = e.DB.QueryRowContext(ctx, probQuery, probArgs...).Scan(
 			&ch.challengeID, &ch.shardID, &ch.pieceIndex, &ch.peerID,
 			&ch.offset, &ch.expectedData, &ch.hashHex, &ch.peerAddr, &ch.peerPubKeyHex)
 	}
 	if err == sql.ErrNoRows {
-		err = e.DB.QueryRowContext(ctx, baseQuery+" ORDER BY RANDOM() LIMIT 1").Scan(
+		err = e.DB.QueryRowContext(ctx, baseQuery+" ORDER BY RANDOM() LIMIT 1", baseArgs...).Scan(
 			&ch.challengeID, &ch.shardID, &ch.pieceIndex, &ch.peerID,
 			&ch.offset, &ch.expectedData, &ch.hashHex, &ch.peerAddr, &ch.peerPubKeyHex)
 	}

@@ -328,8 +328,8 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			}
 		}
 		_, _ = e.DB.ExecContext(ctx,
-			"UPDATE peers SET challenge_pass_streak = ?, challenge_pass_count = ?, trust_tier = ?, offline_since = NULL, last_seen = CURRENT_TIMESTAMP WHERE id = ?",
-			passStreak, passCount, newTier, peerID)
+			"UPDATE peers SET challenge_pass_streak = ?, challenge_pass_count = ?, trust_tier = ?, offline_since = NULL, last_seen = CURRENT_TIMESTAMP, last_challenge_pass_at = ? WHERE id = ?",
+			passStreak, passCount, newTier, formatSQLiteTime(now.UTC()), peerID)
 
 	case "ok":
 		// Successful upload/contact clears any offline tracking.

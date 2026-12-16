@@ -3,11 +3,16 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
+	"p2p-backup/internal/config"
 )
 
 func TestNextAdoptionCheckDelayUnpredictableAndBounded(t *testing.T) {
@@ -484,5 +489,99 @@ func TestProportionalCryptoFailToleranceAndQuarantineEvacuation(t *testing.T) {
 	_ = db.QueryRowContext(ctx, "SELECT trust_tier FROM peers WHERE id = 1").Scan(&tier)
 	if tier != TrustTierQuarantined {
 		t.Fatalf("quarantined peer must never regain trust_tier, got %d", tier)
+	}
+}
+
+func TestBlockRetrievalCountsAsChallengePassAndRespectsCooldown(t *testing.T) {
+	// 1. Config default (10m) vs explicit 0 (disabled for testing).
+	var defCfg config.ServerConfig
+	if err := yaml.Unmarshal([]byte("workers:\n  challenge_interval_seconds: 60\n"), &defCfg); err != nil {
+		t.Fatalf("unmarshal default: %v", err)
+	}
+	if defCfg.EffectiveChallengeCooldownMinutes() != 10 {
+		t.Fatalf("expected default challenge_cooldown_minutes=10, got %d", defCfg.EffectiveChallengeCooldownMinutes())
+	}
+	var zeroCfg config.ServerConfig
+	if err := yaml.Unmarshal([]byte("workers:\n  challenge_cooldown_minutes: 0\n"), &zeroCfg); err != nil {
+		t.Fatalf("unmarshal zero: %v", err)
+	}
+	if zeroCfg.EffectiveChallengeCooldownMinutes() != 0 {
+		t.Fatalf("expected explicit challenge_cooldown_minutes=0, got %d", zeroCfg.EffectiveChallengeCooldownMinutes())
+	}
+
+	// 2. Verified full block retrieval in EnsureShardLocal records 'pass' and sets last_challenge_pass_at!
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := InitDB(filepath.Join(dir, "retrieval_pass.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer db.Close()
+
+	const pieceSize = 1024
+	e := NewEngine(EngineConfig{
+		DB:                db,
+		BlobStoreDir:      filepath.Join(dir, "blobs"),
+		SpoolDir:          filepath.Join(dir, "spool"),
+		QueueDir:          filepath.Join(dir, "queue"),
+		DataShards:        1,
+		ParityShards:      0,
+		ShardSize:         pieceSize,
+		ChallengeCooldown: 10 * time.Minute,
+	})
+	defer e.Wait()
+
+	pieceData := bytes.Repeat([]byte{0xAB}, pieceSize)
+	pieceHash := hex.EncodeToString(e.Hash(pieceData))
+
+	if _, err = db.ExecContext(ctx, `INSERT INTO peers (id, public_key, ip_address, status, is_manual, source) VALUES (1, 'pk-p1', '/ip4/203.0.113.1/tcp/8080', 'trusted', 0, 'dht')`); err != nil {
+		t.Fatalf("seed peer: %v", err)
+	}
+	if _, err = db.ExecContext(ctx, `INSERT INTO shards (id, status, size, hash, sequence, mirrored, total_pieces) VALUES (1, 'sealed', ?, 'ph1', 1, 0, 1)`, pieceSize); err != nil {
+		t.Fatalf("seed shard: %v", err)
+	}
+	if _, err = db.ExecContext(ctx, `INSERT INTO outbound_pieces (shard_id, piece_index, peer_id, status, piece_hash) VALUES (1, 0, 1, 'uploaded', ?)`, pieceHash); err != nil {
+		t.Fatalf("seed outbound_pieces: %v", err)
+	}
+	e.InsertPieceChallenge(ctx, 1, 0, 1, pieceHash, 0, pieceData[:32])
+
+	e.PullPieceFunc = func(ctx context.Context, peerID int64, checksumHex string, out io.Writer) error {
+		_, err := out.Write(pieceData)
+		return err
+	}
+
+	if err := e.EnsureShardLocal(ctx, 1); err != nil {
+		t.Fatalf("EnsureShardLocal: %v", err)
+	}
+
+	var streak, passCount int
+	var lastPass string
+	if err := db.QueryRowContext(ctx,
+		"SELECT challenge_pass_streak, challenge_pass_count, COALESCE(last_challenge_pass_at, '') FROM peers WHERE id = 1",
+	).Scan(&streak, &passCount, &lastPass); err != nil {
+		t.Fatalf("query peer 1: %v", err)
+	}
+	if streak != 1 || passCount != 1 || lastPass == "" {
+		t.Fatalf("expected verified block retrieval to record challenge pass (streak=1, count=1, last_challenge_pass_at set), got streak=%d count=%d lastPass=%q",
+			streak, passCount, lastPass)
+	}
+
+	// 3. Because Peer 1 just passed within its 10m cooldown, TriggerChallenge MUST skip Peer 1
+	//    (leaving Peer 1's pending challenge untouched in piece_challenges!).
+	e.TriggerChallenge(ctx)
+	var remChallenges int
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM piece_challenges WHERE peer_id = 1").Scan(&remChallenges)
+	if remChallenges != 1 {
+		t.Fatalf("expected ChallengeWorker to skip Peer 1 during 10m cooldown (1 challenge remaining), got %d", remChallenges)
+	}
+
+	// 4. With ChallengeCooldown == 0 (testing mode), Peer 1 IS eligible immediately!
+	e.ChallengeCooldown = 0
+	// Notice: no libp2p host is wired so GetOrDialPeer will return an error, proving Peer 1 was selected!
+	e.TriggerChallenge(ctx)
+	var totalResults int
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM challenge_results WHERE peer_id = 1").Scan(&totalResults)
+	if totalResults < 2 {
+		t.Fatalf("expected ChallengeWorker to immediately select Peer 1 when ChallengeCooldown=0 (results >= 2), got %d", totalResults)
 	}
 }

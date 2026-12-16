@@ -413,6 +413,7 @@ func main() {
 		ContractDecoyRenewals:      cfg.Contracts.DecoyRenewals,
 		OutboundInterval:           time.Duration(cfg.Workers.OutboundIntervalSeconds) * time.Second,
 		ChallengeInterval:          time.Duration(cfg.Workers.ChallengeIntervalSeconds) * time.Second,
+		ChallengeCooldown:          time.Duration(cfg.EffectiveChallengeCooldownMinutes()) * time.Minute,
 		DiscoveryInterval:          time.Duration(cfg.Workers.DiscoveryIntervalSeconds) * time.Second,
 		RepairInterval:             time.Duration(cfg.Workers.RepairIntervalSeconds) * time.Second,
 		SealIdleDuration:           time.Duration(cfg.EffectiveSealIdleMinutes()) * time.Minute,

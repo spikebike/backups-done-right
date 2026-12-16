@@ -87,6 +87,7 @@ type Engine struct {
 	// Worker Intervals & Auto-Seal
 	OutboundInterval     time.Duration
 	ChallengeInterval    time.Duration
+	ChallengeCooldown    time.Duration // Per-peer cooldown after a passed challenge (0 = disabled)
 	DiscoveryInterval    time.Duration
 	RepairInterval       time.Duration
 	SealIdleDuration     time.Duration
@@ -193,6 +194,7 @@ type EngineConfig struct {
 	ContractDecoyRenewals    int
 	OutboundInterval        time.Duration
 	ChallengeInterval       time.Duration
+	ChallengeCooldown       time.Duration
 	DiscoveryInterval       time.Duration
 	RepairInterval          time.Duration
 	SealIdleDuration        time.Duration
@@ -426,6 +428,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		ContractDecoyRenewals:      cfg.ContractDecoyRenewals,
 		OutboundInterval:           outboundInterval,
 		ChallengeInterval:          challengeInterval,
+		ChallengeCooldown:          cfg.ChallengeCooldown,
 		DiscoveryInterval:          discoveryInterval,
 		RepairInterval:             repairInterval,
 		SealIdleDuration:           cfg.SealIdleDuration,
@@ -1357,7 +1360,9 @@ func (e *Engine) ensureShardLocal(ctx context.Context, shardID int64, challengeA
 				continue
 			}
 
-			e.RecordChallengeResult(ctx, out.cand.peerID, shardID, out.cand.index, "ok")
+			// A full piece that passed BLAKE3 verification over every byte is a
+			// valid Proof-of-Storage, so count it as a challenge pass.
+			e.RecordChallengeResult(ctx, out.cand.peerID, shardID, out.cand.index, "pass")
 			if shardsData[out.cand.index] == nil {
 				shardsData[out.cand.index] = out.data
 				piecesFound++

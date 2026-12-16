@@ -94,8 +94,9 @@ const (
 	DefaultPeerSubnetIPv4Bits  = 24
 	DefaultPeerSubnetIPv6Bits  = 60
 
-	DefaultSealIdleMinutes     = 15
-	DefaultMaxOpenShardMinutes = 1440 // 24 hours
+	DefaultSealIdleMinutes          = 15
+	DefaultMaxOpenShardMinutes      = 1440 // 24 hours
+	DefaultChallengeCooldownMinutes = 10   // Skip re-challenging a peer for 10m after any passed challenge (0 = disabled)
 
 	DefaultPreferredTransport = "tcp"
 
@@ -179,10 +180,11 @@ type ServerConfig struct {
 	} `yaml:"adoption"`
 
 	Workers struct {
-		OutboundIntervalSeconds  int `yaml:"outbound_interval_seconds"`  // Default 60s
-		ChallengeIntervalSeconds int `yaml:"challenge_interval_seconds"` // Default 60s (jittered ±50%)
-		DiscoveryIntervalSeconds int `yaml:"discovery_interval_seconds"` // Default 900s (15m)
-		RepairIntervalSeconds    int `yaml:"repair_interval_seconds"`    // Default 900s (15m)
+		OutboundIntervalSeconds  int  `yaml:"outbound_interval_seconds"`  // Default 60s
+		ChallengeIntervalSeconds int  `yaml:"challenge_interval_seconds"` // Default 60s (jittered ±50%)
+		ChallengeCooldownMinutes *int `yaml:"challenge_cooldown_minutes"` // Per-peer cooldown after a passed challenge (default 10m; 0 = disabled)
+		DiscoveryIntervalSeconds int  `yaml:"discovery_interval_seconds"` // Default 900s (15m)
+		RepairIntervalSeconds    int  `yaml:"repair_interval_seconds"`    // Default 900s (15m)
 	} `yaml:"workers"`
 
 	TrustRamp struct {
@@ -319,6 +321,19 @@ func (c *ServerConfig) EffectiveMaxOpenShardMinutes() int {
 		return 0
 	}
 	return *c.Storage.MaxOpenShardMinutes
+}
+
+// EffectiveChallengeCooldownMinutes returns the per-peer cooldown (in minutes)
+// after a successful challenge before ChallengeWorker will challenge that peer
+// again (default 10; explicit 0 disables the cooldown for accelerated testing).
+func (c *ServerConfig) EffectiveChallengeCooldownMinutes() int {
+	if c == nil || c.Workers.ChallengeCooldownMinutes == nil {
+		return DefaultChallengeCooldownMinutes
+	}
+	if *c.Workers.ChallengeCooldownMinutes <= 0 {
+		return 0
+	}
+	return *c.Workers.ChallengeCooldownMinutes
 }
 
 // EffectivePreferredTransport returns "tcp" (default) or "quic".

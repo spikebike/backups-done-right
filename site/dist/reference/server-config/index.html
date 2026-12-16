@@ -513,6 +513,12 @@
 <td>Mean interval for <code dir="auto">ChallengeWorker</code> Proof-of-Storage checks (jittered ±50% with <code dir="auto">crypto/rand</code>)</td>
 </tr>
 <tr>
+<td><code dir="auto">challenge_cooldown_minutes</code></td>
+<td>int</td>
+<td>10</td>
+<td>Minutes to skip re-challenging a peer after any successful Proof-of-Storage check or verified full block retrieval. Set to <code dir="auto">0</code> to disable cooldown (useful for accelerated contract/trust testing).</td>
+</tr>
+<tr>
 <td><code dir="auto">discovery_interval_seconds</code></td>
 <td>int</td>
 <td>900</td>

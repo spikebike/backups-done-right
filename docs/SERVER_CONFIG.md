@@ -99,6 +99,7 @@
 |-----------|------|---------|-------------|
 | `outbound_interval_seconds` | int | 60 | Interval for `OutboundWorker` queue scans and mirrored shard sync |
 | `challenge_interval_seconds` | int | 60 | Mean interval for `ChallengeWorker` Proof-of-Storage checks (jittered ±50% with `crypto/rand`) |
+| `challenge_cooldown_minutes` | int | 10 | Minutes to skip re-challenging a peer after any successful Proof-of-Storage check or verified full block retrieval. Set to `0` to disable cooldown (useful for accelerated contract/trust testing). |
 | `discovery_interval_seconds` | int | 900 | Interval for DHT re-discovery and peer reconnection (default 15 minutes) |
 | `repair_interval_seconds` | int | 900 | Interval for `RepairWorker` swarm health checks and redundancy restoration (default 15 minutes) |
 
