@@ -327,6 +327,16 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			passStreak, failCount, newTier, peerID)
 
 	case "unavailable":
+		// Swarm-relative liveness guard: do not punish a peer during our own local
+		// connectivity outage. If we have >= 2 trusted peers and NO other trusted peer
+		// has been reachable recently (within PeerGracePeriod or 10m), treat as local outage.
+		if e.isLikelyLocalOutage(ctx, peerID, now) {
+			if e.Verbose {
+				log.Printf("TrustRamp: Skipping unavailability penalty for peer %d (all other trusted peers also unreachable — likely local outage)", peerID)
+			}
+			return
+		}
+
 		// Track when this outage started so brief hardware repairs / reboots
 		// within PeerGracePeriod do not unfairly wipe a peer's trust tier.
 		offAt := parseSQLiteTime(offlineSince.String)
@@ -355,4 +365,40 @@ func (e *Engine) updatePeerTrustOnChallenge(ctx context.Context, peerID int64, s
 			"UPDATE peers SET challenge_pass_streak = ?, trust_tier = ? WHERE id = ?",
 			passStreak, newTier, peerID)
 	}
+}
+
+// isLikelyLocalOutage returns true when we have at least one other trusted peer
+// and NONE of those other trusted peers have been observed reachable recently,
+// indicating our own network connection is likely down rather than the remote peer.
+func (e *Engine) isLikelyLocalOutage(ctx context.Context, excludePeerID int64, now time.Time) bool {
+	if e.DB == nil {
+		return false
+	}
+	var otherTrusted int
+	if err := e.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM peers WHERE status = 'trusted' AND id != ?",
+		excludePeerID,
+	).Scan(&otherTrusted); err != nil || otherTrusted == 0 {
+		return false // Only 1 trusted peer (or query error): cannot distinguish via swarm
+	}
+
+	window := e.PeerGracePeriod
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	cutoff := formatSQLiteTime(now.UTC().Add(-window))
+
+	var recentHealthy int
+	if err := e.DB.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM peers
+		WHERE status = 'trusted'
+		  AND id != ?
+		  AND last_seen IS NOT NULL
+		  AND last_seen >= ?
+		  AND offline_since IS NULL
+	`, excludePeerID, cutoff).Scan(&recentHealthy); err != nil {
+		return false
+	}
+	return recentHealthy == 0
 }

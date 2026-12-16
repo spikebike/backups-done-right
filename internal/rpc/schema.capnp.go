@@ -4218,6 +4218,26 @@ func (c PeerNode) DownloadItems(ctx context.Context, params func(PeerNode_downlo
 
 }
 
+func (c PeerNode) NegotiateContract(ctx context.Context, params func(PeerNode_negotiateContract_Params) error) (PeerNode_negotiateContract_Results_Future, capnp.ReleaseFunc) {
+
+	s := capnp.Send{
+		Method: capnp.Method{
+			InterfaceID:   0xfe39e0e15b88669f,
+			MethodID:      7,
+			InterfaceName: "api/schema.capnp:PeerNode",
+			MethodName:    "negotiateContract",
+		},
+	}
+	if params != nil {
+		s.ArgsSize = capnp.ObjectSize{DataSize: 24, PointerCount: 0}
+		s.PlaceArgs = func(s capnp.Struct) error { return params(PeerNode_negotiateContract_Params(s)) }
+	}
+
+	ans, release := capnp.Client(c).SendCall(ctx, s)
+	return PeerNode_negotiateContract_Results_Future{Future: ans.Future()}, release
+
+}
+
 func (c PeerNode) WaitStreaming() error {
 	return capnp.Client(c).WaitStreaming()
 }
@@ -4304,6 +4324,8 @@ type PeerNode_Server interface {
 	Announce(context.Context, PeerNode_announce) error
 
 	DownloadItems(context.Context, PeerNode_downloadItems) error
+
+	NegotiateContract(context.Context, PeerNode_negotiateContract) error
 }
 
 // PeerNode_NewServer creates a new Server from an implementation of PeerNode_Server.
@@ -4322,7 +4344,7 @@ func PeerNode_ServerToClient(s PeerNode_Server) PeerNode {
 // This can be used to create a more complicated Server.
 func PeerNode_Methods(methods []server.Method, s PeerNode_Server) []server.Method {
 	if cap(methods) == 0 {
-		methods = make([]server.Method, 0, 7)
+		methods = make([]server.Method, 0, 8)
 	}
 
 	methods = append(methods, server.Method{
@@ -4406,6 +4428,18 @@ func PeerNode_Methods(methods []server.Method, s PeerNode_Server) []server.Metho
 		},
 		Impl: func(ctx context.Context, call *server.Call) error {
 			return s.DownloadItems(ctx, PeerNode_downloadItems{call})
+		},
+	})
+
+	methods = append(methods, server.Method{
+		Method: capnp.Method{
+			InterfaceID:   0xfe39e0e15b88669f,
+			MethodID:      7,
+			InterfaceName: "api/schema.capnp:PeerNode",
+			MethodName:    "negotiateContract",
+		},
+		Impl: func(ctx context.Context, call *server.Call) error {
+			return s.NegotiateContract(ctx, PeerNode_negotiateContract{call})
 		},
 	})
 
@@ -4529,6 +4563,23 @@ func (c PeerNode_downloadItems) Args() PeerNode_downloadItems_Params {
 func (c PeerNode_downloadItems) AllocResults() (PeerNode_downloadItems_Results, error) {
 	r, err := c.Call.AllocResults(capnp.ObjectSize{DataSize: 0, PointerCount: 2})
 	return PeerNode_downloadItems_Results(r), err
+}
+
+// PeerNode_negotiateContract holds the state for a server call to PeerNode.negotiateContract.
+// See server.Call for documentation.
+type PeerNode_negotiateContract struct {
+	*server.Call
+}
+
+// Args returns the call's arguments.
+func (c PeerNode_negotiateContract) Args() PeerNode_negotiateContract_Params {
+	return PeerNode_negotiateContract_Params(c.Call.Args())
+}
+
+// AllocResults allocates the results struct.
+func (c PeerNode_negotiateContract) AllocResults() (PeerNode_negotiateContract_Results, error) {
+	r, err := c.Call.AllocResults(capnp.ObjectSize{DataSize: 24, PointerCount: 0})
+	return PeerNode_negotiateContract_Results(r), err
 }
 
 // PeerNode_List is a list of PeerNode.
@@ -5810,6 +5861,85 @@ type PeerNode_downloadItems_Results_Future struct{ *capnp.Future }
 func (f PeerNode_downloadItems_Results_Future) Struct() (PeerNode_downloadItems_Results, error) {
 	p, err := f.Future.Ptr()
 	return PeerNode_downloadItems_Results(p.Struct()), err
+}
+
+type PeerNode_negotiateContract_Params capnp.Struct
+
+func NewPeerNode_negotiateContract_Params(s *capnp.Segment) (PeerNode_negotiateContract_Params, error) {
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 24, PointerCount: 0})
+	return PeerNode_negotiateContract_Params(st), err
+}
+
+func NewRootPeerNode_negotiateContract_Params(s *capnp.Segment) (PeerNode_negotiateContract_Params, error) {
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 24, PointerCount: 0})
+	return PeerNode_negotiateContract_Params(st), err
+}
+
+func (s PeerNode_negotiateContract_Params) ProposedQuotaBytes() uint64 {
+	return capnp.Struct(s).Uint64(0)
+}
+
+func (s PeerNode_negotiateContract_Params) SetProposedQuotaBytes(v uint64) {
+	capnp.Struct(s).SetUint64(0, v)
+}
+
+func (s PeerNode_negotiateContract_Params) ProposedDurationSeconds() uint64 {
+	return capnp.Struct(s).Uint64(8)
+}
+
+func (s PeerNode_negotiateContract_Params) SetProposedDurationSeconds(v uint64) {
+	capnp.Struct(s).SetUint64(8, v)
+}
+
+func (s PeerNode_negotiateContract_Params) Renew() bool {
+	return capnp.Struct(s).Bit(128)
+}
+
+func (s PeerNode_negotiateContract_Params) SetRenew(v bool) {
+	capnp.Struct(s).SetBit(128, v)
+}
+
+type PeerNode_negotiateContract_Results capnp.Struct
+
+func NewPeerNode_negotiateContract_Results(s *capnp.Segment) (PeerNode_negotiateContract_Results, error) {
+	st, err := capnp.NewStruct(s, capnp.ObjectSize{DataSize: 24, PointerCount: 0})
+	return PeerNode_negotiateContract_Results(st), err
+}
+
+func NewRootPeerNode_negotiateContract_Results(s *capnp.Segment) (PeerNode_negotiateContract_Results, error) {
+	st, err := capnp.NewRootStruct(s, capnp.ObjectSize{DataSize: 24, PointerCount: 0})
+	return PeerNode_negotiateContract_Results(st), err
+}
+
+func (s PeerNode_negotiateContract_Results) Accepted() bool {
+	return capnp.Struct(s).Bit(0)
+}
+
+func (s PeerNode_negotiateContract_Results) SetAccepted(v bool) {
+	capnp.Struct(s).SetBit(0, v)
+}
+
+func (s PeerNode_negotiateContract_Results) AgreedQuotaBytes() uint64 {
+	return capnp.Struct(s).Uint64(8)
+}
+
+func (s PeerNode_negotiateContract_Results) SetAgreedQuotaBytes(v uint64) {
+	capnp.Struct(s).SetUint64(8, v)
+}
+
+func (s PeerNode_negotiateContract_Results) AgreedDurationSeconds() uint64 {
+	return capnp.Struct(s).Uint64(16)
+}
+
+func (s PeerNode_negotiateContract_Results) SetAgreedDurationSeconds(v uint64) {
+	capnp.Struct(s).SetUint64(16, v)
+}
+
+type PeerNode_negotiateContract_Results_Future struct{ *capnp.Future }
+
+func (f PeerNode_negotiateContract_Results_Future) Struct() (PeerNode_negotiateContract_Results, error) {
+	p, err := f.Future.Ptr()
+	return PeerNode_negotiateContract_Results(p.Struct()), err
 }
 
 const schema_df5e7a9b8c1d2e3f = "x\xda\xbcZ}pT\xd7u?\xe7\xbe\x95V+i" +

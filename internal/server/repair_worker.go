@@ -60,6 +60,18 @@ func (e *Engine) runRepairCycle(ctx context.Context) {
 		log.Printf("RepairWorker: failed to evict dead peers: %v", err)
 	}
 
+	// 1b. Also mark remaining pieces on expired bilateral contracts as 'lost' so
+	// RepairWorker re-replicates them without penalizing the peer's reputation.
+	_, _ = e.DB.ExecContext(ctx, `
+		UPDATE outbound_pieces
+		SET status = 'lost'
+		WHERE status = 'uploaded'
+		AND peer_id IN (
+			SELECT peer_id FROM peer_contracts
+			WHERE status = ?
+		)
+	`, ContractStatusExpired)
+
 	// 2. Identify shards that need repair.
 	// A shard needs repair if it has fewer than (DataShards + ParityShards) healthy uploaded pieces.
 	targetRedundancy := e.DataShards + e.ParityShards

@@ -75,6 +75,13 @@ type Engine struct {
 	AdoptionChallengePieces int
 	AdoptionPollInterval    time.Duration
 	TrustTiers              []TrustTierRule
+	// Bilateral Storage Contracts
+	ContractInitialPieces   int
+	ContractInitialDuration time.Duration
+	ContractMaxDuration     time.Duration
+	ContractRenewalNotice   int // Percentage (1-50, default 25)
+	ContractCheckInterval   time.Duration
+	ContractDecoyRenewals   int // Max secret decoy renewals before trusting new DHT peers with real shards (0 = disabled)
 	// Worker Intervals & Auto-Seal
 	OutboundInterval     time.Duration
 	ChallengeInterval    time.Duration
@@ -174,6 +181,12 @@ type EngineConfig struct {
 	AdoptionChallengePieces int
 	AdoptionPollInterval    time.Duration
 	TrustTiers              []TrustTierRule
+	ContractInitialPieces   int
+	ContractInitialDuration time.Duration
+	ContractMaxDuration     time.Duration
+	ContractRenewalNotice   int
+	ContractCheckInterval   time.Duration
+	ContractDecoyRenewals   int
 	OutboundInterval        time.Duration
 	ChallengeInterval       time.Duration
 	DiscoveryInterval       time.Duration
@@ -315,6 +328,29 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if len(trustTiers) == 0 {
 		trustTiers = DefaultTrustTiers()
 	}
+	contractInitialPieces := cfg.ContractInitialPieces
+	if contractInitialPieces <= 0 {
+		contractInitialPieces = 4
+	}
+	contractInitialDur := cfg.ContractInitialDuration
+	if contractInitialDur <= 0 {
+		contractInitialDur = 24 * time.Hour
+	}
+	contractMaxDur := cfg.ContractMaxDuration
+	if contractMaxDur <= 0 {
+		contractMaxDur = 30 * 24 * time.Hour
+	}
+	if contractMaxDur < contractInitialDur {
+		contractMaxDur = contractInitialDur
+	}
+	contractRenewalNotice := cfg.ContractRenewalNotice
+	if contractRenewalNotice <= 0 || contractRenewalNotice > 50 {
+		contractRenewalNotice = 25
+	}
+	contractCheckInterval := cfg.ContractCheckInterval
+	if contractCheckInterval <= 0 {
+		contractCheckInterval = 5 * time.Minute
+	}
 
 	return &Engine{
 		DB:                         cfg.DB,
@@ -364,6 +400,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 		AdoptionChallengePieces:    cfg.AdoptionChallengePieces,
 		AdoptionPollInterval:       adoptionPoll,
 		TrustTiers:                 trustTiers,
+		ContractInitialPieces:      contractInitialPieces,
+		ContractInitialDuration:    contractInitialDur,
+		ContractMaxDuration:        contractMaxDur,
+		ContractRenewalNotice:      contractRenewalNotice,
+		ContractCheckInterval:      contractCheckInterval,
+		ContractDecoyRenewals:      cfg.ContractDecoyRenewals,
 		OutboundInterval:           outboundInterval,
 		ChallengeInterval:          challengeInterval,
 		DiscoveryInterval:          discoveryInterval,

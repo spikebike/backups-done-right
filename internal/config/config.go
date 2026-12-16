@@ -189,6 +189,17 @@ type ServerConfig struct {
 		Tiers []TrustTierConfig `yaml:"tiers"` // Optional custom graduated trust ramp tiers (empty = production 14-day schedule)
 	} `yaml:"trust_ramp"`
 
+	Contracts struct {
+		InitialPieces          int `yaml:"initial_pieces"`           // Starting bilateral contract quota in pieces (default 4)
+		InitialDurationHours   int `yaml:"initial_duration_hours"`   // Starting bilateral contract duration in hours (default 24)
+		InitialDurationSeconds int `yaml:"initial_duration_seconds"` // Optional seconds override for accelerated testing
+		MaxContractDays        int `yaml:"max_contract_days"`        // Max contract duration ceiling on renewal doubling (default 30 days)
+		MaxContractSeconds     int `yaml:"max_contract_seconds"`     // Optional seconds override for accelerated testing
+		RenewalNoticePct       int `yaml:"renewal_notice_pct"`       // Renew/migrate during final N% of term (default 25)
+		CheckIntervalSeconds   int `yaml:"check_interval_seconds"`   // Contract worker poll interval (default 300s)
+		DecoyRenewals          int `yaml:"decoy_renewals"`           // Optional secret decoy renewals before trusting new DHT peers with real shards (default 0 = disabled)
+	} `yaml:"contracts"`
+
 	StatusWeb struct {
 		Enabled        bool   `yaml:"enabled"`         // Optional read-only HTTP status dashboard (default false)
 		ListenAddress  string `yaml:"listen_address"`  // Bind address (default "127.0.0.1:8081")

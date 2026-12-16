@@ -320,12 +320,22 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 			job.Size = targetPieceSize
 		}
 
-		// Ensure we don't re-queue a standard piece that is already pending or uploaded to any peer.
+		// Ensure we don't re-queue a standard piece that is already pending or uploaded to an
+		// active-contract peer. Pieces held ONLY by a 'non_renewing' or 'expired' peer are
+		// intentionally allowed to re-upload to a healthy replacement before release!
 		// IMPORTANT: Only delete the queue file when status == 'uploaded' — a 'pending' piece is
 		// actively being streamed by a per-peer worker and still needs its queue file on disk!
 		if !job.IsMirrored {
 			var existingStatus string
-			err = e.DB.QueryRowContext(ctx, "SELECT status FROM outbound_pieces WHERE shard_id = ? AND piece_index = ? AND status IN ('pending', 'uploaded') LIMIT 1", job.ShardID, job.PieceIndex).Scan(&existingStatus)
+			err = e.DB.QueryRowContext(ctx, `
+				SELECT op.status
+				FROM outbound_pieces op
+				LEFT JOIN peer_contracts pc ON pc.peer_id = op.peer_id
+				WHERE op.shard_id = ? AND op.piece_index = ?
+				  AND op.status IN ('pending', 'uploaded')
+				  AND COALESCE(pc.status, 'active') = 'active'
+				LIMIT 1
+			`, job.ShardID, job.PieceIndex).Scan(&existingStatus)
 			if err == nil {
 				if existingStatus == "uploaded" {
 					_ = os.Remove(filePath)
@@ -364,8 +374,10 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 
 	for _, job := range jobs {
 		query := `
-			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size, p.rtt_ms, p.available_storage_bytes
+			SELECT p.id, p.ip_address, p.status, p.is_manual, p.source, p.trust_tier, p.max_storage_size, p.outbound_storage_size, p.rtt_ms, p.available_storage_bytes,
+			       COALESCE(pc.status, ''), COALESCE(pc.quota_bytes, 0), COALESCE(pc.renewals, 0), COALESCE(pc.decoy_threshold, 0)
 			FROM peers p
+			LEFT JOIN peer_contracts pc ON pc.peer_id = p.id
 			LEFT JOIN outbound_pieces op ON p.id = op.peer_id AND op.shard_id = ?
 		`
 		if job.IsMirrored {
@@ -421,24 +433,50 @@ func (e *Engine) processQueue(ctx context.Context, waitForDrain bool) {
 			outboundBytes  int64
 			rttMs          float64
 			availableBytes int64
+			contractStatus string
+			contractQuota  int64
+			contractRenew  int
+			decoyThreshold int
 		}
 		var candidates []candidatePeer
 		for cRows.Next() {
 			var c candidatePeer
-			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes, &c.rttMs, &c.availableBytes); err == nil {
+			if err := cRows.Scan(&c.id, &c.ipAddr, &c.status, &c.isManual, &c.source, &c.trustTier, &c.maxStorageGB, &c.outboundBytes, &c.rttMs, &c.availableBytes, &c.contractStatus, &c.contractQuota, &c.contractRenew, &c.decoyThreshold); err == nil {
 				if !job.IsMirrored {
+					// Never assign new pieces to peers whose contract is non_renewing or expired.
+					if c.contractStatus == ContractStatusNonRenewing || c.contractStatus == ContractStatusExpired {
+						continue
+					}
+					// Skip peers still in their secret decoy trial before trusting with real shards.
+					if c.decoyThreshold > 0 && c.contractRenew < c.decoyThreshold {
+						continue
+					}
 					// Skip peers advertising explicitly full (-1) or insufficient headroom for this piece.
 					if c.availableBytes < 0 || (c.availableBytes > 0 && c.availableBytes < job.Size) {
 						continue
 					}
-					// Enforce graduated trust-tier quota ramp for DHT-adopted peers on standard RS pieces
+					// Enforce bilateral contract quota and graduated trust-tier quota ramp
 					if c.status == "trusted" {
 						effectiveQuota := EffectivePeerQuotaBytesWithRules(e.TrustTiers, c.isManual == 1, c.source, c.trustTier, c.maxStorageGB, pieceSizeUnit)
 						if effectiveQuota < 0 {
 							continue // Quarantined due to repeated cryptographic failures
 						}
+						if c.contractStatus == ContractStatusActive && c.contractQuota > 0 {
+							if c.contractRenew > 0 {
+								// Bilaterally negotiated/renewed contract quota takes precedence (bounded by admin max_storage_size).
+								effectiveQuota = c.contractQuota
+								if c.maxStorageGB > 0 {
+									capBytes := c.maxStorageGB * 1024 * 1024 * 1024
+									if capBytes < effectiveQuota {
+										effectiveQuota = capBytes
+									}
+								}
+							} else if c.trustTier == 0 && (effectiveQuota == 0 || c.contractQuota < effectiveQuota) {
+								effectiveQuota = c.contractQuota
+							}
+						}
 						if effectiveQuota > 0 && c.outboundBytes+job.Size > effectiveQuota {
-							continue // Peer must sustain more challenge passes before higher quota
+							continue // Peer must sustain more challenge passes or renew contract for higher quota
 						}
 					}
 				}

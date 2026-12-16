@@ -142,4 +142,7 @@ interface PeerNode @0xfe39e0e15b88669f {
 
   # 7. Retrieval: Retrieve specific pieces by their checksums.
   downloadItems @6 (checksums :List(Data)) -> (items :List(TransferData), missing :List(Data));
+
+  # 8. Bilateral storage contract negotiation / renewal (renew=false signals penalty-free non-renewal).
+  negotiateContract @7 (proposedQuotaBytes :UInt64, proposedDurationSeconds :UInt64, renew :Bool) -> (accepted :Bool, agreedQuotaBytes :UInt64, agreedDurationSeconds :UInt64);
 }

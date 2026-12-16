@@ -129,6 +129,7 @@ func (e *Engine) runAdoptionCycle(ctx context.Context) {
 				WHERE id = ?
 			`, t.totalStages, t.id)
 			e.PeersAdopted.Add(1)
+			_, _ = e.EnsureInitialContract(ctx, t.id)
 			e.cleanupAdoptionPieces(ctx, t.id)
 		}
 	}

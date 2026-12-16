@@ -364,6 +364,24 @@ func (c *CapnpPeerClient) Announce(ctx context.Context, listenAddr, contactInfo 
 	return nil
 }
 
+// NegotiateContract proposes or renews a bilateral storage contract with this peer.
+// Set renew=false (and quota=0) to send a penalty-free non-renewal notice.
+func (c *CapnpPeerClient) NegotiateContract(ctx context.Context, proposedQuotaBytes, proposedDurationSeconds uint64, renew bool) (accepted bool, agreedQuotaBytes, agreedDurationSeconds uint64, err error) {
+	req, release := c.clientStub.NegotiateContract(ctx, func(p rpc.PeerNode_negotiateContract_Params) error {
+		p.SetProposedQuotaBytes(proposedQuotaBytes)
+		p.SetProposedDurationSeconds(proposedDurationSeconds)
+		p.SetRenew(renew)
+		return nil
+	})
+	defer release()
+
+	res, err := req.Struct()
+	if err != nil {
+		return false, 0, 0, err
+	}
+	return res.Accepted(), res.AgreedQuotaBytes(), res.AgreedDurationSeconds(), nil
+}
+
 // ForceClose closes the underlying connection regardless of the Permanent flag.
 func (c *CapnpPeerClient) ForceClose() error {
 	c.clientStub.Release()

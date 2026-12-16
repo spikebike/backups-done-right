@@ -109,6 +109,18 @@ Controls the graduated outbound storage quota ramp for DHT-adopted peers (`is_ma
 |-----------|------|---------|-------------|
 | `tiers` | []object | *(14-day schedule)* | Ordered list of `{min_age_seconds, min_pass_streak, max_pieces}` rules (`max_pieces: 0` = unlimited). Defaults to 4 → 16 → 64 → 256 → unlimited pieces over 0s / 24h / 72h / 7d / 14d. |
 
+## contracts
+Minimal bilateral storage contracts exchanged between peers via `NegotiateContract`. Near expiry (during `renewal_notice_pct`), each peer may propose up to 2× quota (if it needs more space) and 2× duration (capped at `max_contract_days`), stay flat, reduce, or decline renewal (`renew=false`) with **zero reputation penalty** so both sides can migrate pieces cleanly before expiry.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `initial_pieces` | int | 4 | Initial bilateral contract quota in pieces (e.g., 4 × 256 MB = 1 GiB) |
+| `initial_duration_hours` | int | 24 | Initial contract term length in hours (`initial_duration_seconds` overrides in seconds for testing) |
+| `max_contract_days` | int | 30 | Maximum contract term ceiling in days when doubling duration (`max_contract_seconds` overrides in seconds for testing) |
+| `renewal_notice_pct` | int | 25 | Final percentage of the contract term during which renewals and penalty-free pre-expiry migrations occur (1–50) |
+| `check_interval_seconds` | int | 300 | How often `ContractWorker` sweeps for due renewals and departing-peer migrations (default 5 minutes) |
+| `decoy_renewals` | int | 0 | Optional secret decoy trial: when `> 0`, new DHT peers receive randomized zero-disk XChaCha20 decoy pieces for `1..decoy_renewals` completed renewals before real RS shard pieces are assigned (`0` = disabled) |
+
 ## status_web
 Optional read-only HTTP status dashboard (`GET /` and `GET /api/status`) displaying live open-shard fill, replication health, peer traffic sparklines, and peer Proof-of-Storage stats in a browser. Disabled by default.
 

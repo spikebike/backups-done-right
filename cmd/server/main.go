@@ -333,6 +333,18 @@ func main() {
 		peerEvictionDur = time.Duration(cfg.Storage.PeerEvictionHours) * time.Hour
 	}
 	var peerGraceDur time.Duration
+	var contractInitialDur time.Duration
+	if cfg.Contracts.InitialDurationSeconds > 0 {
+		contractInitialDur = time.Duration(cfg.Contracts.InitialDurationSeconds) * time.Second
+	} else if cfg.Contracts.InitialDurationHours > 0 {
+		contractInitialDur = time.Duration(cfg.Contracts.InitialDurationHours) * time.Hour
+	}
+	var contractMaxDur time.Duration
+	if cfg.Contracts.MaxContractSeconds > 0 {
+		contractMaxDur = time.Duration(cfg.Contracts.MaxContractSeconds) * time.Second
+	} else if cfg.Contracts.MaxContractDays > 0 {
+		contractMaxDur = time.Duration(cfg.Contracts.MaxContractDays) * 24 * time.Hour
+	}
 	if cfg.Storage.PeerGracePeriodSeconds > 0 {
 		peerGraceDur = time.Duration(cfg.Storage.PeerGracePeriodSeconds) * time.Second
 	} else if cfg.Storage.PeerGracePeriodHours > 0 {
@@ -387,6 +399,12 @@ func main() {
 		AdoptionChallengePieces:    cfg.Adoption.ChallengePieces,
 		AdoptionPollInterval:       time.Duration(cfg.Adoption.PollIntervalSeconds) * time.Second,
 		TrustTiers:                 customTrustTiers,
+		ContractInitialPieces:      cfg.Contracts.InitialPieces,
+		ContractInitialDuration:    contractInitialDur,
+		ContractMaxDuration:        contractMaxDur,
+		ContractRenewalNotice:      cfg.Contracts.RenewalNoticePct,
+		ContractCheckInterval:      time.Duration(cfg.Contracts.CheckIntervalSeconds) * time.Second,
+		ContractDecoyRenewals:      cfg.Contracts.DecoyRenewals,
 		OutboundInterval:           time.Duration(cfg.Workers.OutboundIntervalSeconds) * time.Second,
 		ChallengeInterval:          time.Duration(cfg.Workers.ChallengeIntervalSeconds) * time.Second,
 		DiscoveryInterval:          time.Duration(cfg.Workers.DiscoveryIntervalSeconds) * time.Second,
@@ -432,6 +450,7 @@ func main() {
 		go engine.StartSelfBackupWorker(ctx)
 		go engine.StartRepairWorker(ctx)
 		go engine.StartAutoSealWorker(ctx)
+		go engine.StartContractWorker(ctx)
 	}
 	go engine.StartGCWorker(ctx)
 

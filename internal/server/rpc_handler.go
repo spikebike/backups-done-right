@@ -482,3 +482,19 @@ func (a *peerNodeAdapter) DownloadItems(ctx context.Context, call rpc.PeerNode_d
 	return nil
 }
 
+func (a *peerNodeAdapter) NegotiateContract(ctx context.Context, call rpc.PeerNode_negotiateContract) error {
+	args := call.Args()
+	accepted, agreedQuota, agreedDur := a.engine.HandleNegotiateContract(
+		ctx,
+		a.clientPubKey,
+		args.ProposedQuotaBytes(),
+		args.ProposedDurationSeconds(),
+		args.Renew(),
+	)
+	res, _ := call.AllocResults()
+	res.SetAccepted(accepted)
+	res.SetAgreedQuotaBytes(agreedQuota)
+	res.SetAgreedDurationSeconds(agreedDur)
+	return nil
+}
+

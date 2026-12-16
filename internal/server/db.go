@@ -164,6 +164,27 @@ func InitDB(dbPath string) (*sql.DB, error) {
 		FOREIGN KEY(peer_id) REFERENCES peers(id),
 		FOREIGN KEY(shard_id) REFERENCES shards(id)
 	);
+
+	CREATE TABLE IF NOT EXISTS peer_contracts (
+		peer_id INTEGER PRIMARY KEY,
+		quota_bytes INTEGER NOT NULL DEFAULT 0,
+		duration_seconds INTEGER NOT NULL DEFAULT 86400,
+		started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		expires_at DATETIME NOT NULL,
+		status TEXT NOT NULL DEFAULT 'active', -- 'active', 'non_renewing', 'expired'
+		renewals INTEGER NOT NULL DEFAULT 0,
+		decoy_threshold INTEGER NOT NULL DEFAULT 0,
+		FOREIGN KEY(peer_id) REFERENCES peers(id) ON DELETE CASCADE
+	);
+
+	CREATE TABLE IF NOT EXISTS decoy_pieces (
+		piece_hash TEXT PRIMARY KEY,
+		peer_id INTEGER NOT NULL,
+		seed BLOB NOT NULL,
+		size INTEGER NOT NULL,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY(peer_id) REFERENCES peers(id) ON DELETE CASCADE
+	);
 	`
 
 	if _, err := db.Exec(query); err != nil {
