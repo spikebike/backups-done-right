@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -203,6 +204,31 @@ type CryptoPool struct {
 	cipherBufCap       int
 	cipherAllocated    atomic.Int64 // Count of lazily allocated ciphertext buffers (observability/tests)
 	rawChunkPool       sync.Pool    // Reusable raw chunk read buffers
+	zeroChunk          atomic.Pointer[cachedZeroChunk]
+}
+
+type cachedZeroChunk struct {
+	rawLen    int
+	plainHash string
+	encHash   string
+	size      int
+}
+
+// isAllZeros reports whether b consists entirely of zero bytes using a fast
+// 8-byte word scan (exits on the first non-zero word for normal data).
+func isAllZeros(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, archiveChan chan<- FileArchive, verbose bool, compress bool, stats *BackupStats, batchSize int, numUploaders int) *CryptoPool {
@@ -385,6 +411,21 @@ func (p *CryptoPool) chunkWorker(workerID int) {
 }
 
 func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zstd.Encoder, compressBuf *[]byte, tracker *FileUploadTracker) (ChunkArchive, error) {
+	// Fast path for sparse-file holes / repeated full-size all-zero chunks:
+	// skip redundant Zstd compression, keyed BLAKE3, and session cache lookups
+	// after the first full-size all-zero chunk has been processed & queued.
+	isFullZero := len(rawChunk) > 0 && len(rawChunk) == p.BlockSize && isAllZeros(rawChunk)
+	if isFullZero {
+		if z := p.zeroChunk.Load(); z != nil && z.rawLen == len(rawChunk) {
+			return ChunkArchive{
+				Sequence:  sequence,
+				PlainHash: z.plainHash,
+				EncHash:   z.encHash,
+				Size:      z.size,
+			}, nil
+		}
+	}
+
 	// Compress with zstd (reuses worker-local buffer) if enabled
 	var chunk []byte
 	if p.Compress {
@@ -460,6 +501,15 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 			},
 			FileTracker: tracker,
 		}
+	}
+
+	if isFullZero {
+		p.zeroChunk.Store(&cachedZeroChunk{
+			rawLen:    len(rawChunk),
+			plainHash: plainHashHex,
+			encHash:   encHashHex,
+			size:      ciphertextSize,
+		})
 	}
 
 	return ChunkArchive{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -251,8 +252,13 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		}
 	}()
 
-	// 4. Download and Decrypt chunks in batches of 10
+	// 4. Download, decrypt, and write chunks in batches of 10.
+	//    - Deduplicate repeated chunk hashes (e.g. thousands of sparse zero chunks)
+	//      so identical blobs are downloaded/decrypted once instead of every batch.
+	//    - Preserve sparse holes by seeking past all-zero chunks and truncating
+	//      at the final size if the file ends with a hole.
 	var bytesRestored int64
+	endedWithHole := false
 	batchSize := 10
 
 	zstdDecoder, err := zstd.NewReader(nil)
@@ -261,6 +267,19 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	}
 	defer zstdDecoder.Close()
 
+	type cachedRestoredChunk struct {
+		isZero bool
+		size   int
+		data   []byte // nil when isZero == true (zero RAM)
+	}
+	remainingUses := make(map[string]int, len(chunkHashes))
+	for _, h := range chunkHashes {
+		remainingUses[h]++
+	}
+	chunkCache := make(map[string]cachedRestoredChunk)
+	nonZeroCached := 0
+	const maxNonZeroCached = 4
+
 	for i := 0; i < len(chunkHashes); i += batchSize {
 		end := i + batchSize
 		if end > len(chunkHashes) {
@@ -268,21 +287,62 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		}
 		batchHashes := chunkHashes[i:end]
 
-		foundBlobs, missingHashes, err := r.RPCClient.DownloadItems(ctx, batchHashes)
-		if err != nil {
-			return fmt.Errorf("failed to download items from server: %w", err)
+		// Fetch only unique hashes in this batch that are not already cached.
+		var toFetch []string
+		seenInBatch := make(map[string]struct{}, len(batchHashes))
+		for _, h := range batchHashes {
+			if _, cached := chunkCache[h]; cached {
+				continue
+			}
+			if _, seen := seenInBatch[h]; seen {
+				continue
+			}
+			seenInBatch[h] = struct{}{}
+			toFetch = append(toFetch, h)
 		}
 
-		if len(missingHashes) > 0 {
-			return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
-		}
-
-		chunkDataMap := make(map[string][]byte)
-		for _, b := range foundBlobs {
-			chunkDataMap[b.Meta.Hash] = b.Data
+		chunkDataMap := make(map[string][]byte, len(toFetch))
+		if len(toFetch) > 0 {
+			foundBlobs, missingHashes, err := r.RPCClient.DownloadItems(ctx, toFetch)
+			if err != nil {
+				return fmt.Errorf("failed to download items from server: %w", err)
+			}
+			if len(missingHashes) > 0 {
+				return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
+			}
+			for _, b := range foundBlobs {
+				chunkDataMap[b.Meta.Hash] = b.Data
+			}
 		}
 
 		for j, hash := range batchHashes {
+			remainingUses[hash]--
+			usesLeft := remainingUses[hash]
+
+			if entry, ok := chunkCache[hash]; ok {
+				if usesLeft <= 0 {
+					if !entry.isZero {
+						nonZeroCached--
+					}
+					delete(chunkCache, hash)
+				}
+				if entry.isZero {
+					if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
+						return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
+					}
+					bytesRestored += int64(entry.size)
+					endedWithHole = true
+				} else {
+					n, err := outFile.Write(entry.data)
+					if err != nil {
+						return fmt.Errorf("failed to write cached chunk to disk: %w", err)
+					}
+					bytesRestored += int64(n)
+					endedWithHole = false
+				}
+				continue
+			}
+
 			ciphertext, ok := chunkDataMap[hash]
 			if !ok {
 				return fmt.Errorf("critical error: server said it found blob %s but didn't return data", hash)
@@ -298,11 +358,38 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 				return fmt.Errorf("failed to decompress chunk %d (%s): %w", i+j, hash, err)
 			}
 
-			n, err := outFile.Write(plaintext)
-			if err != nil {
-				return fmt.Errorf("failed to write decrypted chunk to disk: %w", err)
+			if isAllZeros(plaintext) {
+				if usesLeft > 0 {
+					chunkCache[hash] = cachedRestoredChunk{isZero: true, size: len(plaintext)}
+				}
+				if _, err := outFile.Seek(int64(len(plaintext)), io.SeekCurrent); err != nil {
+					return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
+				}
+				bytesRestored += int64(len(plaintext))
+				endedWithHole = true
+			} else {
+				if usesLeft > 0 && nonZeroCached < maxNonZeroCached {
+					chunkCache[hash] = cachedRestoredChunk{
+						size: len(plaintext),
+						data: append([]byte(nil), plaintext...),
+					}
+					nonZeroCached++
+				}
+				n, err := outFile.Write(plaintext)
+				if err != nil {
+					return fmt.Errorf("failed to write decrypted chunk to disk: %w", err)
+				}
+				bytesRestored += int64(n)
+				endedWithHole = false
 			}
-			bytesRestored += int64(n)
+		}
+	}
+
+	// If the file ended with a sparse zero hole, Truncate sets the exact logical
+	// length without materializing disk blocks for the trailing hole.
+	if endedWithHole {
+		if err := outFile.Truncate(bytesRestored); err != nil {
+			return fmt.Errorf("failed to set sparse file size %d: %w", bytesRestored, err)
 		}
 	}
 
