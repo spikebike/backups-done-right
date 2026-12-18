@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"lukechampine.com/blake3"
 	"p2p-backup/internal/crypto"
 	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
@@ -45,12 +46,12 @@ func (c *customCodec) Close() error {
 	return c.closer()
 }
 
-type persistentUploadStream struct {
+type persistentDataStream struct {
 	raw    network.Stream
 	pqConn *tls.Conn
 }
 
-func (p *persistentUploadStream) close() {
+func (p *persistentDataStream) close() {
 	if p == nil {
 		return
 	}
@@ -71,18 +72,25 @@ type CapnpRPCClient struct {
 	localPQCert         tls.Certificate
 	expectedServerPQKey string
 
-	uploadPoolMu     sync.Mutex
-	uploadPool       []*persistentUploadStream
-	uploadPoolClosed bool
-	uploadPoolMax    int
+	streamPoolMu     sync.Mutex
+	streamPool       []*persistentDataStream
+	streamPoolClosed bool
+	streamPoolMax    int
 	uploadBufPool    sync.Pool
-	uploadHandshakes atomic.Int64
+	downloadBufPool  sync.Pool
+	streamHandshakes atomic.Int64
+}
+
+// StreamHandshakes returns the total number of PQ-TLS /tbr/stream/2.0.0
+// handshakes opened across pooled upload and download operations.
+func (c *CapnpRPCClient) StreamHandshakes() int64 {
+	return c.streamHandshakes.Load()
 }
 
 // UploadHandshakes returns the number of PQ-TLS /tbr/stream/2.0.0 handshakes
-// opened by UploadItemsStreamed over this client's lifetime.
+// opened by the unified stream pool over this client's lifetime.
 func (c *CapnpRPCClient) UploadHandshakes() int64 {
-	return c.uploadHandshakes.Load()
+	return c.streamHandshakes.Load()
 }
 
 func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr string, expectedServerPubKeyHex string, expectedServerPQKey string, localPQCert tls.Certificate, verbose bool, extraVerbose bool) (*CapnpRPCClient, error) {
@@ -145,10 +153,15 @@ func NewCapnpRPCClient(ctx context.Context, p2pHost host.Host, serverAddrStr str
 		serverID:            serverPID,
 		localPQCert:         localPQCert,
 		expectedServerPQKey: expectedServerPQKey,
-		uploadPoolMax:       32,
+		streamPoolMax:       32,
 		uploadBufPool: sync.Pool{
 			New: func() any {
 				return make([]byte, 4*1024*1024)
+			},
+		},
+		downloadBufPool: sync.Pool{
+			New: func() any {
+				return make([]byte, defaultBlockSize+cipherOverhead+1024)
 			},
 		},
 	}, nil
@@ -242,17 +255,17 @@ func (c *CapnpRPCClient) ListAllItems(ctx context.Context) ([]string, error) {
 	return hashes, nil
 }
 
-func (c *CapnpRPCClient) acquireUploadStream(ctx context.Context) (*persistentUploadStream, bool, error) {
-	c.uploadPoolMu.Lock()
-	if !c.uploadPoolClosed && len(c.uploadPool) > 0 {
-		last := len(c.uploadPool) - 1
-		ps := c.uploadPool[last]
-		c.uploadPool[last] = nil
-		c.uploadPool = c.uploadPool[:last]
-		c.uploadPoolMu.Unlock()
+func (c *CapnpRPCClient) acquireStream(ctx context.Context) (*persistentDataStream, bool, error) {
+	c.streamPoolMu.Lock()
+	if !c.streamPoolClosed && len(c.streamPool) > 0 {
+		last := len(c.streamPool) - 1
+		ps := c.streamPool[last]
+		c.streamPool[last] = nil
+		c.streamPool = c.streamPool[:last]
+		c.streamPoolMu.Unlock()
 		return ps, true, nil
 	}
-	c.uploadPoolMu.Unlock()
+	c.streamPoolMu.Unlock()
 
 	s, err := c.p2pHost.NewStream(ctx, c.serverID, p2p.ProtocolStream)
 	if err != nil {
@@ -262,28 +275,28 @@ func (c *CapnpRPCClient) acquireUploadStream(ctx context.Context) (*persistentUp
 	pqConn, _, err := p2p.WrapClientStream(ctx, s, c.localPQCert, c.expectedServerPQKey)
 	if err != nil {
 		_ = s.Close()
-		return nil, false, fmt.Errorf("PQ-TLS handshake failed for upload stream: %w", err)
+		return nil, false, fmt.Errorf("PQ-TLS handshake failed for data stream: %w", err)
 	}
-	c.uploadHandshakes.Add(1)
-	return &persistentUploadStream{raw: s, pqConn: pqConn}, false, nil
+	c.streamHandshakes.Add(1)
+	return &persistentDataStream{raw: s, pqConn: pqConn}, false, nil
 }
 
-func (c *CapnpRPCClient) releaseUploadStream(ps *persistentUploadStream) {
+func (c *CapnpRPCClient) releaseStream(ps *persistentDataStream) {
 	if ps == nil {
 		return
 	}
 	_ = ps.pqConn.SetDeadline(time.Time{})
-	c.uploadPoolMu.Lock()
-	if c.uploadPoolClosed || (c.uploadPoolMax > 0 && len(c.uploadPool) >= c.uploadPoolMax) {
-		c.uploadPoolMu.Unlock()
+	c.streamPoolMu.Lock()
+	if c.streamPoolClosed || (c.streamPoolMax > 0 && len(c.streamPool) >= c.streamPoolMax) {
+		c.streamPoolMu.Unlock()
 		ps.close()
 		return
 	}
-	c.uploadPool = append(c.uploadPool, ps)
-	c.uploadPoolMu.Unlock()
+	c.streamPool = append(c.streamPool, ps)
+	c.streamPoolMu.Unlock()
 }
 
-func (c *CapnpRPCClient) sendUploadBatch(ctx context.Context, ps *persistentUploadStream, items []rpc.StreamItem, buf []byte) (byte, error) {
+func (c *CapnpRPCClient) sendUploadBatch(ctx context.Context, ps *persistentDataStream, items []rpc.StreamItem, buf []byte) (byte, error) {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = ps.pqConn.SetDeadline(deadline)
 	} else {
@@ -295,8 +308,8 @@ func (c *CapnpRPCClient) sendUploadBatch(ctx context.Context, ps *persistentUplo
 		return 0, err
 	}
 
-	ack := make([]byte, 1)
-	if _, err := io.ReadFull(ps.pqConn, ack); err != nil {
+	var ack [1]byte
+	if _, err := io.ReadFull(ps.pqConn, ack[:]); err != nil {
 		return 0, fmt.Errorf("failed to read server ACK: %w", err)
 	}
 	return ack[0], nil
@@ -346,7 +359,7 @@ func (c *CapnpRPCClient) UploadItemsStreamed(ctx context.Context, items []rpc.St
 	defer c.uploadBufPool.Put(buf)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		ps, reused, err := c.acquireUploadStream(ctx)
+		ps, reused, err := c.acquireStream(ctx)
 		if err != nil {
 			return err
 		}
@@ -372,7 +385,7 @@ func (c *CapnpRPCClient) UploadItemsStreamed(ctx context.Context, items []rpc.St
 			return fmt.Errorf("server batch processing failed (status %d)", status)
 		}
 
-		c.releaseUploadStream(ps)
+		c.releaseStream(ps)
 		return nil
 	}
 	return fmt.Errorf("upload batch failed after retry")
@@ -533,22 +546,50 @@ func (c *CapnpRPCClient) GetStatus(ctx context.Context) (rpc.StatusInfo, error) 
 	}, nil
 }
 
-// DownloadItems retrieves client blobs over the raw binary /tbr/stream/2.0.0
-// transport (PQ-TLS wrapped) rather than Cap'n Proto RPC so restores have zero
-// RPC framing overhead and work cleanly with an 8 MiB Cap'n Proto message cap.
+// DownloadItems retrieves client blobs over a pooled keep-alive PQ-TLS
+// /tbr/stream/2.0.0 transport rather than Cap'n Proto RPC so restores have
+// zero RPC framing overhead, reuse ML-DSA-87/ML-KEM-1024 sessions across
+// batches, and work cleanly with an 8 MiB Cap'n Proto message cap.
 func (c *CapnpRPCClient) DownloadItems(ctx context.Context, hashes []string) ([]rpc.ItemData, []string, error) {
+	var foundItems []rpc.ItemData
+	missing, err := c.downloadItemsCore(ctx, hashes, false, func(hash string, data []byte) error {
+		foundItems = append(foundItems, rpc.ItemData{
+			Meta: rpc.Metadata{
+				Hash: hash,
+				Size: int64(len(data)),
+				Type: 0,
+			},
+			Data: data,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return foundItems, missing, nil
+}
+
+// DownloadItemsStreamed retrieves client blobs over a pooled keep-alive PQ-TLS
+// /tbr/stream/2.0.0 stream and invokes onBlob for each verified blob using a
+// pooled read buffer (zero per-chunk heap allocation for normal chunk sizes).
+// The data slice passed to onBlob is only valid for the duration of the call.
+func (c *CapnpRPCClient) DownloadItemsStreamed(ctx context.Context, hashes []string, onBlob func(hash string, data []byte) error) ([]string, error) {
+	return c.downloadItemsCore(ctx, hashes, true, onBlob)
+}
+
+func (c *CapnpRPCClient) downloadItemsCore(ctx context.Context, hashes []string, usePooledBuf bool, onBlob func(hash string, data []byte) error) ([]string, error) {
 	if len(hashes) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	if c.p2pHost == nil {
-		return nil, nil, fmt.Errorf("raw data stream unavailable (no libp2p host)")
+		return nil, fmt.Errorf("raw data stream unavailable (no libp2p host)")
 	}
 
 	reqItems := make([]rpc.StreamItem, 0, len(hashes))
 	for _, h := range hashes {
 		hashBytes, err := hex.DecodeString(h)
 		if err != nil || len(hashBytes) != 32 {
-			return nil, nil, fmt.Errorf("invalid checksum hash %q", h)
+			return nil, fmt.Errorf("invalid checksum hash %q", h)
 		}
 		item := rpc.StreamItem{
 			Header: rpc.StreamItemHeader{
@@ -561,66 +602,104 @@ func (c *CapnpRPCClient) DownloadItems(ctx context.Context, hashes []string) ([]
 		reqItems = append(reqItems, item)
 	}
 
-	s, err := c.p2pHost.NewStream(ctx, c.serverID, p2p.ProtocolStream)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to open download stream: %w", err)
-	}
-	defer s.Close()
-
-	pqConn, _, err := p2p.WrapClientStream(ctx, s, c.localPQCert, c.expectedServerPQKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("PQ-TLS handshake failed for download stream: %w", err)
-	}
-	defer pqConn.Close()
-
-	sender := rpc.NewStreamSender(pqConn)
-	if err := sender.SendBatch(ctx, reqItems); err != nil {
-		return nil, nil, fmt.Errorf("failed to send download request batch: %w", err)
+	var readBuf []byte
+	if usePooledBuf {
+		readBuf = c.downloadBufPool.Get().([]byte)
+		defer c.downloadBufPool.Put(readBuf)
 	}
 
-	var foundItems []rpc.ItemData
-	foundSet := make(map[string]struct{}, len(hashes))
-	receiver := rpc.NewStreamReceiver(pqConn)
-	err = receiver.ReceiveBatch(ctx, func(header rpc.StreamItemHeader, r io.Reader) error {
-		expectedHash := hex.EncodeToString(header.Hash[:])
-		data := make([]byte, header.Size)
-		if _, err := io.ReadFull(r, data); err != nil {
-			return fmt.Errorf("failed reading blob %s (%d bytes): %w", expectedHash, header.Size, err)
+	for attempt := 0; attempt < 2; attempt++ {
+		ps, reused, err := c.acquireStream(ctx)
+		if err != nil {
+			return nil, err
 		}
-		actualHash := crypto.Hash(data)
-		if hex.EncodeToString(actualHash) != expectedHash {
-			return fmt.Errorf("downloaded item %s failed checksum validation", expectedHash)
+
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = ps.pqConn.SetDeadline(deadline)
+		} else {
+			_ = ps.pqConn.SetDeadline(time.Time{})
 		}
-		foundItems = append(foundItems, rpc.ItemData{
-			Meta: rpc.Metadata{
-				Hash: expectedHash,
-				Size: int64(len(data)),
-				Type: 0,
-			},
-			Data: data,
+
+		sender := rpc.NewStreamSender(ps.pqConn)
+		if sendErr := sender.SendBatchWithOptions(ctx, reqItems, nil, rpc.BatchFlagKeepAlive); sendErr != nil {
+			ps.close()
+			if reused && attempt == 0 && ctx.Err() == nil {
+				continue
+			}
+			return nil, fmt.Errorf("failed to send download request batch: %w", sendErr)
+		}
+
+		foundSet := make(map[string]struct{}, len(hashes))
+		var deliveredAny bool
+		var callbackErr error
+		var checksumErr error
+
+		receiver := rpc.NewStreamReceiver(ps.pqConn)
+		recvErr := receiver.ReceiveBatch(ctx, func(header rpc.StreamItemHeader, r io.Reader) error {
+			var data []byte
+			if usePooledBuf && header.Size <= uint64(len(readBuf)) {
+				data = readBuf[:header.Size]
+			} else {
+				data = make([]byte, header.Size)
+			}
+			if _, err := io.ReadFull(r, data); err != nil {
+				return fmt.Errorf("failed reading blob %s (%d bytes): %w", hex.EncodeToString(header.Hash[:]), header.Size, err)
+			}
+			actualHash := blake3.Sum256(data)
+			if actualHash != header.Hash {
+				checksumErr = fmt.Errorf("downloaded item %s failed checksum validation", hex.EncodeToString(header.Hash[:]))
+				return checksumErr
+			}
+			expectedHash := hex.EncodeToString(header.Hash[:])
+			foundSet[expectedHash] = struct{}{}
+			deliveredAny = true
+			if err := onBlob(expectedHash, data); err != nil {
+				callbackErr = err
+				return err
+			}
+			return nil
 		})
-		foundSet[expectedHash] = struct{}{}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to receive download response batch: %w", err)
-	}
-
-	ack := make([]byte, 1)
-	if _, err := io.ReadFull(pqConn, ack); err != nil {
-		return nil, nil, fmt.Errorf("failed to read server download ACK: %w", err)
-	}
-	if ack[0] != 0 {
-		return nil, nil, fmt.Errorf("server download batch failed (status %d)", ack[0])
-	}
-
-	var missingHashes []string
-	for _, h := range hashes {
-		if _, ok := foundSet[h]; !ok {
-			missingHashes = append(missingHashes, h)
+		if recvErr != nil {
+			ps.close()
+			if callbackErr != nil {
+				return nil, callbackErr
+			}
+			if checksumErr != nil {
+				return nil, checksumErr
+			}
+			// If a pooled keep-alive stream was closed by the server (e.g., idle
+			// timeout) before any blob was delivered, retry once on a fresh stream.
+			if reused && attempt == 0 && !deliveredAny && ctx.Err() == nil {
+				continue
+			}
+			return nil, fmt.Errorf("failed to receive download response batch: %w", recvErr)
 		}
+
+		var ack [1]byte
+		if _, ackErr := io.ReadFull(ps.pqConn, ack[:]); ackErr != nil {
+			ps.close()
+			if reused && attempt == 0 && !deliveredAny && ctx.Err() == nil {
+				continue
+			}
+			return nil, fmt.Errorf("failed to read server download ACK: %w", ackErr)
+		}
+		if ack[0] != 0 {
+			ps.close()
+			return nil, fmt.Errorf("server download batch failed (status %d)", ack[0])
+		}
+
+		c.releaseStream(ps)
+
+		var missingHashes []string
+		for _, h := range hashes {
+			if _, ok := foundSet[h]; !ok {
+				missingHashes = append(missingHashes, h)
+			}
+		}
+		return missingHashes, nil
 	}
-	return foundItems, missingHashes, nil
+
+	return nil, fmt.Errorf("download batch failed after retry")
 }
 
 func (c *CapnpRPCClient) ListClients(ctx context.Context) ([]ClientMeta, error) {
@@ -771,11 +850,11 @@ func (c *CapnpRPCClient) SealActiveShard(ctx context.Context) (int64, error) {
 }
 
 func (c *CapnpRPCClient) Close() error {
-	c.uploadPoolMu.Lock()
-	c.uploadPoolClosed = true
-	pooled := c.uploadPool
-	c.uploadPool = nil
-	c.uploadPoolMu.Unlock()
+	c.streamPoolMu.Lock()
+	c.streamPoolClosed = true
+	pooled := c.streamPool
+	c.streamPool = nil
+	c.streamPoolMu.Unlock()
 	for _, ps := range pooled {
 		ps.close()
 	}

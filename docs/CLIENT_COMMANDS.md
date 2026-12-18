@@ -149,7 +149,7 @@ Analyze local `backup.db` (**offline** — no server connection required) to ide
 ```
 client restore [-b backup_id] <file_or_dir> [destination_dir]
 ```
-Restore a file or directory prefix from the server over PQ-TLS `/tbr/stream/2.0.0`. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal.
+Restore a file or directory prefix from the server over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams using concurrent file workers and pooled read/decrypt/decompress buffers. Defaults to the newest backup (`-b 0`) and writes decrypted files into `destination_dir` (default `restored_files`), strictly confined inside `destination_dir` to prevent path traversal. Each chunk is verified against its ciphertext BLAKE3 hash and conditionally decompressed according to its recorded `file_blobs.compressed` flag (supporting mixed compressed and uncompressed backups). Before keeping any restored file, the client verifies the reconstructed whole-file plaintext BLAKE3 checksum (`hash_plain`) and exact byte size against `backup.db` (removing any partial/corrupt output on mismatch), then restores permissions and nanosecond-precision modification times.
 
 ### status
 ```
@@ -171,7 +171,7 @@ Apply Grandfather-Father-Son (GFS) version retention rules from `retention:` in 
 ```
 client reset
 ```
-Clear local modification timestamps and dedup cache to force a full re-scan and re-offer of all files on the next backup. Does not delete any data.
+Clear local modification timestamps (`mtime` and `mtime_ns`) in `backup.db` to force a full re-scan and re-offer of all files on the next backup. Does not delete any data.
 
 ### keygen
 ```

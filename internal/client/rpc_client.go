@@ -66,6 +66,14 @@ type RPCClient interface {
 	Close() error
 }
 
+// StreamingDownloader is optionally implemented by RPCClient implementations
+// (such as CapnpRPCClient) to stream downloaded blobs directly into a caller
+// callback using pooled read buffers, avoiding per-chunk heap allocations.
+// The data slice passed to onBlob is only valid for the duration of the call.
+type StreamingDownloader interface {
+	DownloadItemsStreamed(ctx context.Context, hashes []string, onBlob func(hash string, data []byte) error) (missing []string, err error)
+}
+
 type MockRPCClient struct {
 	engine interface {
 		OfferItems(ctx context.Context, pubKey string, items []rpc.Metadata) (rpc.UploadPlan, error)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"p2p-backup/internal/client"
 	"p2p-backup/internal/crypto"
+	clientdb "p2p-backup/internal/db"
 	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
 	"p2p-backup/internal/server"
@@ -448,5 +450,241 @@ func TestPersistentUploadStreamReuseAndStaleRecovery(t *testing.T) {
 		if !bytes.Equal(foundMap[k], want) {
 			t.Fatalf("blob %s content mismatch", k[:16])
 		}
+	}
+}
+
+func TestPersistentDownloadStreamReuseStaleRecoveryAndConcurrentRestore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	mSrv, _ := crypto.GenerateMnemonic()
+	mCli, _ := crypto.GenerateMnemonic()
+	idSrv, _ := crypto.DeriveIdentity(mSrv, true)
+	idCli, _ := crypto.DeriveIdentity(mCli, true)
+
+	tmpDir := t.TempDir()
+	srvDB, err := server.InitDB(filepath.Join(tmpDir, "srv.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer srvDB.Close()
+
+	srvRM, _ := p2p.NewServerResourceManager(16)
+	srvHost, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.Identity(idSrv.Libp2pPrivKey),
+		p2p.TLSOnlySecurity(),
+		libp2p.ResourceManager(srvRM),
+	)
+	if err != nil {
+		t.Fatalf("srvHost: %v", err)
+	}
+	defer srvHost.Close()
+
+	engine := server.NewEngine(server.EngineConfig{
+		DB:               srvDB,
+		BlobStoreDir:     filepath.Join(tmpDir, "blobs"),
+		SpoolDir:         filepath.Join(tmpDir, "spool"),
+		QueueDir:         filepath.Join(tmpDir, "queue"),
+		DataShards:       2,
+		ParityShards:     1,
+		ShardSize:        16 * 1024 * 1024,
+		KeepLocalCopy:    true,
+		P2PHost:          srvHost,
+		StandaloneMode:   true,
+		MasterKey:        idSrv.MasterKey,
+		PQTLSCert:        idSrv.PQTLSCert,
+		PQKeyFingerprint: idSrv.PQKeyFingerprint,
+	})
+	defer engine.Wait()
+
+	_, err = srvDB.ExecContext(ctx,
+		"INSERT INTO clients (public_key, pq_public_key, status, max_storage_size) VALUES (?, ?, 'trusted', ?)",
+		idCli.PubKeyHex, idCli.PQKeyFingerprint, int64(512*1024*1024))
+	if err != nil {
+		t.Fatalf("insert trusted client: %v", err)
+	}
+
+	srvHost.SetStreamHandler(p2p.ProtocolRPC, func(s network.Stream) {
+		defer s.Close()
+		pubKeyHex, err := crypto.PubKeyHexForStream(srvHost, s)
+		if err != nil {
+			return
+		}
+		pqConn, _, err := p2p.WrapServerStream(ctx, s, idSrv.PQTLSCert, engine.GetPinnedPQKey(ctx, pubKeyHex))
+		if err != nil {
+			return
+		}
+		defer pqConn.Close()
+		dec := capnp.NewDecoder(pqConn)
+		dec.MaxMessageSize = p2p.MaxRPCMessageSize
+		enc := capnp.NewEncoder(pqConn)
+		codec := &testBoundedCodec{decoder: dec, encoder: enc, closer: pqConn.Close}
+		rpcConn := capnprpc.NewConn(transport.New(codec), &capnprpc.Options{
+			BootstrapClient: capnp.NewClient(server.NewRPCHandler(engine, pubKeyHex).NewServer()),
+		})
+		defer rpcConn.Close()
+		<-rpcConn.Done()
+	})
+	srvHost.SetStreamHandler(p2p.ProtocolStream, func(s network.Stream) {
+		engine.HandleUnifiedStream(s)
+	})
+
+	srvAddr := fmt.Sprintf("%s/p2p/%s", srvHost.Addrs()[0].String(), srvHost.ID().String())
+
+	cliRM, _ := p2p.NewClientResourceManager(16)
+	cliHost, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.Identity(idCli.Libp2pPrivKey),
+		p2p.TLSOnlySecurity(),
+		p2p.DialRankerOption(p2p.TransportTCP),
+		libp2p.ResourceManager(cliRM),
+	)
+	if err != nil {
+		t.Fatalf("cliHost: %v", err)
+	}
+	defer cliHost.Close()
+
+	// 1. Run a real multi-file backup using a dedicated upload client.
+	uploadClient, err := client.NewCapnpRPCClient(ctx, cliHost, srvAddr, idSrv.PubKeyHex, idSrv.PQKeyFingerprint, idCli.PQTLSCert, false, false)
+	if err != nil {
+		t.Fatalf("uploadClient: %v", err)
+	}
+	defer uploadClient.Close()
+
+	srcDir := filepath.Join(tmpDir, "src")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		// Each file spans multiple 64 KiB chunks.
+		payload := bytes.Repeat([]byte(fmt.Sprintf("restore-stream-file-%02d-", i)), 10*1024)
+		if err := os.WriteFile(filepath.Join(srcDir, fmt.Sprintf("f_%02d.bin", i)), payload, 0644); err != nil {
+			t.Fatalf("write file %d: %v", i, err)
+		}
+	}
+
+	cliDB, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer cliDB.Close()
+
+	dbJobChan := make(chan clientdb.DBJob, 512)
+	dbDone := clientdb.StartDBWriter(cliDB, dbJobChan)
+	resCh := make(chan clientdb.DBResult, 1)
+	dbJobChan <- clientdb.DBJob{
+		Query:      "INSERT INTO backups (id, start_time, status) VALUES (1, CURRENT_TIMESTAMP, 'running')",
+		ResultChan: resCh,
+	}
+	if r := <-resCh; r.Err != nil {
+		t.Fatalf("insert backup: %v", r.Err)
+	}
+
+	jobChan := make(chan client.FileJob, 32)
+	uploadChan := make(chan client.UploadJob, 128)
+	archiveChan := make(chan client.FileArchive, 32)
+	stats := client.NewBackupStats()
+
+	crawler := client.NewCrawler(cliDB, dbJobChan, []string{srcDir}, jobChan, 2, false)
+	uploader := client.NewUploader(dbJobChan, uploadChan, uploadClient, 2, 10, false, false, 1, stats)
+	stateManager := client.NewStateManager(cliDB, dbJobChan, archiveChan, false)
+	cryptoPool := client.NewCryptoPool(idCli.MasterKey, 2, uploadChan, archiveChan, false, true, stats, 10, 2)
+	cryptoPool.SetBlockSize(64 * 1024)
+
+	go stateManager.Start()
+	uploader.Start()
+	cryptoPool.Start(jobChan)
+	crawler.Start(1)
+	cryptoPool.Wait()
+	close(uploadChan)
+	close(archiveChan)
+	uploader.Wait()
+	stateManager.Wait()
+	close(dbJobChan)
+	<-dbDone
+
+	// Collect uploaded blob hashes for direct DownloadItemsStreamed reuse checks.
+	allHashes, err := uploadClient.ListAllItems(ctx)
+	if err != nil || len(allHashes) < 12 {
+		t.Fatalf("expected >= 12 uploaded blobs, got %d (err=%v)", len(allHashes), err)
+	}
+
+	// 2. Fresh download client: 12 sequential DownloadItemsStreamed batches MUST reuse 1 PQ-TLS handshake!
+	dlClient, err := client.NewCapnpRPCClient(ctx, cliHost, srvAddr, idSrv.PubKeyHex, idSrv.PQKeyFingerprint, idCli.PQTLSCert, false, false)
+	if err != nil {
+		t.Fatalf("dlClient: %v", err)
+	}
+	defer dlClient.Close()
+
+	for i := 0; i < 12; i++ {
+		h := allHashes[i]
+		gotCount := 0
+		missing, err := dlClient.DownloadItemsStreamed(ctx, []string{h}, func(hash string, data []byte) error {
+			if hash != h || len(data) == 0 {
+				return fmt.Errorf("unexpected blob %s len=%d", hash, len(data))
+			}
+			gotCount++
+			return nil
+		})
+		if err != nil || len(missing) != 0 || gotCount != 1 {
+			t.Fatalf("sequential download %d failed: err=%v missing=%v got=%d", i, err, missing, gotCount)
+		}
+	}
+	if hs := dlClient.StreamHandshakes(); hs != 1 {
+		t.Fatalf("expected 1 PQ-TLS handshake across 12 sequential downloads, got %d", hs)
+	}
+
+	// 3. Full concurrent Restorer (4 workers) over dlClient MUST reuse pooled streams (<= 4 handshakes)
+	// and restore all 8 multi-chunk files byte-for-byte!
+	restoreDir := filepath.Join(tmpDir, "restored")
+	restorer := client.NewRestorer(cliDB, dlClient, idCli.MasterKey, restoreDir, false)
+	restorer.SetWorkers(4)
+	if err := restorer.Restore(ctx, srcDir, 0); err != nil {
+		t.Fatalf("concurrent Restore failed: %v", err)
+	}
+	if hs := dlClient.StreamHandshakes(); hs > 4 {
+		t.Fatalf("expected <= 4 PQ-TLS handshakes for 4-worker concurrent restore, got %d", hs)
+	}
+	rep, err := client.VerifyBackupAgainstDir(ctx, cliDB, client.VerifyOptions{
+		BackupRoot: srcDir,
+		LocalDir:   restoreDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyBackupAgainstDir: %v", err)
+	}
+	if rep.IdenticalCount != 8 || rep.ChangedCount != 0 || rep.MissingCount != 0 {
+		t.Fatalf("expected 8 identical restored files, got %+v", rep)
+	}
+
+	// 4. Stale download stream recovery: expire pooled stream via StreamIdleTimeout
+	// and verify DownloadItemsStreamed transparently reconnects on a fresh stream.
+	engine.StreamIdleTimeout = 60 * time.Millisecond
+	staleDLClient, err := client.NewCapnpRPCClient(ctx, cliHost, srvAddr, idSrv.PubKeyHex, idSrv.PQKeyFingerprint, idCli.PQTLSCert, false, false)
+	if err != nil {
+		t.Fatalf("staleDLClient: %v", err)
+	}
+	defer staleDLClient.Close()
+
+	if missing, err := staleDLClient.DownloadItemsStreamed(ctx, []string{allHashes[0]}, func(string, []byte) error { return nil }); err != nil || len(missing) != 0 {
+		t.Fatalf("initial download on staleDLClient failed: err=%v missing=%v", err, missing)
+	}
+	if hs := staleDLClient.StreamHandshakes(); hs != 1 {
+		t.Fatalf("expected 1 handshake before idle expiry, got %d", hs)
+	}
+
+	time.Sleep(180 * time.Millisecond)
+
+	gotAfterRecovery := false
+	if missing, err := staleDLClient.DownloadItemsStreamed(ctx, []string{allHashes[1]}, func(hash string, data []byte) error {
+		if hash == allHashes[1] && len(data) > 0 {
+			gotAfterRecovery = true
+		}
+		return nil
+	}); err != nil || len(missing) != 0 || !gotAfterRecovery {
+		t.Fatalf("expected transparent retry after idle server close: err=%v missing=%v got=%v", err, missing, gotAfterRecovery)
+	}
+	if hs := staleDLClient.StreamHandshakes(); hs != 2 {
+		t.Fatalf("expected 2nd handshake after stale download stream recovery, got %d", hs)
 	}
 }

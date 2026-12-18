@@ -232,18 +232,21 @@ func TestCryptoPoolLazyCipherBufsBoundedCacheAndCustomBlockSize(t *testing.T) {
 
 	// 3. Direct cache check: an in-flight entry must NEVER be evicted by completed entries.
 	cache := newSessionDedupCache(2)
-	inFlight, loaded := cache.lookupOrClaim("in-flight-key")
+	var inFlightKey chunkKey
+	copy(inFlightKey[:], "in-flight-key")
+	inFlight, loaded := cache.lookupOrClaim(inFlightKey)
 	if loaded {
 		t.Fatal("expected fresh claim for in-flight-key")
 	}
 	for i := 0; i < 6; i++ {
-		k := fmt.Sprintf("done-%d", i)
+		var k chunkKey
+		k[0] = byte(i + 1)
 		e, _ := cache.lookupOrClaim(k)
-		cache.complete(k, e, "enc-"+k)
+		cache.complete(k, e, fmt.Sprintf("enc-done-%d", i))
 	}
-	got, stillPresent := cache.lookupOrClaim("in-flight-key")
+	got, stillPresent := cache.lookupOrClaim(inFlightKey)
 	if !stillPresent || got != inFlight {
 		t.Fatalf("in-flight entry was evicted before completion!")
 	}
-	cache.complete("in-flight-key", inFlight, "enc-in-flight")
+	cache.complete(inFlightKey, inFlight, "enc-in-flight")
 }

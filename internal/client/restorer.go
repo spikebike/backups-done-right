@@ -9,7 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -29,13 +31,84 @@ func writeZerosToHasher(w io.Writer, n int) {
 	}
 }
 
+const defaultRestoreWorkers = 4
+
 // Restorer handles downloading and decrypting files from the backup server.
 type Restorer struct {
-	DB        *sql.DB
-	RPCClient RPCClient
-	Key       []byte
-	OutputDir string
-	Verbose   bool
+	DB         *sql.DB
+	RPCClient  RPCClient
+	Key        []byte
+	OutputDir  string
+	Verbose    bool
+	NumWorkers int // Concurrent file restore workers (<= 0 defaults to min(max(NumCPU, 2), 4))
+
+	encOnce   sync.Once
+	encryptor *crypto.ChunkEncryptor
+	pathMu    sync.Mutex // Serializes symlink-parent validation + file/symlink creation
+}
+
+// SetWorkers configures the number of concurrent file workers used by Restore.
+func (r *Restorer) SetWorkers(n int) {
+	r.NumWorkers = n
+}
+
+func (r *Restorer) effectiveWorkers() int {
+	if r.NumWorkers > 0 {
+		return r.NumWorkers
+	}
+	w := runtime.NumCPU()
+	if w < 2 {
+		w = 2
+	}
+	if w > defaultRestoreWorkers {
+		w = defaultRestoreWorkers
+	}
+	return w
+}
+
+func (r *Restorer) getEncryptor() *crypto.ChunkEncryptor {
+	r.encOnce.Do(func() {
+		if len(r.Key) == crypto.KeySize {
+			if enc, err := crypto.NewChunkEncryptor(r.Key); err == nil {
+				r.encryptor = enc
+			}
+		}
+	})
+	return r.encryptor
+}
+
+func (r *Restorer) decryptChunk(ciphertext []byte, dst []byte) ([]byte, error) {
+	if enc := r.getEncryptor(); enc != nil {
+		return enc.DecryptTo(ciphertext, dst)
+	}
+	return crypto.Decrypt(r.Key, ciphertext)
+}
+
+// restoreScratch holds per-worker reusable decryption/decompression buffers
+// and a single-threaded Zstandard decoder reused across chunks and files.
+type restoreScratch struct {
+	decryptBuf    []byte
+	decompressBuf []byte
+	zstdDecoder   *zstd.Decoder
+}
+
+func (s *restoreScratch) ensureZstdDecoder() (*zstd.Decoder, error) {
+	if s.zstdDecoder != nil {
+		return s.zstdDecoder, nil
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize zstd decoder: %w", err)
+	}
+	s.zstdDecoder = dec
+	return dec, nil
+}
+
+func (s *restoreScratch) close() {
+	if s.zstdDecoder != nil {
+		s.zstdDecoder.Close()
+		s.zstdDecoder = nil
+	}
 }
 
 // ResolveRestorePath normalizes a manifest restore path and verifies that the
@@ -163,14 +236,71 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 		return fmt.Errorf("no files found matching %s", targetPath)
 	}
 
-	var failedCount int
-	var lastErr error
-	for _, f := range filesToRestore {
-		if err := r.RestoreFile(ctx, f, targetBackupID, targetPath); err != nil {
-			log.Printf("Failed to restore %s: %v", f, err)
-			failedCount++
-			lastErr = err
+	workers := r.effectiveWorkers()
+	if workers <= 1 || len(filesToRestore) <= 1 {
+		scratch := &restoreScratch{}
+		defer scratch.close()
+		var failedCount int
+		var lastErr error
+		for _, f := range filesToRestore {
+			if err := r.restoreFileWithScratch(ctx, f, targetBackupID, targetPath, scratch); err != nil {
+				log.Printf("Failed to restore %s: %v", f, err)
+				failedCount++
+				lastErr = err
+			}
 		}
+		if failedCount > 0 {
+			return fmt.Errorf("failed to restore %d of %d file(s) (last error: %w)", failedCount, len(filesToRestore), lastErr)
+		}
+		return nil
+	}
+
+	if workers > len(filesToRestore) {
+		workers = len(filesToRestore)
+	}
+
+	fileCh := make(chan string, min(len(filesToRestore), workers*4))
+	var (
+		wg          sync.WaitGroup
+		errMu       sync.Mutex
+		failedCount int
+		lastErr     error
+	)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scratch := &restoreScratch{}
+			defer scratch.close()
+			for f := range fileCh {
+				if err := r.restoreFileWithScratch(ctx, f, targetBackupID, targetPath, scratch); err != nil {
+					log.Printf("Failed to restore %s: %v", f, err)
+					errMu.Lock()
+					failedCount++
+					lastErr = err
+					errMu.Unlock()
+				}
+			}
+		}()
+	}
+
+	cancelled := false
+	for _, f := range filesToRestore {
+		select {
+		case fileCh <- f:
+		case <-ctx.Done():
+			cancelled = true
+		}
+		if cancelled {
+			break
+		}
+	}
+	close(fileCh)
+	wg.Wait()
+
+	if cancelled && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if failedCount > 0 {
 		return fmt.Errorf("failed to restore %d of %d file(s) (last error: %w)", failedCount, len(filesToRestore), lastErr)
@@ -182,6 +312,12 @@ func (r *Restorer) Restore(ctx context.Context, targetPath string, targetBackupI
 // RestoreFile queries the local database for a file's chunks, downloads them,
 // decrypts them, and reassembles the file into the output directory.
 func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetBackupID int64, baseTargetPath string) error {
+	scratch := &restoreScratch{}
+	defer scratch.close()
+	return r.restoreFileWithScratch(ctx, relativePath, targetBackupID, baseTargetPath, scratch)
+}
+
+func (r *Restorer) restoreFileWithScratch(ctx context.Context, relativePath string, targetBackupID int64, baseTargetPath string, scratch *restoreScratch) error {
 	// 1. Look up the file and its directory in the database
 	dirPath := filepath.Dir(relativePath)
 	fileName := filepath.Base(relativePath)
@@ -226,16 +362,21 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 				return fmt.Errorf("restored symlink %s failed target checksum verification: got %s, expected %s", relativePath, actualTargetHash, meta.PlainHash)
 			}
 		}
+		r.pathMu.Lock()
 		if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
+			r.pathMu.Unlock()
 			return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+			r.pathMu.Unlock()
 			return fmt.Errorf("failed to create output directory: %w", err)
 		}
 		_ = os.Remove(outPath) // Replace any existing file or symlink cleanly
 		if err := os.Symlink(meta.SymlinkTarget, outPath); err != nil {
+			r.pathMu.Unlock()
 			return fmt.Errorf("failed to create symlink %s -> %s: %w", outPath, meta.SymlinkTarget, err)
 		}
+		r.pathMu.Unlock()
 		if fileUID != 0 || fileGID != 0 {
 			_ = os.Lchown(outPath, fileUID, fileGID)
 		}
@@ -243,10 +384,6 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 			log.Printf("Restored symlink %s -> %s", relativePath, meta.SymlinkTarget)
 		}
 		return nil
-	}
-
-	if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
-		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 	}
 
 	// 2. Get the list of encrypted chunks (and compression flags) for this file, in order
@@ -265,20 +402,34 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		if expectedPlainHash != emptyHash {
 			return fmt.Errorf("restored file %s failed plaintext checksum verification: got %s, expected %s", relativePath, emptyHash, expectedPlainHash)
 		}
+		r.pathMu.Lock()
+		if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
+			r.pathMu.Unlock()
+			return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
+		}
 		if err := r.writeEmptyFile(outPath); err != nil {
+			r.pathMu.Unlock()
 			return err
 		}
+		r.pathMu.Unlock()
 		r.applyMetadata(outPath, fileMtime, meta.MtimeNs, fileUID, fileGID, fileMode)
 		return nil
 	}
 	if len(chunks) == 0 && originalSize != 0 {
 		return fmt.Errorf("restored file %s size mismatch: got 0 bytes (0 chunks), expected %d bytes", relativePath, originalSize)
 	}
+
+	r.pathMu.Lock()
+	if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
+		r.pathMu.Unlock()
+		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+		r.pathMu.Unlock()
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
-
 	outFile, err := os.Create(outPath)
+	r.pathMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to create output file: %w", err)
 	}
@@ -291,6 +442,8 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	}()
 
 	// 4. Download, decrypt, and write chunks in batches of 10.
+	//    - Stream blobs directly through pooled read/decrypt/decompress buffers
+	//      when RPCClient supports StreamingDownloader (zero ~12 MiB/chunk allocs).
 	//    - Deduplicate repeated chunk hashes (e.g. thousands of sparse zero chunks)
 	//      so identical blobs are downloaded/decrypted once instead of every batch.
 	//    - Preserve sparse holes by seeking past all-zero chunks and truncating
@@ -299,18 +452,6 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	endedWithHole := false
 	batchSize := 10
 	plainHasher := blake3.New(32, nil)
-
-	var zstdDecoder *zstd.Decoder
-	for _, c := range chunks {
-		if c.Compressed {
-			zstdDecoder, err = zstd.NewReader(nil)
-			if err != nil {
-				return fmt.Errorf("failed to initialize zstd decoder: %w", err)
-			}
-			defer zstdDecoder.Close()
-			break
-		}
-	}
 
 	type cachedRestoredChunk struct {
 		isZero bool
@@ -325,17 +466,132 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	nonZeroCached := 0
 	const maxNonZeroCached = 4
 
-	for i := 0; i < len(chunks); i += batchSize {
-		end := i + batchSize
-		if end > len(chunks) {
-			end = len(chunks)
+	writeCachedEntry := func(chunkRef FileChunkRef, entry cachedRestoredChunk) error {
+		remainingUses[chunkRef]--
+		if remainingUses[chunkRef] <= 0 {
+			if !entry.isZero {
+				nonZeroCached--
+			}
+			delete(chunkCache, chunkRef)
 		}
-		batchChunks := chunks[i:end]
+		if entry.isZero {
+			if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
+				return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
+			}
+			writeZerosToHasher(plainHasher, entry.size)
+			bytesRestored += int64(entry.size)
+			endedWithHole = true
+			return nil
+		}
+		n, err := outFile.Write(entry.data)
+		if err != nil {
+			return fmt.Errorf("failed to write cached chunk to disk: %w", err)
+		}
+		_, _ = plainHasher.Write(entry.data)
+		bytesRestored += int64(n)
+		endedWithHole = false
+		return nil
+	}
 
-		// Fetch only unique blob hashes in this batch whose chunk reference is not already cached.
+	decryptDecompressAndWrite := func(chunkIdx int, chunkRef FileChunkRef, ciphertext []byte) error {
+		remainingUses[chunkRef]--
+		usesLeft := remainingUses[chunkRef]
+
+		decrypted, err := r.decryptChunk(ciphertext, scratch.decryptBuf)
+		if err != nil {
+			return fmt.Errorf("failed to decrypt chunk %d (%s): %w", chunkIdx, chunkRef.Hash, err)
+		}
+		if cap(decrypted) > cap(scratch.decryptBuf) {
+			scratch.decryptBuf = decrypted[:0]
+		}
+
+		var plaintext []byte
+		if chunkRef.Compressed {
+			dec, err := scratch.ensureZstdDecoder()
+			if err != nil {
+				return err
+			}
+			plaintext, err = dec.DecodeAll(decrypted, scratch.decompressBuf[:0])
+			if err != nil {
+				return fmt.Errorf("failed to decompress chunk %d (%s): %w", chunkIdx, chunkRef.Hash, err)
+			}
+			if cap(plaintext) > cap(scratch.decompressBuf) {
+				scratch.decompressBuf = plaintext[:0]
+			}
+		} else {
+			plaintext = decrypted
+		}
+
+		_, _ = plainHasher.Write(plaintext)
+
+		if isAllZeros(plaintext) {
+			if usesLeft > 0 {
+				chunkCache[chunkRef] = cachedRestoredChunk{isZero: true, size: len(plaintext)}
+			}
+			if _, err := outFile.Seek(int64(len(plaintext)), io.SeekCurrent); err != nil {
+				return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
+			}
+			bytesRestored += int64(len(plaintext))
+			endedWithHole = true
+			return nil
+		}
+
+		if usesLeft > 0 && nonZeroCached < maxNonZeroCached {
+			chunkCache[chunkRef] = cachedRestoredChunk{
+				size: len(plaintext),
+				data: append([]byte(nil), plaintext...),
+			}
+			nonZeroCached++
+		}
+		n, err := outFile.Write(plaintext)
+		if err != nil {
+			return fmt.Errorf("failed to write decrypted chunk to disk: %w", err)
+		}
+		bytesRestored += int64(n)
+		endedWithHole = false
+		return nil
+	}
+
+	streamer, hasStreamer := r.RPCClient.(StreamingDownloader)
+
+	for i := 0; i < len(chunks); i += batchSize {
+		end := min(i+batchSize, len(chunks))
+		batchChunks := chunks[i:end]
+		nextIdx := 0
+
+		flushReady := func(pendingCipher map[string][]byte) error {
+			for nextIdx < len(batchChunks) {
+				cr := batchChunks[nextIdx]
+				if entry, ok := chunkCache[cr]; ok {
+					if err := writeCachedEntry(cr, entry); err != nil {
+						return err
+					}
+					nextIdx++
+					continue
+				}
+				if pendingCipher != nil {
+					if ct, ok := pendingCipher[cr.Hash]; ok {
+						if err := decryptDecompressAndWrite(i+nextIdx, cr, ct); err != nil {
+							return err
+						}
+						nextIdx++
+						continue
+					}
+				}
+				break
+			}
+			return nil
+		}
+
+		// Flush any leading already-cached chunks before requesting from server.
+		if err := flushReady(nil); err != nil {
+			return err
+		}
+
+		// Fetch only unique blob hashes in the remaining batch that aren't cached.
 		var toFetch []string
-		seenInBatch := make(map[string]struct{}, len(batchChunks))
-		for _, c := range batchChunks {
+		seenInBatch := make(map[string]struct{}, len(batchChunks)-nextIdx)
+		for _, c := range batchChunks[nextIdx:] {
 			if _, cached := chunkCache[c]; cached {
 				continue
 			}
@@ -346,96 +602,65 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 			toFetch = append(toFetch, c.Hash)
 		}
 
-		chunkDataMap := make(map[string][]byte, len(toFetch))
+		var pendingCipher map[string][]byte
 		if len(toFetch) > 0 {
-			foundBlobs, missingHashes, err := r.RPCClient.DownloadItems(ctx, toFetch)
-			if err != nil {
-				return fmt.Errorf("failed to download items from server: %w", err)
-			}
-			if len(missingHashes) > 0 {
-				return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
-			}
-			for _, b := range foundBlobs {
-				chunkDataMap[b.Meta.Hash] = b.Data
+			if hasStreamer {
+				missingHashes, err := streamer.DownloadItemsStreamed(ctx, toFetch, func(hash string, ciphertext []byte) error {
+					if nextIdx < len(batchChunks) && batchChunks[nextIdx].Hash == hash {
+						// Fast path: server returned blob in exact sequence order;
+						// decrypt, decompress, and write directly from the pooled read buffer.
+						if err := decryptDecompressAndWrite(i+nextIdx, batchChunks[nextIdx], ciphertext); err != nil {
+							return err
+						}
+						nextIdx++
+						// If the same hash is needed again later in this batch and wasn't
+						// cached (e.g., non-zero cache full), retain a copy for this batch.
+						for _, rem := range batchChunks[nextIdx:] {
+							if rem.Hash == hash {
+								if _, cached := chunkCache[rem]; !cached {
+									if pendingCipher == nil {
+										pendingCipher = make(map[string][]byte)
+									}
+									pendingCipher[hash] = append([]byte(nil), ciphertext...)
+									break
+								}
+							}
+						}
+						return flushReady(pendingCipher)
+					}
+					// Out-of-order response fallback: copy out of borrowed buffer until earlier chunks arrive.
+					if pendingCipher == nil {
+						pendingCipher = make(map[string][]byte, len(toFetch))
+					}
+					pendingCipher[hash] = append([]byte(nil), ciphertext...)
+					return flushReady(pendingCipher)
+				})
+				if err != nil {
+					return fmt.Errorf("failed to download items from server: %w", err)
+				}
+				if len(missingHashes) > 0 {
+					return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
+				}
+			} else {
+				foundBlobs, missingHashes, err := r.RPCClient.DownloadItems(ctx, toFetch)
+				if err != nil {
+					return fmt.Errorf("failed to download items from server: %w", err)
+				}
+				if len(missingHashes) > 0 {
+					return fmt.Errorf("server is missing %d required chunks for this file (e.g., %s)", len(missingHashes), missingHashes[0])
+				}
+				pendingCipher = make(map[string][]byte, len(foundBlobs))
+				for _, b := range foundBlobs {
+					pendingCipher[b.Meta.Hash] = b.Data
+				}
 			}
 		}
 
-		for j, chunkRef := range batchChunks {
-			remainingUses[chunkRef]--
-			usesLeft := remainingUses[chunkRef]
-
-			if entry, ok := chunkCache[chunkRef]; ok {
-				if usesLeft <= 0 {
-					if !entry.isZero {
-						nonZeroCached--
-					}
-					delete(chunkCache, chunkRef)
-				}
-				if entry.isZero {
-					if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
-						return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
-					}
-					writeZerosToHasher(plainHasher, entry.size)
-					bytesRestored += int64(entry.size)
-					endedWithHole = true
-				} else {
-					n, err := outFile.Write(entry.data)
-					if err != nil {
-						return fmt.Errorf("failed to write cached chunk to disk: %w", err)
-					}
-					_, _ = plainHasher.Write(entry.data)
-					bytesRestored += int64(n)
-					endedWithHole = false
-				}
-				continue
-			}
-
-			ciphertext, ok := chunkDataMap[chunkRef.Hash]
-			if !ok {
-				return fmt.Errorf("critical error: server said it found blob %s but didn't return data", chunkRef.Hash)
-			}
-
-			decrypted, err := crypto.Decrypt(r.Key, ciphertext)
-			if err != nil {
-				return fmt.Errorf("failed to decrypt chunk %d (%s): %w", i+j, chunkRef.Hash, err)
-			}
-
-			var plaintext []byte
-			if chunkRef.Compressed {
-				plaintext, err = zstdDecoder.DecodeAll(decrypted, nil)
-				if err != nil {
-					return fmt.Errorf("failed to decompress chunk %d (%s): %w", i+j, chunkRef.Hash, err)
-				}
-			} else {
-				plaintext = decrypted
-			}
-
-			_, _ = plainHasher.Write(plaintext)
-
-			if isAllZeros(plaintext) {
-				if usesLeft > 0 {
-					chunkCache[chunkRef] = cachedRestoredChunk{isZero: true, size: len(plaintext)}
-				}
-				if _, err := outFile.Seek(int64(len(plaintext)), io.SeekCurrent); err != nil {
-					return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
-				}
-				bytesRestored += int64(len(plaintext))
-				endedWithHole = true
-			} else {
-				if usesLeft > 0 && nonZeroCached < maxNonZeroCached {
-					chunkCache[chunkRef] = cachedRestoredChunk{
-						size: len(plaintext),
-						data: append([]byte(nil), plaintext...),
-					}
-					nonZeroCached++
-				}
-				n, err := outFile.Write(plaintext)
-				if err != nil {
-					return fmt.Errorf("failed to write decrypted chunk to disk: %w", err)
-				}
-				bytesRestored += int64(n)
-				endedWithHole = false
-			}
+		if err := flushReady(pendingCipher); err != nil {
+			return err
+		}
+		if nextIdx < len(batchChunks) {
+			return fmt.Errorf("critical error: server said it found blob %s but didn't return data", batchChunks[nextIdx].Hash)
 		}
 	}
 

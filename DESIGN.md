@@ -11,24 +11,24 @@ Runs on the user's machine, crawls directories, and handles all plaintext data.
 
 #### Concurrency Pipeline (Go Channels)
 The client uses a highly parallel, configurable pipeline to maximize hardware utilization:
-1. **Initialization**: Reads config (threads, directories, keys). Queues target directories into the `dbJobChan` and `jobChan`.
-2. **Scanner Pool (`scan_threads`)**: Workers scan for new/modified files (via timestamps) and enqueue file paths to the `jobChan`.
-3. **Crypto Pool (`crypto_threads`)**: Workers dequeue files. For each file:
-   - Reads file in exactly 4MB chunks.
-   - Calculates plaintext BLAKE3 hash.
-   - Encrypts chunk (XChaCha20-Poly1305) using the first 24 bytes of the plaintext hash as the nonce (Convergent Encryption).
-   - Calculates encrypted BLAKE3 hash.
-   - Writes to a `spool_dir`.
-   - On completion, atomically moves the file to `upload_dir` named by its `hash_encrypted`.
-   - Records the chunk sequence in the local SQLite database.
-   - Enqueues `UploadJob` to `uploadChan`.
-4. **Upload Thread**: Consumes `uploadChan`, batches chunks, and offers them to the Server. Uploads missing chunks using Cap'n Proto over secure libp2p streams.
+1. **Initialization**: Reads config (threads, directories, keys). Queues target directories into `dbJobChan` and `jobChan`.
+2. **Scanner Pool (`scan_threads`)**: Workers walk directories and detect new/changed files by comparing `mtime`, sub-second `mtime_ns`, file size, regular/symlink type, and symlink target against `backup.db`, enqueueing `FileJob`s to `jobChan`.
+3. **Crypto Pool (`crypto_threads`)**: Workers dequeue files (fanning chunks of large files > `4 * block_size_bytes` across a shared chunk-worker pool). For each file:
+   - Streams raw bytes into a whole-file plaintext BLAKE3 hasher (`hash_plain`) while reading in `block_size_bytes` (default 4 MiB) chunks.
+   - Optionally compresses each chunk with Zstandard (`enable_compression`).
+   - Computes one 32-byte keyed BLAKE3 hash over the post-compression chunk: the full `[32]byte` value keys a bounded FIFO session deduplication cache, and the first 24 bytes form the convergent XChaCha20-Poly1305 nonce.
+   - Encrypts into a lazily allocated, semaphore-bounded cipher buffer and computes the unkeyed ciphertext BLAKE3 hash (`hash_encrypted`).
+   - Records the file version and chunk sequence in local SQLite (`backup.db`).
+   - Enqueues an in-memory `UploadJob` (with buffer `Release` and failure cache-eviction `OnFail` callbacks) to `uploadChan`.
+4. **Uploader (`upload_threads`)**: Batches chunks, offers hashes to the server over PQ-TLS `/tbr/stream/2.0.0`, streams only missing chunks with bounded retries, and rolls back any `file_versions` referencing permanently failed chunks before `backup.db` is committed.
 
 #### Local State (SQLite)
-Normalized schema acts as the File System Manifest. Client-side deduplication has been deliberately removed to reduce RAM usage and allow pure streaming.
+Normalized schema acts as the versioned File System Manifest (`backup.db`):
+- **`backups` table**: `id` (PK), `timestamp`, `status`.
 - **`directories` table**: `id` (PK), `full_path`, `first_seen`, `last_seen`.
-- **`files` table**: `id` (PK), `dir_id` (FK), `filename`, `first_seen`, `last_seen`, `mtime`, `size`, `hash_plain`, `hash_encrypted`.
-- **`file_blobs` table**: Maps `file_id` directly to `hash_encrypted`, `size`, and `sequence`. This is the recipe to rebuild a file during restore.
+- **`files` table**: `id` (PK), `dir_id` (FK), `filename`, `first_seen`, `last_seen`.
+- **`file_versions` table**: `id` (PK), `file_id` (FK), `backup_id` (FK), `mtime`, `mtime_ns`, `size`, `uid`, `gid`, `mode`, `hash_plain`, `deleted`, `symlink_target`.
+- **`file_blobs` table**: Maps `file_version_id` directly to `hash_encrypted`, `size`, `sequence`, and `compressed` (`1` = Zstd-compressed, `0` = raw). This is the recipe to rebuild a file during restore.
 
 #### Client CLI Commands
 - `backup <dir1> <dir2> ...` — Run a backup of the specified directories.
@@ -39,10 +39,10 @@ Normalized schema acts as the File System Manifest. Client-side deduplication ha
 - `listpeers` — Display all known peers with their status, storage usage, and last-seen timestamp.
 
 #### Restoration
-The client features a flexible dynamic restorer that manages file retrieval:
-- **Batched Downloading**: Downloads required encrypted chunks from the server in batches (max 10 chunks at a time, or 40MB) to seamlessly respect remote Cap'n Proto memory allocation limits. 
-- **Zero-Copy Memory Safety**: Explicitly manages underlying Cap'n Proto arenas by copying internal data bytes instantly, preventing deferred garbage collector corruptions during the slower decryption routines.
-- **Relative Path Mapping**: Intelligently strips the origin target directory root from the queried absolute database values using relative maps. This ensures files are placed inside explicitly configured `destination_dir` pathways cleanly, rather than endlessly concatenating deep absolute strings inside the folder.
+The client features a concurrent, streaming restorer that mirrors the upload pipeline's pooling optimizations:
+- **Pooled Keep-Alive Streaming & Zero-Alloc Buffers**: Restores multiple files concurrently across a worker pool (`Restorer.NumWorkers`, default up to 4) over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams (reusing ML-DSA-87 / ML-KEM-1024 sessions across batches and files, with transparent stale-stream retry). Each worker streams verified chunks through a pooled read buffer, cached XChaCha20-Poly1305 AEAD (`ChunkEncryptor.DecryptTo`), reusable decrypt/decompress buffers, and a per-worker single-threaded Zstandard decoder (`file_blobs.compressed`).
+- **Whole-File Integrity Verification**: Streams every restored byte (including zero-filled sparse holes) through BLAKE3 and asserts both the final `hash_plain` and exact byte count against `file_versions` before keeping the output file; partial or corrupted output is removed on error.
+- **Relative Path Mapping & Metadata**: Strips the origin target directory root safely inside `destination_dir` (`ResolveRestorePath`) to prevent path traversal and restores file permissions and nanosecond-precision `mtime`/`mtime_ns`.
 
 ### 2. The Server (Zero-Knowledge P2P Node)
 Runs locally or remotely. Never sees plaintext data or client encryption keys.

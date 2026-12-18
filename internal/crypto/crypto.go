@@ -167,6 +167,24 @@ func (e *ChunkEncryptor) EncryptWithNonce(plaintext []byte, nonce []byte, dst []
 	return e.aead.Seal(dst, nonce, plaintext, nil), nil
 }
 
+// DecryptTo authenticates and decrypts ciphertext into dst using the cached
+// XChaCha20-Poly1305 AEAD cipher. When dst has sufficient capacity, its backing
+// array is reused without heap allocation. Safe for concurrent use.
+func (e *ChunkEncryptor) DecryptTo(ciphertext []byte, dst []byte) ([]byte, error) {
+	if len(ciphertext) < NonceSizeX {
+		return nil, ErrInvalidCiphertext
+	}
+	nonce := ciphertext[:NonceSizeX]
+	encryptedData := ciphertext[NonceSizeX:]
+	plainLen := max(0, len(encryptedData)-e.aead.Overhead())
+	if cap(dst) >= plainLen {
+		dst = dst[:0]
+	} else {
+		dst = make([]byte, 0, plainLen)
+	}
+	return e.aead.Open(dst, nonce, encryptedData, nil)
+}
+
 // EncryptTo is like Encrypt but writes into a caller-provided buffer to avoid
 // heap allocation. The dst slice is reset to length 0 but its backing array is
 // reused when capacity is sufficient. Returns the ciphertext slice (a sub-slice

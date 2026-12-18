@@ -18,66 +18,64 @@ The client uses a multi-stage, channel-based pipeline to back up files. Each sta
 
 ### 1. Scanner Pool (`scan_threads`, default 4)
 
-Scanner workers walk the configured backup directories and compare each file's modification time (`mtime`) against the local SQLite database. Files that are new or changed are sent as `FileJob` structs into `jobChan` (buffered channel, capacity 1000). Deleted files are marked in the database.
+Scanner workers walk the configured backup directories and compare each file's metadata against the local SQLite database: modification time (`mtime` + sub-second `mtime_ns`), file size, regular-file vs. symlink type, and symlink target. Files that are new or changed (including size changes, older `mtime`, sub-second edits, or file/symlink swaps) are sent as `FileJob` structs into `jobChan` (buffered channel, capacity 1000). Deleted files are marked in the database.
 
 ### 2. Crypto Pool (`crypto_threads`, default `NumCPU`)
 
-Crypto workers consume `FileJob` entries from `jobChan`. For each file:
+Crypto workers consume `FileJob` entries from `jobChan`. Files larger than `4 * block_size_bytes` (16 MiB by default) automatically fan their chunks across a shared chunk-worker pool so a single large file saturates multiple cores. For each file:
 
-1. **Read** the file in 4MB chunks using a pooled read buffer.
-2. **Compress** each chunk with zstd.
-3. **Check session deduplication** — an ultra-fast in-memory `sync.Map` checks if this exact plain hash has already been processed or is currently being processed by another worker in this session, avoiding duplicate crypto work.
-4. **Grab a cipher buffer** from the pre-allocated free-list (`<-cipherBufs`). This blocks if all buffers are in use, providing natural backpressure.
-5. **Encrypt** the compressed chunk into the buffer using XChaCha20-Poly1305 with Convergent Encryption (the BLAKE3 hash of the plaintext determines the nonce).
-6. **Send an `UploadJob`** into `uploadChan`, carrying the encrypted data and a `Release()` callback that returns the buffer to the free-list.
-7. **Record the chunk** in the local SQLite `file_blobs` table to track the file's reconstruction recipe.
+1. **Read & full-file hash** — Read the file in `block_size_bytes` (default 4 MiB) chunks using a pooled read buffer and stream raw bytes into a whole-file BLAKE3 hasher (`hash_plain`, verified later on restore).
+2. **Compress (optional)** — If `crypto.enable_compression` is true, compress each chunk with Zstandard (`SpeedFastest`) into a worker-local reusable buffer.
+3. **Keyed BLAKE3 & session deduplication** — Compute one 32-byte keyed BLAKE3 hash over the post-compression chunk. Its full `[32]byte` value is used as the key in a bounded FIFO in-memory session deduplication cache (avoiding duplicate crypto work and hex-encoding allocations), and its first 24 bytes serve as the convergent XChaCha20-Poly1305 nonce.
+4. **Grab a cipher buffer** — Acquire a slot from the bounded semaphore and pull a reusable buffer from the lazy free-list (allocating on demand up to the configured cap). This blocks if all slots are in use, providing natural backpressure.
+5. **Encrypt & ciphertext hash** — Encrypt the chunk using XChaCha20-Poly1305 (`EncryptWithNonce`) and compute the unkeyed BLAKE3 hash of the ciphertext (`hash_encrypted`), which the zero-knowledge server uses for ingest verification and cross-host deduplication.
+6. **Send an `UploadJob`** — Push the encrypted chunk into `uploadChan`, carrying `Release()` (returns the buffer to the free-list) and `OnFail()` (evicts the chunk from the session cache if upload fails so subsequent chunks in the same run can self-heal).
+7. **Record the recipe** — Save the file version (`file_versions`, including `mtime`, `mtime_ns`, exact bytes read, and whole-file `hash_plain`) and per-chunk recipe (`file_blobs`, including `hash_encrypted`, `size`, `sequence`, and `compressed`) in local SQLite (`backup.db`).
 
 ### 3. Offer Pipeline (`upload_threads`, default 2)
 
 Offer Pipeline workers consume `UploadJob` entries from `uploadChan` and accumulate them into batches of `batch_upload_size`. For each full batch:
 
-1. **Offer** — Send the batch's hashes and sizes to the server via the `OfferBlobs` Cap'n Proto RPC. The server executes a highly optimized bulk SQLite check and responds with indices of chunks it doesn't already have.
+1. **Offer** — Send the batch's hashes and sizes to the server over PQ-TLS (`/tbr/stream/2.0.0`). The server executes a bulk SQLite check and responds with indices of chunks it doesn't already have. Transient network/RPC errors are retried with bounded exponential backoff (non-retryable auth/quota errors fail fast).
 2. **Filter & Release** — Instantly release buffers for any unneeded chunks back to the free-list, preventing them from consuming memory pipeline slots.
-3. **Dispatch** — Push the exactly needed chunks into the `UploadPipelineChan` for the next stage.
+3. **Dispatch** — Push the needed chunks into `UploadPipelineChan` for the next stage.
 
 ### 4. Upload Data Pump (`upload_threads`, default 2)
 
 Upload Pump workers consume the filtered batches from `UploadPipelineChan`.
 
-1. **Stream** — Dynamically establish a raw libp2p QUIC stream (`/tbr/upload/1.0.0`) to the server, bypassing Cap'n Proto memory allocation overhead entirely. It precisely blasts only the required ciphertext bytes array sequentially over the network.
-2. **Release** — Call `Release()` on the uploaded jobs, returning the memory to the pre-allocated free-list.
+1. **Stream** — Stream only the required ciphertext chunks to the server over `/tbr/stream/2.0.0`, retrying transient failures with bounded backoff.
+2. **Release & Failure Rollback** — Call `Release()` on every job regardless of outcome. If any batch permanently fails to offer or upload, `OnFail()` evicts those chunks from the session cache and `Uploader.RollbackFailedUploads()` rolls back any `file_versions` (and their `file_blobs`) referencing un-uploaded chunks before `backup.db` is committed — ensuring failed files are never falsely marked clean and are automatically retried on the next backup run.
 
 Because the Offer Phase and Upload Phase are handled by asynchronous goroutines, the client flawlessly hides network TTFB (time-to-first-byte) latency. It can saturate high-bandwidth links by continuously pipelining chunk bundles without blocking on a single rigid sequence.
 
 ## Memory Management
 
-### Pre-Allocated Cipher Buffer Pool
+### Bounded Lazy Cipher Buffer Pool
 
-The pipeline pre-allocates a fixed set of ~4MB cipher buffers at startup and reuses them for the entire backup. This eliminates garbage collection pressure from repeated large allocations.
+The pipeline caps in-flight ~4 MiB cipher buffers via a semaphore (`cipherSem`) and recycles them through a buffered channel free-list (`cipherFree`). Buffers are allocated **lazily on demand** so idle or small incremental backups allocate minimal RAM upfront, while sustained full-speed runs recycle a fixed set of buffers with zero repeated GC churn.
 
 ```
-Pool size = upload channel capacity + number of crypto workers
-         = 100 + 4 = 104 buffers (default)
-         ≈ 416 MB reserved at startup
+Pool cap = cap(uploadChan) + (numWorkers * 2) + (numUploaders * batchSize) + 10
 ```
 
-The buffers are stored in a **buffered channel** (`chan []byte`), not a `sync.Pool`. This is a deliberate choice: `sync.Pool` entries are cleared on every GC cycle (~2 minutes), forcing re-allocation. A buffered channel acts as a fixed free-list that the GC never touches — buffers are allocated once and recycled indefinitely.
+Recycled buffers are kept in a **buffered channel** (`chan []byte`), not a `sync.Pool`, because `sync.Pool` entries are cleared on GC cycles whereas the buffered channel keeps active buffers hot across the entire backup.
 
 **Buffer lifecycle:**
 ```
-free-list ──► crypto worker ──► uploadChan ──► uploader batch ──► RPC ──► free-list
-   ▲                                                                         │
-   └─────────────────────────────────────────────────────────────────────────┘
+free-list ──► crypto worker ──► uploadChan ──► uploader batch ──► stream ──► free-list
+   ▲                                                                             │
+   └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Buffers are returned to the free-list regardless of outcome — whether the server accepted the chunk, already had it, or the RPC failed.
+Buffers are returned to the free-list regardless of outcome — whether the server accepted the chunk, already had it, or the upload failed.
 
 ### Backpressure
 
 The pipeline self-regulates through channel blocking:
 
 - If the **uploader is slow** (network bottleneck), `uploadChan` fills up → crypto workers block trying to send → scanner results queue up in `jobChan`.
-- If **all cipher buffers are in use**, crypto workers block on `<-cipherBufs`, preventing memory from growing beyond the pre-allocated pool.
+- If **all cipher buffer slots are in use**, crypto workers block on `cipherSem`, preventing memory from growing beyond the configured cap.
 - If the **scanner is slow** (disk I/O), crypto workers block on `jobChan` → uploaders drain remaining work.
 
 ### Memory Budget

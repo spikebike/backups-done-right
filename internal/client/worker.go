@@ -35,9 +35,9 @@ const (
 
 // UploadJob represents an encrypted chunk that is ready to be uploaded.
 type UploadJob struct {
-	Hash        string             // Blob hash
-	Size        int64              // Blob size
-	Data        []byte             // Encrypted data in memory
+	Hash        string // Blob hash
+	Size        int64  // Blob size
+	Data        []byte // Encrypted data in memory
 	IsSpecial   bool
 	Release     func()             // Returns the Data buffer to the pool (nil if not pooled)
 	OnFail      func()             // Optional callback invoked when offering/uploading this chunk fails
@@ -63,7 +63,6 @@ type FileArchive struct {
 
 type ChunkArchive struct {
 	Sequence   int
-	PlainHash  string
 	EncHash    string
 	Size       int
 	Compressed bool
@@ -75,13 +74,20 @@ type sessionHashEntry struct {
 	done       chan struct{}
 }
 
+// chunkKey is the 32-byte keyed (or fallback unkeyed) BLAKE3 hash of a chunk's
+// post-compression plaintext, used as the in-session dedup key without hex encoding.
+type chunkKey [32]byte
+
+func (k chunkKey) String() string { return hex.EncodeToString(k[:]) }
+
 // sessionDedupCache provides concurrency-safe in-flight and recent-chunk session
 // deduplication with a strict O(1) FIFO eviction cap on completed entries.
 // In-flight entries are never evicted until they complete or fail.
 type sessionDedupCache struct {
 	mu         sync.Mutex
-	entries    map[string]*sessionHashEntry
-	ring       []string
+	entries    map[chunkKey]*sessionHashEntry
+	ring       []chunkKey
+	ringUsed   []bool
 	pos        int
 	maxEntries int
 }
@@ -91,13 +97,14 @@ func newSessionDedupCache(maxEntries int) *sessionDedupCache {
 		maxEntries = defaultMaxSessionCache
 	}
 	return &sessionDedupCache{
-		entries:    make(map[string]*sessionHashEntry),
-		ring:       make([]string, maxEntries),
+		entries:    make(map[chunkKey]*sessionHashEntry),
+		ring:       make([]chunkKey, maxEntries),
+		ringUsed:   make([]bool, maxEntries),
 		maxEntries: maxEntries,
 	}
 }
 
-func (c *sessionDedupCache) lookupOrClaim(key string) (*sessionHashEntry, bool) {
+func (c *sessionDedupCache) lookupOrClaim(key chunkKey) (*sessionHashEntry, bool) {
 	c.mu.Lock()
 	if existing, ok := c.entries[key]; ok {
 		c.mu.Unlock()
@@ -109,12 +116,13 @@ func (c *sessionDedupCache) lookupOrClaim(key string) (*sessionHashEntry, bool) 
 	return entry, false
 }
 
-func (c *sessionDedupCache) complete(key string, entry *sessionHashEntry, encHashHex string) {
+func (c *sessionDedupCache) complete(key chunkKey, entry *sessionHashEntry, encHashHex string) {
 	entry.encHashHex = encHashHex
 	close(entry.done)
 
 	c.mu.Lock()
-	if oldKey := c.ring[c.pos]; oldKey != "" && oldKey != key {
+	if c.ringUsed[c.pos] && c.ring[c.pos] != key {
+		oldKey := c.ring[c.pos]
 		if oldEntry, ok := c.entries[oldKey]; ok {
 			// Only evict completed entries; never evict an in-flight entry.
 			select {
@@ -125,11 +133,12 @@ func (c *sessionDedupCache) complete(key string, entry *sessionHashEntry, encHas
 		}
 	}
 	c.ring[c.pos] = key
+	c.ringUsed[c.pos] = true
 	c.pos = (c.pos + 1) % c.maxEntries
 	c.mu.Unlock()
 }
 
-func (c *sessionDedupCache) fail(key string, entry *sessionHashEntry, err error) {
+func (c *sessionDedupCache) fail(key chunkKey, entry *sessionHashEntry, err error) {
 	entry.err = err
 	close(entry.done)
 
@@ -140,7 +149,7 @@ func (c *sessionDedupCache) fail(key string, entry *sessionHashEntry, err error)
 	c.mu.Unlock()
 }
 
-func (c *sessionDedupCache) evict(key string) {
+func (c *sessionDedupCache) evict(key chunkKey) {
 	c.mu.Lock()
 	if existing, ok := c.entries[key]; ok {
 		// Only evict completed entries; never evict a newer in-flight entry.
@@ -161,13 +170,13 @@ func (c *sessionDedupCache) len() int {
 }
 
 type chunkWorkItem struct {
-	seq      int
-	buf      []byte
-	rawLen   int
-	state    *largeFileState
-	sem      chan struct{}
-	fileWG   *sync.WaitGroup
-	tracker  *FileUploadTracker
+	seq     int
+	buf     []byte
+	rawLen  int
+	state   *largeFileState
+	sem     chan struct{}
+	fileWG  *sync.WaitGroup
+	tracker *FileUploadTracker
 }
 
 type largeFileState struct {
@@ -225,7 +234,6 @@ type CryptoPool struct {
 
 type cachedZeroChunk struct {
 	rawLen     int
-	plainHash  string
 	encHash    string
 	size       int
 	compressed bool
@@ -325,9 +333,9 @@ func (p *CryptoPool) releaseCipherBuf(buf []byte) {
 	<-p.cipherSem
 }
 
-func (p *CryptoPool) invalidateCachedChunk(plainHashHex, encHashHex string) {
-	if p.sessionCache != nil && plainHashHex != "" {
-		p.sessionCache.evict(plainHashHex)
+func (p *CryptoPool) invalidateCachedChunk(key chunkKey, encHashHex string) {
+	if p.sessionCache != nil {
+		p.sessionCache.evict(key)
 	}
 	if z := p.zeroChunk.Load(); z != nil && z.encHash == encHashHex {
 		p.zeroChunk.CompareAndSwap(z, nil)
@@ -445,7 +453,6 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		if z := p.zeroChunk.Load(); z != nil && z.rawLen == len(rawChunk) && z.compressed == p.Compress {
 			return ChunkArchive{
 				Sequence:   sequence,
-				PlainHash:  z.plainHash,
 				EncHash:    z.encHash,
 				Size:       z.size,
 				Compressed: z.compressed,
@@ -466,12 +473,12 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 	// as the local dedup key, and the first 24 bytes are the convergent
 	// XChaCha20-Poly1305 nonce (eliminating a redundant 4 MiB BLAKE3 pass).
 	var keyedHash [32]byte
-	var plainHashHex string
+	var plainKey chunkKey
 	if p.encryptor != nil {
 		keyedHash = p.encryptor.KeyedChunkHash(chunk)
-		plainHashHex = hex.EncodeToString(keyedHash[:])
+		plainKey = chunkKey(keyedHash)
 	} else {
-		plainHashHex = hex.EncodeToString(crypto.Hash(chunk))
+		copy(plainKey[:], crypto.Hash(chunk))
 	}
 
 	// Check bounded session deduplication cache (prevents duplicate concurrent
@@ -479,7 +486,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 	var encHashHex string
 	ciphertextSize := len(chunk) + cipherOverhead
 
-	entry, loaded := p.sessionCache.lookupOrClaim(plainHashHex)
+	entry, loaded := p.sessionCache.lookupOrClaim(plainKey)
 	if loaded {
 		// Another worker is processing (or recently finished) this hash
 		select {
@@ -489,7 +496,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 			}
 			encHashHex = entry.encHashHex
 		case <-time.After(5 * time.Minute):
-			return ChunkArchive{}, fmt.Errorf("timeout waiting for concurrent worker to process hash %s", plainHashHex)
+			return ChunkArchive{}, fmt.Errorf("timeout waiting for concurrent worker to process hash %s", plainKey)
 		}
 	} else {
 		// We own this hash for this session — encrypt it using the pre-computed keyed nonce
@@ -504,7 +511,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		if encErr != nil {
 			err := fmt.Errorf("encryption error: %w", encErr)
 			p.releaseCipherBuf(cipherBuf)
-			p.sessionCache.fail(plainHashHex, entry, err)
+			p.sessionCache.fail(plainKey, entry, err)
 			return ChunkArchive{}, err
 		}
 
@@ -513,12 +520,12 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		encHashHex = hex.EncodeToString(encHash)
 
 		// Publish result to waiters and record in bounded eviction ring
-		p.sessionCache.complete(plainHashHex, entry, encHashHex)
+		p.sessionCache.complete(plainKey, entry, encHashHex)
 
 		// Queue for upload (In-Memory) — uploader calls Release to return buffer
 		tracker.AddChunk()
 		pool := p
-		pHash := plainHashHex
+		pKey := plainKey
 		eHash := encHashHex
 		p.UploadChan <- UploadJob{
 			Hash:      encHashHex,
@@ -529,7 +536,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 				pool.releaseCipherBuf(ciphertext)
 			},
 			OnFail: func() {
-				pool.invalidateCachedChunk(pHash, eHash)
+				pool.invalidateCachedChunk(pKey, eHash)
 			},
 			FileTracker: tracker,
 		}
@@ -538,7 +545,6 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 	if isFullZero {
 		p.zeroChunk.Store(&cachedZeroChunk{
 			rawLen:     len(rawChunk),
-			plainHash:  plainHashHex,
 			encHash:    encHashHex,
 			size:       ciphertextSize,
 			compressed: p.Compress,
@@ -547,7 +553,6 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 
 	return ChunkArchive{
 		Sequence:   sequence,
-		PlainHash:  plainHashHex,
 		EncHash:    encHashHex,
 		Size:       ciphertextSize,
 		Compressed: p.Compress,

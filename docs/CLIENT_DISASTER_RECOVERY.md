@@ -128,9 +128,9 @@ Here is what happens step by step when you run `client init` with an existing re
 
 ### 4. On-Demand File Restoration & Decryption
 - When you run `client restore`, the client queries your recovered `backup.db` for the ordered list of encrypted chunk hashes (`file_blobs`) for each requested file at the chosen backup ID.
-- It pulls those encrypted blobs in batches from the server over PQ-TLS `/tbr/stream/2.0.0`.
+- It pulls those encrypted blobs concurrently across restore workers over pooled keep-alive PQ-TLS `/tbr/stream/2.0.0` streams (reusing ML-DSA-87 / ML-KEM-1024 sessions and pooled buffers across batches and files).
 - If the server purged its local shard copy (`keep_local_copy: false`) or recently recovered from its own hardware failure, the server transparently reconstructs the shard from $N$ of $N+K$ Reed-Solomon pieces held by remote peers before streaming the blobs back to you.
-- The client verifies every downloaded chunk's BLAKE3 hash, decrypts each chunk locally with your `dataKey` (`MasterKey` or recovered `crypto.shared_key`), decompresses with Zstandard, reassembles the file strictly confined inside your destination directory (`ResolveRestorePath`), and restores original permissions and modification times.
+- The client verifies every downloaded chunk's ciphertext BLAKE3 hash, decrypts each chunk locally with your `dataKey` (`MasterKey` or recovered `crypto.shared_key`), decompresses with Zstandard when the chunk's `file_blobs.compressed` flag is set, reassembles the file strictly confined inside your destination directory (`ResolveRestorePath`), verifies the full reconstructed file's plaintext BLAKE3 hash (`hash_plain`) and exact byte size against `backup.db` (deleting any partial output on mismatch), and restores original permissions and nanosecond-precision modification times.
 
 ---
 

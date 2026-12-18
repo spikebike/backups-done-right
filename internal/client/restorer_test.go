@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -730,4 +732,159 @@ func TestRestoreVerifiesWholeFilePlainHashAndSize(t *testing.T) {
 			t.Fatalf("expected tampered sparse.raw to be removed from disk, statErr=%v", statErr)
 		}
 	})
+}
+
+// streamingMemRPC wraps memBlobRPC and implements StreamingDownloader using a
+// single reusable buffer per call that is poisoned with 0xFF immediately after
+// onBlob returns, proving Restorer never retains a borrowed buffer slice.
+type streamingMemRPC struct {
+	*memBlobRPC
+	reverseOrder bool
+	streamCalls  atomic.Int64
+	activeCalls  atomic.Int64
+	maxParallel  atomic.Int64
+}
+
+func (s *streamingMemRPC) DownloadItemsStreamed(ctx context.Context, hashes []string, onBlob func(hash string, data []byte) error) ([]string, error) {
+	s.streamCalls.Add(1)
+	cur := s.activeCalls.Add(1)
+	for {
+		prev := s.maxParallel.Load()
+		if cur <= prev || s.maxParallel.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.activeCalls.Add(-1)
+
+	type kv struct {
+		hash string
+		data []byte
+	}
+	s.mu.Lock()
+	var found []kv
+	var missing []string
+	for _, h := range hashes {
+		if b, ok := s.blobs[h]; ok {
+			found = append(found, kv{hash: h, data: b})
+		} else {
+			missing = append(missing, h)
+		}
+	}
+	s.mu.Unlock()
+
+	if s.reverseOrder {
+		for i, j := 0, len(found)-1; i < j; i, j = i+1, j-1 {
+			found[i], found[j] = found[j], found[i]
+		}
+	}
+
+	var reusedBuf []byte
+	for _, item := range found {
+		if cap(reusedBuf) < len(item.data) {
+			reusedBuf = make([]byte, len(item.data))
+		}
+		buf := reusedBuf[:len(item.data)]
+		copy(buf, item.data)
+		if err := onBlob(item.hash, buf); err != nil {
+			return nil, err
+		}
+		// Poison the shared buffer right after onBlob returns to catch aliasing bugs.
+		for k := range buf {
+			buf[k] = 0xFF
+		}
+	}
+	return missing, nil
+}
+
+func TestRestorerConcurrentMultiFileAndStreamingEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+
+	const blockSize = 64 * 1024
+	key := bytes.Repeat([]byte{0x4B}, 32)
+
+	// Create 12 multi-chunk files (mix of nested, compressed, empty, symlink, and
+	// a file with >4 distinct repeated non-zero chunks in the same batch so chunkCache fills up).
+	var repeatedFile bytes.Buffer
+	distinctBlocks := make([][]byte, 6)
+	for i := range distinctBlocks {
+		b := make([]byte, blockSize)
+		for j := range b {
+			b[j] = byte((i*37 + j*13 + 7) & 0xff)
+		}
+		distinctBlocks[i] = b
+	}
+	// Batch 0 has 10 chunks: [B0, B1, B2, B3, B4, B5, B5, B4, B0, B1] -> B4/B5 exceed maxNonZeroCached=4!
+	for _, idx := range []int{0, 1, 2, 3, 4, 5, 5, 4, 0, 1, 2, 3, 4, 5} {
+		repeatedFile.Write(distinctBlocks[idx])
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "repeated_full_cache.bin"), repeatedFile.Bytes(), 0644); err != nil {
+		t.Fatalf("write repeated_full_cache.bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "empty.txt"), nil, 0644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	if err := os.Symlink("empty.txt", filepath.Join(srcDir, "link_empty")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		sub := srcDir
+		if i%2 == 0 {
+			sub = filepath.Join(srcDir, "sub")
+		}
+		payload := bytes.Repeat([]byte(fmt.Sprintf("file-%02d-content-block-", i)), 12*1024)
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("file_%02d.dat", i)), payload, 0644); err != nil {
+			t.Fatalf("write file_%02d: %v", i, err)
+		}
+	}
+
+	database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	defer database.Close()
+
+	baseRPC := newMemBlobRPC()
+	// Backup 1: compressed=true; Backup 2: add an uncompressed file too (mixed mode).
+	runTestBackupCycle(t, database, baseRPC, key, srcDir, blockSize, 1, true)
+	rawPayload := bytes.Repeat([]byte("UNCOMPRESSED-MULTI-CHUNK-"), 15*1024)
+	if err := os.WriteFile(filepath.Join(srcDir, "raw_uncompressed.bin"), rawPayload, 0644); err != nil {
+		t.Fatalf("write raw_uncompressed.bin: %v", err)
+	}
+	runTestBackupCycle(t, database, baseRPC, key, srcDir, blockSize, 2, false)
+
+	for _, reverse := range []bool{false, true} {
+		name := "in_order"
+		if reverse {
+			name = "out_of_order"
+		}
+		t.Run(name, func(t *testing.T) {
+			streamRPC := &streamingMemRPC{memBlobRPC: baseRPC, reverseOrder: reverse}
+			restoreDir := filepath.Join(tmpDir, "restored_"+name)
+			restorer := NewRestorer(database, streamRPC, key, restoreDir, false)
+			restorer.SetWorkers(4)
+			if err := restorer.Restore(ctx, srcDir, 0); err != nil {
+				t.Fatalf("Restore (%s): %v", name, err)
+			}
+			if streamRPC.streamCalls.Load() == 0 {
+				t.Fatalf("expected Restorer to use StreamingDownloader fast path")
+			}
+
+			rep, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{
+				BackupRoot: srcDir,
+				LocalDir:   restoreDir,
+			})
+			if err != nil {
+				t.Fatalf("VerifyBackupAgainstDir (%s): %v", name, err)
+			}
+			if rep.ChangedCount != 0 || rep.MissingCount != 0 || rep.ExtraCount != 0 || rep.IdenticalCount != 14 {
+				t.Fatalf("expected 14 identical restored entries (%s), got %+v", name, rep)
+			}
+		})
+	}
 }
