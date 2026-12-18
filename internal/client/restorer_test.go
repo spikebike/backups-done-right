@@ -1,11 +1,16 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/klauspost/compress/zstd"
 	clientdb "p2p-backup/internal/db"
 )
 
@@ -238,4 +243,272 @@ func TestFindRestorablePathsExactBoundaryAndBackupID(t *testing.T) {
 	if cnt, _ := CheckRestorableFile(database, ctx, "/data/photos", "other_mount.jpg", 0); cnt != 0 {
 		t.Fatalf("expected exact dir check not to match /mnt/data/photos, got count=%d", cnt)
 	}
+}
+
+func runTestBackupCycle(t *testing.T, database *sql.DB, rpcMock RPCClient, key []byte, srcDir string, blockSize int, backupID int64, compress bool) {
+	t.Helper()
+	dbJobChan := make(chan clientdb.DBJob, 512)
+	dbDone := clientdb.StartDBWriter(database, dbJobChan)
+
+	resCh := make(chan clientdb.DBResult, 1)
+	dbJobChan <- clientdb.DBJob{
+		Query:      "INSERT INTO backups (id, start_time, status) VALUES (?, CURRENT_TIMESTAMP, 'running')",
+		Args:       []interface{}{backupID},
+		ResultChan: resCh,
+	}
+	if r := <-resCh; r.Err != nil {
+		t.Fatalf("insert backup %d: %v", backupID, r.Err)
+	}
+
+	jobChan := make(chan FileJob, 32)
+	uploadChan := make(chan UploadJob, 256)
+	archiveChan := make(chan FileArchive, 32)
+	stats := NewBackupStats()
+
+	crawler := NewCrawler(database, dbJobChan, []string{srcDir}, jobChan, 1, false)
+	uploader := NewUploader(dbJobChan, uploadChan, rpcMock, 1, 20, false, false, backupID, stats)
+	stateManager := NewStateManager(database, dbJobChan, archiveChan, false)
+	cryptoPool := NewCryptoPool(key, 2, uploadChan, archiveChan, false, compress, stats, 20, 1)
+	cryptoPool.SetBlockSize(blockSize)
+
+	go stateManager.Start()
+	uploader.Start()
+	cryptoPool.Start(jobChan)
+	crawler.Start(backupID)
+	cryptoPool.Wait()
+	close(uploadChan)
+	close(archiveChan)
+	uploader.Wait()
+	stateManager.Wait()
+
+	finCh := make(chan clientdb.DBResult, 1)
+	dbJobChan <- clientdb.DBJob{
+		Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = ?",
+		Args:       []interface{}{backupID},
+		ResultChan: finCh,
+	}
+	if r := <-finCh; r.Err != nil {
+		t.Fatalf("complete backup %d: %v", backupID, r.Err)
+	}
+	close(dbJobChan)
+	<-dbDone
+}
+
+func TestBackupAndRestoreUncompressedAndMixedCompression(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 * 1024
+	key := bytes.Repeat([]byte{0x42}, 32)
+
+	makeZstBytes := func(t *testing.T, payload []byte) []byte {
+		t.Helper()
+		enc, err := zstd.NewWriter(nil)
+		if err != nil {
+			t.Fatalf("zstd.NewWriter: %v", err)
+		}
+		defer enc.Close()
+		out := enc.EncodeAll(payload, nil)
+		zstdMagic := []byte{0x28, 0xB5, 0x2F, 0xFD}
+		if !bytes.HasPrefix(out, zstdMagic) {
+			t.Fatalf("expected zstd magic prefix %x, got %x", zstdMagic, out[:min(4, len(out))])
+		}
+		return out
+	}
+
+	t.Run("uncompressed_backup_and_restore_including_zst_and_sparse", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		// 1. Multi-chunk incompressible binary file (4 chunks)
+		binData := make([]byte, 3*blockSize+137)
+		var state uint64 = 0x9e3779b97f4a7c15
+		for i := range binData {
+			state ^= state >> 12
+			state ^= state << 25
+			state ^= state >> 27
+			binData[i] = byte((state * 0x2545f4914f6cdd1d) >> 56)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "random.bin"), binData, 0644); err != nil {
+			t.Fatalf("write random.bin: %v", err)
+		}
+
+		// 2. Small text file
+		textData := []byte("plain uncompressed text content\n")
+		if err := os.WriteFile(filepath.Join(srcDir, "notes.txt"), textData, 0644); err != nil {
+			t.Fatalf("write notes.txt: %v", err)
+		}
+
+		// 3. Sparse file with interior and trailing zero holes
+		sparsePath := filepath.Join(srcDir, "sparse.raw")
+		sf, err := os.Create(sparsePath)
+		if err != nil {
+			t.Fatalf("create sparse.raw: %v", err)
+		}
+		if _, err := sf.WriteAt(bytes.Repeat([]byte{0xAB}, 1024), 0); err != nil {
+			t.Fatalf("write sparse header: %v", err)
+		}
+		if _, err := sf.WriteAt(bytes.Repeat([]byte{0xCD}, 1024), 4*blockSize); err != nil {
+			t.Fatalf("write sparse middle: %v", err)
+		}
+		if err := sf.Truncate(8 * blockSize); err != nil {
+			t.Fatalf("truncate sparse.raw: %v", err)
+		}
+		if err := sf.Close(); err != nil {
+			t.Fatalf("close sparse.raw: %v", err)
+		}
+		sparseExpected, err := os.ReadFile(sparsePath)
+		if err != nil {
+			t.Fatalf("read sparse.raw: %v", err)
+		}
+
+		// 4. Genuine .zst archive file (must NOT be decompressed on restore!)
+		zstArchiveData := makeZstBytes(t, bytes.Repeat([]byte("keep this .zst archive compressed on disk! "), 64))
+		if err := os.WriteFile(filepath.Join(srcDir, "archive.zst"), zstArchiveData, 0644); err != nil {
+			t.Fatalf("write archive.zst: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, false)
+
+		var compressedRows int
+		if err := database.QueryRow("SELECT COUNT(*) FROM file_blobs WHERE compressed != 0").Scan(&compressedRows); err != nil {
+			t.Fatalf("query file_blobs compressed count: %v", err)
+		}
+		if compressedRows != 0 {
+			t.Fatalf("expected all file_blobs rows to have compressed=0, found %d with compressed!=0", compressedRows)
+		}
+
+		restoreDir := filepath.Join(tmpDir, "restored")
+		restorer := NewRestorer(database, rpcMock, key, restoreDir, false)
+		if err := restorer.Restore(ctx, srcDir, 0); err != nil {
+			t.Fatalf("Restore (compress=false) failed: %v", err)
+		}
+
+		expectedFiles := map[string][]byte{
+			"random.bin":  binData,
+			"notes.txt":   textData,
+			"sparse.raw":  sparseExpected,
+			"archive.zst": zstArchiveData,
+		}
+		for name, want := range expectedFiles {
+			got, err := os.ReadFile(filepath.Join(restoreDir, name))
+			if err != nil {
+				t.Fatalf("read restored %s: %v", name, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("restored %s content mismatch (got %d bytes, want %d bytes)", name, len(got), len(want))
+			}
+		}
+
+		rep, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{
+			BackupRoot: srcDir,
+			LocalDir:   restoreDir,
+		})
+		if err != nil {
+			t.Fatalf("VerifyBackupAgainstDir: %v", err)
+		}
+		if rep.IdenticalCount != 4 || rep.ChangedCount != 0 || rep.MissingCount != 0 || rep.ExtraCount != 0 {
+			t.Fatalf("unexpected verify report: %+v", rep)
+		}
+	})
+
+	t.Run("mixed_compression_across_backups", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		unchangedData := bytes.Repeat([]byte("compressed-in-backup-1-only-"), 3000)
+		evolvingV1 := bytes.Repeat([]byte("version-one-compressed-"), 4000)
+		if err := os.WriteFile(filepath.Join(srcDir, "unchanged.txt"), unchangedData, 0644); err != nil {
+			t.Fatalf("write unchanged.txt: %v", err)
+		}
+		evolvingPath := filepath.Join(srcDir, "evolving.bin")
+		if err := os.WriteFile(evolvingPath, evolvingV1, 0644); err != nil {
+			t.Fatalf("write evolving.bin v1: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+
+		// Backup #1: enable_compression = true
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, true)
+
+		// Modify evolving.bin with a strictly newer mtime and add a raw .zst archive.
+		evolvingV2 := bytes.Repeat([]byte("version-two-uncompressed-payload!"), 3500)
+		if err := os.WriteFile(evolvingPath, evolvingV2, 0644); err != nil {
+			t.Fatalf("write evolving.bin v2: %v", err)
+		}
+		futureTime := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(evolvingPath, futureTime, futureTime); err != nil {
+			t.Fatalf("chtimes evolving.bin: %v", err)
+		}
+
+		addedZst := makeZstBytes(t, []byte("nested zstd payload added in backup #2 with compress=false"))
+		if err := os.WriteFile(filepath.Join(srcDir, "added.zst"), addedZst, 0644); err != nil {
+			t.Fatalf("write added.zst: %v", err)
+		}
+
+		// Backup #2: enable_compression = false on the same backup.db & server
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 2, false)
+
+		// Restore snapshot #1 (all compressed)
+		restoreB1 := filepath.Join(tmpDir, "restore_b1")
+		if err := NewRestorer(database, rpcMock, key, restoreB1, false).Restore(ctx, srcDir, 1); err != nil {
+			t.Fatalf("Restore backup #1 failed: %v", err)
+		}
+		for name, want := range map[string][]byte{
+			"unchanged.txt": unchangedData,
+			"evolving.bin":  evolvingV1,
+		} {
+			got, err := os.ReadFile(filepath.Join(restoreB1, name))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("backup #1 %s mismatch: err=%v len=%d want=%d", name, err, len(got), len(want))
+			}
+		}
+		if _, err := os.Stat(filepath.Join(restoreB1, "added.zst")); !os.IsNotExist(err) {
+			t.Fatalf("expected added.zst absent in backup #1 restore, stat err=%v", err)
+		}
+
+		// Restore latest snapshot (unchanged.txt compressed from #1 + evolving.bin & added.zst uncompressed from #2)
+		restoreLatest := filepath.Join(tmpDir, "restore_latest")
+		if err := NewRestorer(database, rpcMock, key, restoreLatest, false).Restore(ctx, srcDir, 0); err != nil {
+			t.Fatalf("Restore latest (mixed compression) failed: %v", err)
+		}
+		for name, want := range map[string][]byte{
+			"unchanged.txt": unchangedData,
+			"evolving.bin":  evolvingV2,
+			"added.zst":     addedZst,
+		} {
+			got, err := os.ReadFile(filepath.Join(restoreLatest, name))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("latest %s mismatch: err=%v len=%d want=%d", name, err, len(got), len(want))
+			}
+		}
+
+		rep, err := VerifyBackupAgainstDir(ctx, database, VerifyOptions{
+			BackupRoot: srcDir,
+			LocalDir:   restoreLatest,
+		})
+		if err != nil {
+			t.Fatalf("VerifyBackupAgainstDir latest: %v", err)
+		}
+		if rep.IdenticalCount != 3 || rep.ChangedCount != 0 || rep.MissingCount != 0 || rep.ExtraCount != 0 {
+			t.Fatalf("unexpected mixed-compression verify report: %+v", rep)
+		}
+	})
 }

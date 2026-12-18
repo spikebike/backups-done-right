@@ -60,10 +60,11 @@ type FileArchive struct {
 }
 
 type ChunkArchive struct {
-	Sequence  int
-	PlainHash string
-	EncHash   string
-	Size      int
+	Sequence   int
+	PlainHash  string
+	EncHash    string
+	Size       int
+	Compressed bool
 }
 
 type sessionHashEntry struct {
@@ -208,10 +209,11 @@ type CryptoPool struct {
 }
 
 type cachedZeroChunk struct {
-	rawLen    int
-	plainHash string
-	encHash   string
-	size      int
+	rawLen     int
+	plainHash  string
+	encHash    string
+	size       int
+	compressed bool
 }
 
 // isAllZeros reports whether b consists entirely of zero bytes using a fast
@@ -416,12 +418,13 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 	// after the first full-size all-zero chunk has been processed & queued.
 	isFullZero := len(rawChunk) > 0 && len(rawChunk) == p.BlockSize && isAllZeros(rawChunk)
 	if isFullZero {
-		if z := p.zeroChunk.Load(); z != nil && z.rawLen == len(rawChunk) {
+		if z := p.zeroChunk.Load(); z != nil && z.rawLen == len(rawChunk) && z.compressed == p.Compress {
 			return ChunkArchive{
-				Sequence:  sequence,
-				PlainHash: z.plainHash,
-				EncHash:   z.encHash,
-				Size:      z.size,
+				Sequence:   sequence,
+				PlainHash:  z.plainHash,
+				EncHash:    z.encHash,
+				Size:       z.size,
+				Compressed: z.compressed,
 			}, nil
 		}
 	}
@@ -505,18 +508,20 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 
 	if isFullZero {
 		p.zeroChunk.Store(&cachedZeroChunk{
-			rawLen:    len(rawChunk),
-			plainHash: plainHashHex,
-			encHash:   encHashHex,
-			size:      ciphertextSize,
+			rawLen:     len(rawChunk),
+			plainHash:  plainHashHex,
+			encHash:    encHashHex,
+			size:       ciphertextSize,
+			compressed: p.Compress,
 		})
 	}
 
 	return ChunkArchive{
-		Sequence:  sequence,
-		PlainHash: plainHashHex,
-		EncHash:   encHashHex,
-		Size:      ciphertextSize,
+		Sequence:   sequence,
+		PlainHash:  plainHashHex,
+		EncHash:    encHashHex,
+		Size:       ciphertextSize,
+		Compressed: p.Compress,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
@@ -96,5 +97,48 @@ func TestInitClientDBDropsRedundantUniqueIndexes(t *testing.T) {
 	}
 	if redundantCount != 0 {
 		t.Fatalf("expected 0 redundant indexes after InitClientDB, got %d", redundantCount)
+	}
+}
+
+func TestInitClientDBMigratesFileBlobsCompressedDefault(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Create a pre-migration database whose file_blobs table lacks the compressed column.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE backups (id INTEGER PRIMARY KEY AUTOINCREMENT, start_time DATETIME NOT NULL, end_time DATETIME, status TEXT NOT NULL, offered_files INTEGER DEFAULT 0, uploaded_files INTEGER DEFAULT 0);
+		CREATE TABLE directories (id INTEGER PRIMARY KEY AUTOINCREMENT, full_path TEXT UNIQUE NOT NULL, first_seen DATETIME NOT NULL, last_seen DATETIME NOT NULL);
+		CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, dir_id INTEGER NOT NULL, filename TEXT NOT NULL, first_seen DATETIME DEFAULT CURRENT_TIMESTAMP, last_seen DATETIME DEFAULT CURRENT_TIMESTAMP, deleted BOOLEAN DEFAULT 0, UNIQUE(dir_id, filename));
+		CREATE TABLE file_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id INTEGER NOT NULL, backup_id INTEGER NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL, hash_plain TEXT NOT NULL);
+		CREATE TABLE file_blobs (version_id INTEGER NOT NULL, hash_encrypted TEXT NOT NULL, size INTEGER NOT NULL, sequence INTEGER NOT NULL, PRIMARY KEY(version_id, sequence));
+		INSERT INTO backups (id, start_time, status) VALUES (1, CURRENT_TIMESTAMP, 'completed');
+		INSERT INTO directories (id, full_path, first_seen, last_seen) VALUES (1, '/data', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO files (id, dir_id, filename, deleted) VALUES (1, 1, 'old.bin', 0);
+		INSERT INTO file_versions (id, file_id, backup_id, mtime, size, hash_plain) VALUES (1, 1, 1, 1700000000, 128, 'plainhash');
+		INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence) VALUES (1, 'enchash-legacy', 168, 0);
+	`)
+	if err != nil {
+		rawDB.Close()
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	migrated, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB migration failed: %v", err)
+	}
+	defer migrated.Close()
+
+	var compressed int
+	if err := migrated.QueryRow("SELECT compressed FROM file_blobs WHERE version_id = 1 AND sequence = 0").Scan(&compressed); err != nil {
+		t.Fatalf("query migrated compressed column: %v", err)
+	}
+	if compressed != 1 {
+		t.Fatalf("expected legacy file_blobs row to default compressed=1, got %d", compressed)
 	}
 }

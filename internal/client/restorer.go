@@ -226,13 +226,13 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 	}
 
-	// 2. Get the list of encrypted chunk hashes for this file, in order
-	chunkHashes, err := GetFileChunkHashes(r.DB, ctx, versionID)
+	// 2. Get the list of encrypted chunks (and compression flags) for this file, in order
+	chunks, err := GetFileChunks(r.DB, ctx, versionID)
 	if err != nil {
 		return fmt.Errorf("database error looking up file chunks: %w", err)
 	}
 
-	if len(chunkHashes) == 0 && originalSize == 0 {
+	if len(chunks) == 0 && originalSize == 0 {
 		// Empty file
 		return r.writeEmptyFile(outPath)
 	}
@@ -261,44 +261,50 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	endedWithHole := false
 	batchSize := 10
 
-	zstdDecoder, err := zstd.NewReader(nil)
-	if err != nil {
-		return fmt.Errorf("failed to initialize zstd decoder: %w", err)
+	var zstdDecoder *zstd.Decoder
+	for _, c := range chunks {
+		if c.Compressed {
+			zstdDecoder, err = zstd.NewReader(nil)
+			if err != nil {
+				return fmt.Errorf("failed to initialize zstd decoder: %w", err)
+			}
+			defer zstdDecoder.Close()
+			break
+		}
 	}
-	defer zstdDecoder.Close()
 
 	type cachedRestoredChunk struct {
 		isZero bool
 		size   int
 		data   []byte // nil when isZero == true (zero RAM)
 	}
-	remainingUses := make(map[string]int, len(chunkHashes))
-	for _, h := range chunkHashes {
-		remainingUses[h]++
+	remainingUses := make(map[FileChunkRef]int, len(chunks))
+	for _, c := range chunks {
+		remainingUses[c]++
 	}
-	chunkCache := make(map[string]cachedRestoredChunk)
+	chunkCache := make(map[FileChunkRef]cachedRestoredChunk)
 	nonZeroCached := 0
 	const maxNonZeroCached = 4
 
-	for i := 0; i < len(chunkHashes); i += batchSize {
+	for i := 0; i < len(chunks); i += batchSize {
 		end := i + batchSize
-		if end > len(chunkHashes) {
-			end = len(chunkHashes)
+		if end > len(chunks) {
+			end = len(chunks)
 		}
-		batchHashes := chunkHashes[i:end]
+		batchChunks := chunks[i:end]
 
-		// Fetch only unique hashes in this batch that are not already cached.
+		// Fetch only unique blob hashes in this batch whose chunk reference is not already cached.
 		var toFetch []string
-		seenInBatch := make(map[string]struct{}, len(batchHashes))
-		for _, h := range batchHashes {
-			if _, cached := chunkCache[h]; cached {
+		seenInBatch := make(map[string]struct{}, len(batchChunks))
+		for _, c := range batchChunks {
+			if _, cached := chunkCache[c]; cached {
 				continue
 			}
-			if _, seen := seenInBatch[h]; seen {
+			if _, seen := seenInBatch[c.Hash]; seen {
 				continue
 			}
-			seenInBatch[h] = struct{}{}
-			toFetch = append(toFetch, h)
+			seenInBatch[c.Hash] = struct{}{}
+			toFetch = append(toFetch, c.Hash)
 		}
 
 		chunkDataMap := make(map[string][]byte, len(toFetch))
@@ -315,16 +321,16 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 			}
 		}
 
-		for j, hash := range batchHashes {
-			remainingUses[hash]--
-			usesLeft := remainingUses[hash]
+		for j, chunkRef := range batchChunks {
+			remainingUses[chunkRef]--
+			usesLeft := remainingUses[chunkRef]
 
-			if entry, ok := chunkCache[hash]; ok {
+			if entry, ok := chunkCache[chunkRef]; ok {
 				if usesLeft <= 0 {
 					if !entry.isZero {
 						nonZeroCached--
 					}
-					delete(chunkCache, hash)
+					delete(chunkCache, chunkRef)
 				}
 				if entry.isZero {
 					if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
@@ -343,24 +349,29 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 				continue
 			}
 
-			ciphertext, ok := chunkDataMap[hash]
+			ciphertext, ok := chunkDataMap[chunkRef.Hash]
 			if !ok {
-				return fmt.Errorf("critical error: server said it found blob %s but didn't return data", hash)
+				return fmt.Errorf("critical error: server said it found blob %s but didn't return data", chunkRef.Hash)
 			}
 
-			compressed, err := crypto.Decrypt(r.Key, ciphertext)
+			decrypted, err := crypto.Decrypt(r.Key, ciphertext)
 			if err != nil {
-				return fmt.Errorf("failed to decrypt chunk %d (%s): %w", i+j, hash, err)
+				return fmt.Errorf("failed to decrypt chunk %d (%s): %w", i+j, chunkRef.Hash, err)
 			}
 
-			plaintext, err := zstdDecoder.DecodeAll(compressed, nil)
-			if err != nil {
-				return fmt.Errorf("failed to decompress chunk %d (%s): %w", i+j, hash, err)
+			var plaintext []byte
+			if chunkRef.Compressed {
+				plaintext, err = zstdDecoder.DecodeAll(decrypted, nil)
+				if err != nil {
+					return fmt.Errorf("failed to decompress chunk %d (%s): %w", i+j, chunkRef.Hash, err)
+				}
+			} else {
+				plaintext = decrypted
 			}
 
 			if isAllZeros(plaintext) {
 				if usesLeft > 0 {
-					chunkCache[hash] = cachedRestoredChunk{isZero: true, size: len(plaintext)}
+					chunkCache[chunkRef] = cachedRestoredChunk{isZero: true, size: len(plaintext)}
 				}
 				if _, err := outFile.Seek(int64(len(plaintext)), io.SeekCurrent); err != nil {
 					return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
@@ -369,7 +380,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 				endedWithHole = true
 			} else {
 				if usesLeft > 0 && nonZeroCached < maxNonZeroCached {
-					chunkCache[hash] = cachedRestoredChunk{
+					chunkCache[chunkRef] = cachedRestoredChunk{
 						size: len(plaintext),
 						data: append([]byte(nil), plaintext...),
 					}

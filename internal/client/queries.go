@@ -162,10 +162,14 @@ func insertLocalBlob(dbJobChan chan<- db.DBJob, plainHash, encHash string, size 
 }
 
 // insertFileBlob asynchronously links a chunk to a file version.
-func insertFileBlob(dbJobChan chan<- db.DBJob, versionID int64, encHash string, size int, sequence int) {
+func insertFileBlob(dbJobChan chan<- db.DBJob, versionID int64, encHash string, size int, sequence int, compressed bool) {
+	compressedInt := 0
+	if compressed {
+		compressedInt = 1
+	}
 	dbJobChan <- db.DBJob{
-		Query:      "INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence) VALUES (?, ?, ?, ?)",
-		Args:       []interface{}{versionID, encHash, size, sequence},
+		Query:      "INSERT INTO file_blobs (version_id, hash_encrypted, size, sequence, compressed) VALUES (?, ?, ?, ?, ?)",
+		Args:       []interface{}{versionID, encHash, size, sequence, compressedInt},
 		ResultChan: make(chan db.DBResult, 1),
 	}
 }
@@ -313,6 +317,42 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	}
 	return meta, err
+}
+
+// FileChunkRef identifies an ordered encrypted chunk belonging to a file version
+// and whether its decrypted payload is zstd-compressed.
+type FileChunkRef struct {
+	Hash       string
+	Compressed bool
+}
+
+// GetFileChunks retrieves all ordered chunk references (hash + compression flag)
+// for a file version.
+func GetFileChunks(db *sql.DB, ctx context.Context, versionID int64) ([]FileChunkRef, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT hash_encrypted, COALESCE(compressed, 1)
+		FROM file_blobs
+		WHERE version_id = ?
+		ORDER BY sequence ASC
+	`, versionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var chunks []FileChunkRef
+	for rows.Next() {
+		var hash string
+		var compInt int
+		if err := rows.Scan(&hash, &compInt); err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, FileChunkRef{
+			Hash:       hash,
+			Compressed: compInt != 0,
+		})
+	}
+	return chunks, rows.Err()
 }
 
 // GetFileChunkHashes retrieves all chunk hashes for a file version.

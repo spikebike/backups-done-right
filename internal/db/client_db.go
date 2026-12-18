@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS file_blobs (
     hash_encrypted TEXT NOT NULL,
     size INTEGER NOT NULL,
     sequence INTEGER NOT NULL,
+    compressed INTEGER NOT NULL DEFAULT 1,
     FOREIGN KEY(version_id) REFERENCES file_versions(id) ON DELETE CASCADE,
     PRIMARY KEY(version_id, sequence)
 );
@@ -116,6 +117,7 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN gid INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mode INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN symlink_target TEXT NOT NULL DEFAULT ''")
+	_, _ = db.Exec("ALTER TABLE file_blobs ADD COLUMN compressed INTEGER NOT NULL DEFAULT 1")
 	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")

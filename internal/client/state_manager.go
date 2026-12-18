@@ -108,7 +108,7 @@ func (s *StateManager) processArchive(archive FileArchive) {
 		insertLocalBlob(s.DBJobChan, chunk.PlainHash, chunk.EncHash, chunk.Size)
 
 		// Link chunk to file
-		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.Sequence)
+		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.Sequence, chunk.Compressed)
 	}
 
 	// 4. Update directory tracking exactly once per backup ID run
