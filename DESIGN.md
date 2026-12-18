@@ -15,7 +15,7 @@ The client uses a highly parallel, configurable pipeline to maximize hardware ut
 2. **Scanner Pool (`scan_threads`)**: Workers walk directories and detect new/changed files by comparing `mtime`, sub-second `mtime_ns`, file size, regular/symlink type, and symlink target against `backup.db`, enqueueing `FileJob`s to `jobChan`.
 3. **Crypto Pool (`crypto_threads`)**: Workers dequeue files (fanning chunks of large files > `4 * block_size_bytes` across a shared chunk-worker pool). For each file:
    - Streams raw bytes into a whole-file plaintext BLAKE3 hasher (`hash_plain`) while reading in `block_size_bytes` (default 4 MiB) chunks.
-   - Optionally compresses each chunk with Zstandard (`enable_compression`).
+   - Optionally compresses each chunk with Zstandard (`enable_compression`) using a lazily allocated, semaphore-bounded pool of at most `crypto_threads` encoders and compression buffers shared across file and chunk workers (0 upfront allocation on idle/unchanged runs).
    - Computes one 32-byte keyed BLAKE3 hash over the post-compression chunk: the full `[32]byte` value keys a bounded FIFO session deduplication cache, and the first 24 bytes form the convergent XChaCha20-Poly1305 nonce.
    - Encrypts into a lazily allocated, semaphore-bounded cipher buffer and computes the unkeyed ciphertext BLAKE3 hash (`hash_encrypted`).
    - Records the file version and chunk sequence in local SQLite (`backup.db`).

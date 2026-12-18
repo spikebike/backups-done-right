@@ -228,8 +228,16 @@ type CryptoPool struct {
 	cipherFree         chan []byte   // Lazy reusable free-list of ciphertext buffers
 	cipherBufCap       int
 	cipherAllocated    atomic.Int64 // Count of lazily allocated ciphertext buffers (observability/tests)
+	zstdSem            chan struct{}
+	zstdFree           chan *zstdScratch
+	zstdAllocated      atomic.Int64 // Count of lazily allocated Zstd encoders/buffers (observability/tests)
 	rawChunkPool       sync.Pool    // Reusable raw chunk read buffers
 	zeroChunk          atomic.Pointer[cachedZeroChunk]
+}
+
+type zstdScratch struct {
+	encoder *zstd.Encoder
+	buf     []byte
 }
 
 type cachedZeroChunk struct {
@@ -284,6 +292,8 @@ func NewCryptoPool(key []byte, numWorkers int, uploadChan chan<- UploadJob, arch
 		sessionCache: newSessionDedupCache(defaultMaxSessionCache),
 		cipherSem:    make(chan struct{}, poolSize),
 		cipherFree:   make(chan []byte, poolSize),
+		zstdSem:      make(chan struct{}, numWorkers),
+		zstdFree:     make(chan *zstdScratch, numWorkers),
 	}
 	p.SetBlockSize(defaultBlockSize)
 	return p
@@ -333,6 +343,55 @@ func (p *CryptoPool) releaseCipherBuf(buf []byte) {
 	<-p.cipherSem
 }
 
+func (p *CryptoPool) acquireZstdScratch() (*zstdScratch, error) {
+	p.zstdSem <- struct{}{}
+	select {
+	case zs := <-p.zstdFree:
+		return zs, nil
+	default:
+		enc, err := newChunkZstdEncoder()
+		if err != nil {
+			<-p.zstdSem
+			return nil, fmt.Errorf("failed to initialize zstd encoder: %w", err)
+		}
+		p.zstdAllocated.Add(1)
+		return &zstdScratch{
+			encoder: enc,
+			buf:     make([]byte, 0, p.BlockSize),
+		}, nil
+	}
+}
+
+func (p *CryptoPool) releaseZstdScratch(zs *zstdScratch) {
+	if zs == nil {
+		return
+	}
+	if cap(zs.buf) > p.BlockSize*2 {
+		zs.buf = make([]byte, 0, p.BlockSize)
+	} else {
+		zs.buf = zs.buf[:0]
+	}
+	select {
+	case p.zstdFree <- zs:
+	default:
+		zs.encoder.Close()
+	}
+	<-p.zstdSem
+}
+
+func (p *CryptoPool) closeZstdPool() {
+	for {
+		select {
+		case zs := <-p.zstdFree:
+			if zs != nil && zs.encoder != nil {
+				zs.encoder.Close()
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (p *CryptoPool) invalidateCachedChunk(key chunkKey, encHashHex string) {
 	if p.sessionCache != nil {
 		p.sessionCache.evict(key)
@@ -370,6 +429,7 @@ func (p *CryptoPool) Wait() {
 		close(p.chunkJobChan)
 		p.chunkWG.Wait()
 	}
+	p.closeZstdPool()
 	log.Println("Crypto pool finished processing all jobs.")
 }
 
@@ -387,22 +447,8 @@ func newChunkZstdEncoder() (*zstd.Encoder, error) {
 func (p *CryptoPool) worker(jobChan <-chan FileJob, wg *sync.WaitGroup, workerID int) {
 	defer wg.Done()
 
-	var zstdEncoder *zstd.Encoder
-	var compressBuf []byte
-	if p.Compress {
-		var err error
-		zstdEncoder, err = newChunkZstdEncoder()
-		if err != nil {
-			log.Printf("[Worker %d] Critical Error: Failed to initialize Zstd encoder: %v", workerID, err)
-			return
-		}
-		defer zstdEncoder.Close()
-		// Worker-local compression buffer, reused across all chunks/files.
-		compressBuf = make([]byte, 0, p.BlockSize)
-	}
-
 	for job := range jobChan {
-		err := p.processFile(job, zstdEncoder, &compressBuf)
+		err := p.processFile(job)
 		if err != nil {
 			log.Printf("[Worker %d] Error processing %s/%s: %v", workerID, job.DirPath, job.FileName, err)
 		} else {
@@ -416,22 +462,9 @@ func (p *CryptoPool) worker(jobChan <-chan FileJob, wg *sync.WaitGroup, workerID
 func (p *CryptoPool) chunkWorker(workerID int) {
 	defer p.chunkWG.Done()
 
-	var zstdEncoder *zstd.Encoder
-	var compressBuf []byte
-	if p.Compress {
-		var err error
-		zstdEncoder, err = newChunkZstdEncoder()
-		if err != nil {
-			log.Printf("[ChunkWorker %d] Critical Error: Failed to initialize Zstd encoder: %v", workerID, err)
-			return
-		}
-		defer zstdEncoder.Close()
-		compressBuf = make([]byte, 0, p.BlockSize)
-	}
-
 	for item := range p.chunkJobChan {
 		if !item.state.aborted.Load() {
-			ca, err := p.processChunk(item.seq, item.buf[:item.rawLen], zstdEncoder, &compressBuf, item.tracker)
+			ca, err := p.processChunk(item.seq, item.buf[:item.rawLen], item.tracker)
 			if err != nil {
 				item.state.recordError(err)
 			} else {
@@ -444,7 +477,7 @@ func (p *CryptoPool) chunkWorker(workerID int) {
 	}
 }
 
-func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zstd.Encoder, compressBuf *[]byte, tracker *FileUploadTracker) (ChunkArchive, error) {
+func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, tracker *FileUploadTracker) (ChunkArchive, error) {
 	// Fast path for sparse-file holes / repeated full-size all-zero chunks:
 	// skip redundant Zstd compression, keyed BLAKE3, and session cache lookups
 	// after the first full-size all-zero chunk has been processed & queued.
@@ -460,11 +493,26 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		}
 	}
 
-	// Compress with zstd (reuses worker-local buffer) if enabled
+	// Compress with zstd (reusing lazily pooled encoder + buffer, capped at
+	// NumWorkers total across file and chunk workers) if enabled.
+	var zs *zstdScratch
+	releaseZstd := func() {
+		if zs != nil {
+			p.releaseZstdScratch(zs)
+			zs = nil
+		}
+	}
+	defer releaseZstd()
+
 	var chunk []byte
 	if p.Compress {
-		*compressBuf = zstdEncoder.EncodeAll(rawChunk, (*compressBuf)[:0])
-		chunk = *compressBuf
+		var err error
+		zs, err = p.acquireZstdScratch()
+		if err != nil {
+			return ChunkArchive{}, err
+		}
+		zs.buf = zs.encoder.EncodeAll(rawChunk, zs.buf[:0])
+		chunk = zs.buf
 	} else {
 		chunk = rawChunk
 	}
@@ -488,6 +536,8 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 
 	entry, loaded := p.sessionCache.lookupOrClaim(plainKey)
 	if loaded {
+		// Release the Zstd encoder/buffer before waiting on another worker.
+		releaseZstd()
 		// Another worker is processing (or recently finished) this hash
 		select {
 		case <-entry.done:
@@ -508,6 +558,8 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		} else {
 			ciphertext, encErr = crypto.EncryptTo(p.Key, chunk, cipherBuf)
 		}
+		// Done reading compressed plaintext; return Zstd encoder/buffer before hashing/uploading.
+		releaseZstd()
 		if encErr != nil {
 			err := fmt.Errorf("encryption error: %w", encErr)
 			p.releaseCipherBuf(cipherBuf)
@@ -559,7 +611,7 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 	}, nil
 }
 
-func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compressBuf *[]byte) error {
+func (p *CryptoPool) processFile(job FileJob) error {
 	fullPath := filepath.Join(job.DirPath, job.FileName)
 
 	if job.Deleted {
@@ -679,7 +731,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 				rawChunk := chunkBuf[:n]
 				fullPlainHasher.Write(rawChunk) // Full file hash uses raw data
 
-				ca, procErr := p.processChunk(sequence, rawChunk, zstdEncoder, compressBuf, tracker)
+				ca, procErr := p.processChunk(sequence, rawChunk, tracker)
 				if procErr != nil {
 					return procErr
 				}

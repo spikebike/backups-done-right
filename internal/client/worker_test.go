@@ -250,3 +250,115 @@ func TestCryptoPoolLazyCipherBufsBoundedCacheAndCustomBlockSize(t *testing.T) {
 	}
 	cache.complete(inFlightKey, inFlight, "enc-in-flight")
 }
+
+func TestCryptoPoolLazyZstdEncoderPool(t *testing.T) {
+	key := crypto.Hash([]byte("lazy-zstd-pool-test-key"))
+
+	// Helper to run a CryptoPool on explicit FileJobs and return zstdAllocated.
+	runJobs := func(numWorkers int, compress bool, blockSize int, jobs []FileJob) (int64, int) {
+		jobChan := make(chan FileJob, len(jobs)+1)
+		uploadChan := make(chan UploadJob, 64)
+		archiveChan := make(chan FileArchive, len(jobs)+1)
+		pool := NewCryptoPool(key, numWorkers, uploadChan, archiveChan, false, compress, nil, 10, 2)
+		if blockSize > 0 {
+			pool.SetBlockSize(blockSize)
+		}
+		if alloc := pool.zstdAllocated.Load(); alloc != 0 {
+			t.Fatalf("expected 0 zstd encoders before Start, got %d", alloc)
+		}
+
+		pool.Start(jobChan)
+		var upWG, arWG sync.WaitGroup
+		upWG.Add(1)
+		go func() {
+			defer upWG.Done()
+			for j := range uploadChan {
+				if j.Release != nil {
+					j.Release()
+				}
+			}
+		}()
+		archived := 0
+		arWG.Add(1)
+		go func() {
+			defer arWG.Done()
+			for range archiveChan {
+				archived++
+			}
+		}()
+
+		for _, j := range jobs {
+			jobChan <- j
+		}
+		close(jobChan)
+		pool.Wait()
+		close(uploadChan)
+		close(archiveChan)
+		upWG.Wait()
+		arWG.Wait()
+		return pool.zstdAllocated.Load(), archived
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "empty.txt"), nil, 0644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	if err := os.Symlink("empty.txt", filepath.Join(dir, "link.txt")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// 1. 0 changed files, deletes, symlinks, and empty files with 16 workers must allocate 0 Zstd encoders.
+	zAlloc, archived := runJobs(16, true, 0, []FileJob{
+		{DirPath: dir, FileName: "deleted.txt", BackupID: 1, Deleted: true},
+		{DirPath: dir, FileName: "empty.txt", BackupID: 1},
+		{DirPath: dir, FileName: "link.txt", BackupID: 1},
+	})
+	if archived != 3 {
+		t.Fatalf("expected 3 archives, got %d", archived)
+	}
+	if zAlloc != 0 {
+		t.Fatalf("expected 0 zstd encoders for 0-chunk workload with 16 workers, got %d", zAlloc)
+	}
+
+	// 2. Single small file with 16 workers must allocate strictly 1 Zstd encoder.
+	if err := os.WriteFile(filepath.Join(dir, "one.txt"), bytes.Repeat([]byte("hello "), 100), 0644); err != nil {
+		t.Fatalf("write one.txt: %v", err)
+	}
+	zAlloc, archived = runJobs(16, true, 0, []FileJob{
+		{DirPath: dir, FileName: "one.txt", BackupID: 1},
+	})
+	if archived != 1 {
+		t.Fatalf("expected 1 archive, got %d", archived)
+	}
+	if zAlloc != 1 {
+		t.Fatalf("expected strictly 1 zstd encoder for 1 small file with 16 workers, got %d", zAlloc)
+	}
+
+	// 3. Mixed large (> LargeFileThreshold) and small files with 4 file workers + 4 chunk workers (8 goroutines)
+	// must NEVER exceed NumWorkers (4) allocated Zstd encoders.
+	const smallBlock = 64 * 1024
+	var mixedJobs []FileJob
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("big_%d.bin", i)
+		payload := bytes.Repeat([]byte(fmt.Sprintf("big-file-%d-chunk-", i)), 32*1024)
+		if err := os.WriteFile(filepath.Join(dir, name), payload, 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		mixedJobs = append(mixedJobs, FileJob{DirPath: dir, FileName: name, BackupID: 1})
+	}
+	for i := 0; i < 12; i++ {
+		name := fmt.Sprintf("small_%d.txt", i)
+		payload := bytes.Repeat([]byte(fmt.Sprintf("small-%02d-", i)), 2048)
+		if err := os.WriteFile(filepath.Join(dir, name), payload, 0644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		mixedJobs = append(mixedJobs, FileJob{DirPath: dir, FileName: name, BackupID: 1})
+	}
+	zAlloc, archived = runJobs(4, true, smallBlock, mixedJobs)
+	if archived != len(mixedJobs) {
+		t.Fatalf("expected %d archives, got %d", len(mixedJobs), archived)
+	}
+	if zAlloc < 1 || zAlloc > 4 {
+		t.Fatalf("expected zstd encoder count in [1, 4] across 8 goroutines, got %d", zAlloc)
+	}
+}
