@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS file_versions (
     file_id INTEGER NOT NULL,
     backup_id INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT -1,
     size INTEGER NOT NULL,
     hash_plain TEXT NOT NULL,
     uid INTEGER NOT NULL DEFAULT 0,
@@ -118,6 +119,7 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mode INTEGER NOT NULL DEFAULT 0")
 	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN symlink_target TEXT NOT NULL DEFAULT ''")
 	_, _ = db.Exec("ALTER TABLE file_blobs ADD COLUMN compressed INTEGER NOT NULL DEFAULT 1")
+	_, _ = db.Exec("ALTER TABLE file_versions ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT -1")
 	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")

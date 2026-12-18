@@ -141,4 +141,12 @@ func TestInitClientDBMigratesFileBlobsCompressedDefault(t *testing.T) {
 	if compressed != 1 {
 		t.Fatalf("expected legacy file_blobs row to default compressed=1, got %d", compressed)
 	}
+
+	var mtimeNs int64
+	if err := migrated.QueryRow("SELECT mtime_ns FROM file_versions WHERE id = 1").Scan(&mtimeNs); err != nil {
+		t.Fatalf("query migrated mtime_ns column: %v", err)
+	}
+	if mtimeNs != -1 {
+		t.Fatalf("expected legacy file_versions row to default mtime_ns=-1, got %d", mtimeNs)
+	}
 }

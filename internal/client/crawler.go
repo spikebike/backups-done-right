@@ -453,18 +453,25 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 
 		dbState, exists := dbFiles[name]
 		fsMtime := info.ModTime().Unix()
+		fsMtimeNs := int64(info.ModTime().Nanosecond())
 		fsSize := info.Size()
+		isSymlink := info.Mode()&os.ModeSymlink != 0
 
 		changed := false
 		if exists {
-			if fsMtime > dbState.Mtime {
+			wasSymlink := dbState.SymlinkTarget != ""
+			if isSymlink != wasSymlink {
+				// Replaced a symlink with a regular file or vice versa
 				changed = true
-			} else if info.Mode()&os.ModeSymlink != 0 {
+			} else if fsMtime != dbState.Mtime || (dbState.MtimeNs >= 0 && fsMtimeNs != dbState.MtimeNs) {
+				// Newer or older mtime (e.g. tar/cp -p/git checkout) or sub-second modification
+				changed = true
+			} else if isSymlink {
 				if target, rlErr := os.Readlink(filepath.Join(dirPath, name)); rlErr == nil && target != dbState.SymlinkTarget {
 					changed = true
 				}
-			} else if dbState.SymlinkTarget != "" {
-				// Replaced a symlink with a regular file (even within the same second)
+			} else if fsSize != dbState.Size {
+				// Size changed even with identical mtime
 				changed = true
 			}
 		}

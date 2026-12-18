@@ -96,7 +96,7 @@ func (s *StateManager) processArchive(archive FileArchive) {
 	}
 
 	// 2. Insert Version
-	versionID, err := insertFileVersion(s.DBJobChan, fileID, archive.BackupID, archive.Mtime, archive.Size, archive.PlainHash, archive.UID, archive.GID, archive.Mode, archive.SymlinkTarget)
+	versionID, err := insertFileVersion(s.DBJobChan, fileID, archive.BackupID, archive.Mtime, archive.MtimeNs, archive.Size, archive.PlainHash, archive.UID, archive.GID, archive.Mode, archive.SymlinkTarget)
 	if err != nil || versionID == 0 {
 		log.Printf("StateManager error inserting version: %v", err)
 		return

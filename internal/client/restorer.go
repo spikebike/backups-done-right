@@ -268,7 +268,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		if err := r.writeEmptyFile(outPath); err != nil {
 			return err
 		}
-		r.applyMetadata(outPath, fileMtime, fileUID, fileGID, fileMode)
+		r.applyMetadata(outPath, fileMtime, meta.MtimeNs, fileUID, fileGID, fileMode)
 		return nil
 	}
 	if len(chunks) == 0 && originalSize != 0 {
@@ -465,7 +465,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	removeOnErr = false
 
 	// Apply original file metadata
-	r.applyMetadata(outPath, fileMtime, fileUID, fileGID, fileMode)
+	r.applyMetadata(outPath, fileMtime, meta.MtimeNs, fileUID, fileGID, fileMode)
 
 	return nil
 }
@@ -526,7 +526,7 @@ func (r *Restorer) writeEmptyFile(outPath string) error {
 }
 
 // applyMetadata restores the original file permissions, ownership, and modification time.
-func (r *Restorer) applyMetadata(path string, mtime int64, uid, gid int, mode uint32) {
+func (r *Restorer) applyMetadata(path string, mtime int64, mtimeNs int64, uid, gid int, mode uint32) {
 	if mode != 0 {
 		if err := os.Chmod(path, os.FileMode(mode)); err != nil {
 			log.Printf("Warning: failed to set permissions on %s: %v", path, err)
@@ -540,7 +540,11 @@ func (r *Restorer) applyMetadata(path string, mtime int64, uid, gid int, mode ui
 	}
 
 	if mtime != 0 {
-		t := time.Unix(mtime, 0)
+		var ns int64
+		if mtimeNs > 0 {
+			ns = mtimeNs
+		}
+		t := time.Unix(mtime, ns)
 		if err := os.Chtimes(path, t, t); err != nil {
 			log.Printf("Warning: failed to set mtime on %s: %v", path, err)
 		}

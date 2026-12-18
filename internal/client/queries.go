@@ -15,15 +15,16 @@ import (
 
 type dirFileState struct {
 	Mtime         int64
+	MtimeNs       int64
 	Size          int64
 	SymlinkTarget string
 }
 
-// getDirectoryFileStates fetches the latest modification time, size, and symlink target for each
-// active file in dirPath.
+// getDirectoryFileStates fetches the latest modification time (including sub-second
+// nanoseconds), size, and symlink target for each active file in dirPath.
 func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFileState, error) {
 	query := `
-		SELECT f.filename, v.mtime, v.size, COALESCE(v.symlink_target, '')
+		SELECT f.filename, v.mtime, COALESCE(v.mtime_ns, -1), v.size, COALESCE(v.symlink_target, '')
 		FROM files f
 		JOIN file_versions v ON v.file_id = f.id
 		JOIN directories d ON d.id = f.dir_id
@@ -40,7 +41,7 @@ func getDirectoryFileStates(database *sql.DB, dirPath string) (map[string]dirFil
 	for rows.Next() {
 		var name string
 		var st dirFileState
-		if err := rows.Scan(&name, &st.Mtime, &st.Size, &st.SymlinkTarget); err == nil {
+		if err := rows.Scan(&name, &st.Mtime, &st.MtimeNs, &st.Size, &st.SymlinkTarget); err == nil {
 			dbFiles[name] = st
 		}
 	}
@@ -252,16 +253,16 @@ func insertFile(dbJobChan chan<- db.DBJob, dirID int64, fileName string) (int64,
 }
 
 // insertFileVersion synchronously inserts a file version and returns its ID.
-func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime int64, size int64, plainHash string, uid, gid uint32, mode uint32, symlinkTarget string) (int64, error) {
+func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime, mtimeNs, size int64, plainHash string, uid, gid uint32, mode uint32, symlinkTarget string) (int64, error) {
 	resChan := make(chan db.DBResult)
 	var versionID int64
 	dbJobChan <- db.DBJob{
 		Query: `
-			INSERT INTO file_versions (file_id, backup_id, mtime, size, hash_plain, uid, gid, mode, symlink_target)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO file_versions (file_id, backup_id, mtime, mtime_ns, size, hash_plain, uid, gid, mode, symlink_target)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING id
 		`,
-		Args:       []interface{}{fileID, backupID, mtime, size, plainHash, uid, gid, mode, symlinkTarget},
+		Args:       []interface{}{fileID, backupID, mtime, mtimeNs, size, plainHash, uid, gid, mode, symlinkTarget},
 		ResultChan: resChan,
 		Scan: func(row *sql.Row) error {
 			return row.Scan(&versionID)
@@ -409,6 +410,7 @@ type FileVersionMeta struct {
 	OriginalSize  int64
 	PlainHash     string
 	Mtime         int64
+	MtimeNs       int64
 	UID           int
 	GID           int
 	Mode          uint32
@@ -421,20 +423,20 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, COALESCE(hash_plain, ''), mtime, uid, gid, mode, COALESCE(symlink_target, '')
+			SELECT id, size, COALESCE(hash_plain, ''), mtime, COALESCE(mtime_ns, -1), uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? AND backup_id <= ?
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
+		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, COALESCE(hash_plain, ''), mtime, uid, gid, mode, COALESCE(symlink_target, '')
+			SELECT id, size, COALESCE(hash_plain, ''), mtime, COALESCE(mtime_ns, -1), uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? 
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
+		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.MtimeNs, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	}
 	return meta, err
 }

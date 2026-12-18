@@ -46,12 +46,13 @@ type UploadJob struct {
 
 // FileArchive represents a completed file ready to be saved to local state.
 type FileArchive struct {
-	DirPath   string
-	FileName  string
-	BackupID  int64
-	Deleted   bool
-	Mtime     int64
-	Size      int64
+	DirPath       string
+	FileName      string
+	BackupID      int64
+	Deleted       bool
+	Mtime         int64
+	MtimeNs       int64
+	Size          int64
 	UID           uint32
 	GID           uint32
 	Mode          uint32
@@ -595,6 +596,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 			BackupID:      job.BackupID,
 			Deleted:       false,
 			Mtime:         info.ModTime().Unix(),
+			MtimeNs:       int64(info.ModTime().Nanosecond()),
 			Size:          targetSize,
 			UID:           fileUID,
 			GID:           fileGID,
@@ -633,6 +635,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 		BackupID: job.BackupID,
 		Deleted:  false,
 		Mtime:    info.ModTime().Unix(),
+		MtimeNs:  int64(info.ModTime().Nanosecond()),
 		Size:     info.Size(),
 		UID:      fileUID,
 		GID:      fileGID,
@@ -652,8 +655,11 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 	tracker := NewFileUploadTracker(p.Stats)
 	defer tracker.FinishReading()
 
+	var totalRead int64
 	if p.chunkJobChan != nil && info.Size() > threshold {
-		if err := p.processLargeFileChunks(inFile, info.Size(), fullPlainHasher, &archive, tracker); err != nil {
+		var err error
+		totalRead, err = p.processLargeFileChunks(inFile, info.Size(), fullPlainHasher, &archive, tracker)
+		if err != nil {
 			return err
 		}
 	} else {
@@ -664,6 +670,7 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 		for {
 			n, err := io.ReadFull(inFile, chunkBuf)
 			if n > 0 {
+				totalRead += int64(n)
 				rawChunk := chunkBuf[:n]
 				fullPlainHasher.Write(rawChunk) // Full file hash uses raw data
 
@@ -684,17 +691,18 @@ func (p *CryptoPool) processFile(job FileJob, zstdEncoder *zstd.Encoder, compres
 	}
 
 	// 5. Finalize full file metadata and send to StateManager
+	archive.Size = totalRead
 	archive.PlainHash = hex.EncodeToString(fullPlainHasher.Sum(nil))
 	p.ArchiveChan <- archive
 
 	if p.Stats != nil {
-		p.Stats.AddFileRead(info.Size())
+		p.Stats.AddFileRead(totalRead)
 	}
 
 	return nil
 }
 
-func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive, tracker *FileUploadTracker) error {
+func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, fullPlainHasher *blake3.Hasher, archive *FileArchive, tracker *FileUploadTracker) (int64, error) {
 	blockSize := int64(p.BlockSize)
 	if blockSize <= 0 {
 		blockSize = defaultBlockSize
@@ -710,6 +718,7 @@ func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, ful
 	inFlightSem := make(chan struct{}, p.NumWorkers*2)
 	var fileWG sync.WaitGroup
 	sequence := 0
+	var totalRead int64
 	var readErr error
 
 	for {
@@ -720,6 +729,7 @@ func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, ful
 		buf := p.rawChunkPool.Get().([]byte)
 		n, err := io.ReadFull(inFile, buf)
 		if n > 0 {
+			totalRead += int64(n)
 			fullPlainHasher.Write(buf[:n])
 			fileWG.Add(1)
 			p.chunkJobChan <- chunkWorkItem{
@@ -749,11 +759,11 @@ func (p *CryptoPool) processLargeFileChunks(inFile *os.File, fileSize int64, ful
 
 	fileWG.Wait()
 	if readErr != nil {
-		return readErr
+		return totalRead, readErr
 	}
 	if state.firstErr != nil {
-		return state.firstErr
+		return totalRead, state.firstErr
 	}
 	archive.Chunks = state.chunks[:sequence]
-	return nil
+	return totalRead, nil
 }
