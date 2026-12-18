@@ -280,6 +280,9 @@ func runTestBackupCycle(t *testing.T, database *sql.DB, rpcMock RPCClient, key [
 	close(archiveChan)
 	uploader.Wait()
 	stateManager.Wait()
+	if _, err := uploader.RollbackFailedUploads(); err != nil {
+		t.Fatalf("RollbackFailedUploads backup %d: %v", backupID, err)
+	}
 
 	finCh := make(chan clientdb.DBResult, 1)
 	dbJobChan <- clientdb.DBJob{

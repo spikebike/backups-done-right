@@ -194,10 +194,18 @@ func main() {
 	uploader.Wait()
 	stateManager.Wait()
 
+	if _, rbErr := uploader.RollbackFailedUploads(); rbErr != nil {
+		log.Printf("Warning: Failed to roll back incomplete file versions: %v", rbErr)
+	}
+	finalStatus := "completed"
+	if uploader.FailedBatches() > 0 || len(uploader.FailedHashes()) > 0 {
+		finalStatus = "completed_with_errors"
+	}
+
 	finCh := make(chan db.DBResult, 1)
 	dbJobChan <- db.DBJob{
-		Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = 'completed' WHERE id = ?",
-		Args:       []interface{}{backupID},
+		Query:      "UPDATE backups SET end_time = CURRENT_TIMESTAMP, status = ? WHERE id = ?",
+		Args:       []interface{}{finalStatus, backupID},
 		ResultChan: finCh,
 	}
 	<-finCh

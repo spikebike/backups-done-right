@@ -1328,10 +1328,19 @@ func main() {
 			stopProgress()
 		}
 
+		// Roll back any file_versions from this backup referencing failed chunk uploads
+		// so subsequent incremental backups retry them automatically without client reset.
+		rolledBack, rbErr := uploader.RollbackFailedUploads()
+		if rbErr != nil {
+			log.Printf("Warning: Failed to roll back incomplete file versions: %v", rbErr)
+		} else if rolledBack > 0 {
+			log.Printf("Warning: Rolled back %d incomplete file version(s) due to failed chunk uploads; they will be retried on the next backup.", rolledBack)
+		}
+
 		// Record final backup status and end_time, then drain DBWriter before
 		// checkpointing and closing SQLite so no buffered writes are lost.
 		finalStatus := "completed"
-		if uploader.FailedBatches() > 0 {
+		if uploader.FailedBatches() > 0 || len(uploader.FailedHashes()) > 0 {
 			finalStatus = "completed_with_errors"
 		}
 		finCh := make(chan db.DBResult, 1)

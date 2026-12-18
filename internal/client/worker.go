@@ -40,6 +40,7 @@ type UploadJob struct {
 	Data        []byte             // Encrypted data in memory
 	IsSpecial   bool
 	Release     func()             // Returns the Data buffer to the pool (nil if not pooled)
+	OnFail      func()             // Optional callback invoked when offering/uploading this chunk fails
 	FileTracker *FileUploadTracker // Optional per-file upload progress tracker
 }
 
@@ -134,6 +135,19 @@ func (c *sessionDedupCache) fail(key string, entry *sessionHashEntry, err error)
 	c.mu.Lock()
 	if c.entries[key] == entry {
 		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *sessionDedupCache) evict(key string) {
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		// Only evict completed entries; never evict a newer in-flight entry.
+		select {
+		case <-existing.done:
+			delete(c.entries, key)
+		default:
+		}
 	}
 	c.mu.Unlock()
 }
@@ -308,6 +322,15 @@ func (p *CryptoPool) releaseCipherBuf(buf []byte) {
 		}
 	}
 	<-p.cipherSem
+}
+
+func (p *CryptoPool) invalidateCachedChunk(plainHashHex, encHashHex string) {
+	if p.sessionCache != nil && plainHashHex != "" {
+		p.sessionCache.evict(plainHashHex)
+	}
+	if z := p.zeroChunk.Load(); z != nil && z.encHash == encHashHex {
+		p.zeroChunk.CompareAndSwap(z, nil)
+	}
 }
 
 // Start launches the worker goroutines (plus shared chunk-crypto workers for
@@ -494,6 +517,8 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 		// Queue for upload (In-Memory) — uploader calls Release to return buffer
 		tracker.AddChunk()
 		pool := p
+		pHash := plainHashHex
+		eHash := encHashHex
 		p.UploadChan <- UploadJob{
 			Hash:      encHashHex,
 			Size:      int64(ciphertextSize),
@@ -501,6 +526,9 @@ func (p *CryptoPool) processChunk(sequence int, rawChunk []byte, zstdEncoder *zs
 			IsSpecial: false,
 			Release: func() {
 				pool.releaseCipherBuf(ciphertext)
+			},
+			OnFail: func() {
+				pool.invalidateCachedChunk(pHash, eHash)
 			},
 			FileTracker: tracker,
 		}

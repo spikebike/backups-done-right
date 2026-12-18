@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"log"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,15 +26,106 @@ type Uploader struct {
 	Verbose            bool
 	CurrentBackupID    int64
 	Stats              *BackupStats
+	MaxRetries         int           // Total attempts per offer/upload batch (default 3 when <= 0)
+	RetryBackoff       time.Duration // Initial retry backoff (default 100ms when == 0; < 0 disables sleep in tests)
 	wg                 sync.WaitGroup
 	uploadWg           sync.WaitGroup
 	uploadPipelineChan chan pendingUpload
 	failedBatches      atomic.Int64
+
+	hashMu          sync.Mutex
+	failedHashes    map[string]struct{}
+	succeededHashes map[string]struct{}
 }
 
 // FailedBatches returns the number of offer or upload batches that encountered an error.
 func (u *Uploader) FailedBatches() int64 {
 	return u.failedBatches.Load()
+}
+
+// FailedHashes returns a sorted list of encrypted chunk hashes whose offer or upload
+// failed permanently and never subsequently succeeded during this backup run.
+func (u *Uploader) FailedHashes() []string {
+	u.hashMu.Lock()
+	defer u.hashMu.Unlock()
+	if len(u.failedHashes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(u.failedHashes))
+	for h := range u.failedHashes {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RollbackFailedUploads removes any file_versions rows created in CurrentBackupID
+// whose file_blobs reference a failed chunk hash so subsequent incremental backups
+// automatically retry those files without requiring a client reset.
+// Must be called after both uploader.Wait() and stateManager.Wait() complete, and
+// before closing DBJobChan.
+func (u *Uploader) RollbackFailedUploads() (int64, error) {
+	return rollbackFailedUploadVersions(u.DBJobChan, u.CurrentBackupID, u.FailedHashes())
+}
+
+func (u *Uploader) effectiveAttempts() int {
+	if u.MaxRetries <= 0 {
+		return 3
+	}
+	return u.MaxRetries
+}
+
+func (u *Uploader) sleepRetryBackoff(retryIdx int) {
+	if u.RetryBackoff < 0 {
+		return
+	}
+	base := u.RetryBackoff
+	if base == 0 {
+		base = 100 * time.Millisecond
+	}
+	time.Sleep(base << min(retryIdx, 4))
+}
+
+func isNonRetryableUploadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not trusted") ||
+		strings.Contains(msg, "quota") ||
+		strings.Contains(msg, "status 3") ||
+		strings.Contains(msg, "blocked")
+}
+
+func (u *Uploader) recordBatchFailure(jobs []UploadJob) {
+	u.hashMu.Lock()
+	if u.failedHashes == nil {
+		u.failedHashes = make(map[string]struct{})
+	}
+	for _, j := range jobs {
+		if j.Hash == "" {
+			continue
+		}
+		if _, ok := u.succeededHashes[j.Hash]; !ok {
+			u.failedHashes[j.Hash] = struct{}{}
+		}
+	}
+	u.hashMu.Unlock()
+}
+
+func (u *Uploader) recordBatchSuccess(jobs []UploadJob) {
+	u.hashMu.Lock()
+	if u.succeededHashes == nil {
+		u.succeededHashes = make(map[string]struct{})
+	}
+	for _, j := range jobs {
+		if j.Hash == "" {
+			continue
+		}
+		u.succeededHashes[j.Hash] = struct{}{}
+		delete(u.failedHashes, j.Hash)
+	}
+	u.hashMu.Unlock()
 }
 
 type pendingUpload struct {
@@ -58,6 +151,8 @@ func NewUploader(dbJobChan chan<- db.DBJob, uploadChan <-chan UploadJob, rpcClie
 		Verbose:         verbose,
 		CurrentBackupID: currentBackupID,
 		Stats:           stats,
+		failedHashes:    make(map[string]struct{}),
+		succeededHashes: make(map[string]struct{}),
 	}
 }
 
@@ -117,38 +212,54 @@ func (u *Uploader) uploadWorker(workerID int) {
 
 	for pending := range u.uploadPipelineChan {
 		uploadedOK := false
+		batchFailed := false
 		if len(pending.Items) > 0 {
 			if u.FakeUpload {
 				if u.Verbose {
 					log.Printf("[Upload Pump %d] Fake upload: Pretending to stream %d items", workerID, len(pending.Items))
 				}
 			} else {
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-
-				var items []rpc.StreamItem
-				for _, b := range pending.Items {
-					hashBytes, _ := hex.DecodeString(b.Meta.Hash)
-					item := rpc.StreamItem{
-						Header: rpc.StreamItemHeader{
-							OpCode: rpc.OpCodePush,
-							Flags:  rpc.FlagTypeClientBlob,
-							Size:   uint64(len(b.Data)),
-						},
-						Data: bytes.NewReader(b.Data),
+				attempts := u.effectiveAttempts()
+				var err error
+				for attempt := 0; attempt < attempts; attempt++ {
+					if attempt > 0 {
+						u.sleepRetryBackoff(attempt - 1)
 					}
-					copy(item.Header.Hash[:], hashBytes)
-					items = append(items, item)
+					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+
+					items := make([]rpc.StreamItem, 0, len(pending.Items))
+					for _, b := range pending.Items {
+						hashBytes, _ := hex.DecodeString(b.Meta.Hash)
+						item := rpc.StreamItem{
+							Header: rpc.StreamItemHeader{
+								OpCode: rpc.OpCodePush,
+								Flags:  rpc.FlagTypeClientBlob,
+								Size:   uint64(len(b.Data)),
+							},
+							Data: bytes.NewReader(b.Data),
+						}
+						copy(item.Header.Hash[:], hashBytes)
+						items = append(items, item)
+					}
+
+					err = u.RPCClient.UploadItemsStreamed(ctx, items)
+					cancel()
+					if err == nil || isNonRetryableUploadErr(err) {
+						break
+					}
+					if u.Verbose {
+						log.Printf("[Upload Pump %d] Upload stream attempt %d/%d failed: %v", workerID, attempt+1, attempts, err)
+					}
 				}
 
-				err := u.RPCClient.UploadItemsStreamed(ctx, items)
-				cancel()
-
 				if err != nil {
+					batchFailed = true
 					u.failedBatches.Add(1)
 					log.Printf("[Upload Pump %d] Failed to upload stream to server: %v", workerID, err)
-					// Note: On failure, we might lose DB sync status for this batch. Production versions should retry.
+					u.recordBatchFailure(pending.Jobs)
 				} else {
 					uploadedOK = true
+					u.recordBatchSuccess(pending.Jobs)
 					// Track upload stats (bytes per chunk; files via FileTracker when present)
 					if u.Stats != nil {
 						for i, item := range pending.Items {
@@ -166,18 +277,23 @@ func (u *Uploader) uploadWorker(workerID int) {
 		}
 
 		// Always release buffers back to pool and finalize per-file upload tracking
-		finishBatch(pending.Jobs, uploadedOK)
+		finishBatch(pending.Jobs, uploadedOK, batchFailed)
 	}
 }
 
-// releaseBatch returns pooled ciphertext buffers without marking chunks uploaded.
+// releaseBatch returns pooled ciphertext buffers without marking chunks uploaded or failed.
 func releaseBatch(batch []UploadJob) {
-	finishBatch(batch, false)
+	finishBatch(batch, false, false)
 }
 
-// finishBatch returns all pooled ciphertext buffers to the free-list and notifies per-file trackers.
-func finishBatch(batch []UploadJob, uploaded bool) {
+// finishBatch returns all pooled ciphertext buffers to the free-list, notifies OnFail
+// callbacks on permanent failure, and finalizes per-file trackers.
+func finishBatch(batch []UploadJob, uploaded bool, failed bool) {
 	for i := range batch {
+		if failed && batch[i].OnFail != nil {
+			batch[i].OnFail()
+			batch[i].OnFail = nil
+		}
 		if batch[i].Release != nil {
 			batch[i].Release()
 			batch[i].Release = nil
@@ -207,9 +323,6 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	var plan rpc.UploadPlan
 	var err error
 
@@ -221,11 +334,26 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 			plan.NeededIndices = append(plan.NeededIndices, int32(i))
 		}
 	} else {
-		plan, err = u.RPCClient.OfferItems(ctx, itemsToOffer)
+		attempts := u.effectiveAttempts()
+		for attempt := 0; attempt < attempts; attempt++ {
+			if attempt > 0 {
+				u.sleepRetryBackoff(attempt - 1)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			plan, err = u.RPCClient.OfferItems(ctx, itemsToOffer)
+			cancel()
+			if err == nil || isNonRetryableUploadErr(err) {
+				break
+			}
+			if u.Verbose {
+				log.Printf("[Offer Pipeline %d] OfferItems attempt %d/%d failed: %v", workerID, attempt+1, attempts, err)
+			}
+		}
 		if err != nil {
 			u.failedBatches.Add(1)
 			log.Printf("[Offer Pipeline %d] Failed to prepare upload: %v", workerID, err)
-			finishBatch(batch, false) // Abort, release all back to pool.
+			u.recordBatchFailure(batch)
+			finishBatch(batch, false, true) // Abort, invalidate session cache, release buffers.
 			return
 		}
 	}
@@ -257,13 +385,18 @@ func (u *Uploader) processOfferBatch(batch []UploadJob, workerID int) {
 		}
 	}
 
-	// Immediately release unneeded jobs since we don't have to upload them
-	finishBatch(unneededJobs, false)
+	// Immediately release unneeded jobs (server confirmed they are already stored)
+	if len(unneededJobs) > 0 {
+		u.recordBatchSuccess(unneededJobs)
+		finishBatch(unneededJobs, false, false)
+	}
 
-	// Send to data pump pipeline for upload
-	u.uploadPipelineChan <- pendingUpload{
-		Items: itemsToUpload,
-		Jobs:  neededJobs,
+	// Send needed chunks to data pump pipeline for upload
+	if len(itemsToUpload) > 0 {
+		u.uploadPipelineChan <- pendingUpload{
+			Items: itemsToUpload,
+			Jobs:  neededJobs,
+		}
 	}
 
 	// Update database with offered count

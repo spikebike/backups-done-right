@@ -485,16 +485,29 @@ func (c *Cluster) GenerateAndBackupFiles(ctx context.Context, node *PeerNode, fi
 	close(archiveChan)
 	stateManager.Wait()
 
+	_, rbErr := uploader.RollbackFailedUploads()
+	failedHashes := uploader.FailedHashes()
+
 	// Mark backup completed
+	finalStatus := "completed"
+	if uploader.FailedBatches() > 0 || len(failedHashes) > 0 {
+		finalStatus = "completed_with_errors"
+	}
 	finCh := make(chan clientdb.DBResult, 1)
 	dbJobChan <- clientdb.DBJob{
-		Query:      "UPDATE backups SET status = 'completed', end_time = CURRENT_TIMESTAMP WHERE id = ?",
-		Args:       []any{backupID},
+		Query:      "UPDATE backups SET status = ?, end_time = CURRENT_TIMESTAMP WHERE id = ?",
+		Args:       []any{finalStatus, backupID},
 		ResultChan: finCh,
 	}
 	<-finCh
 	close(dbJobChan)
 	<-dbWriterDone
+	if rbErr != nil {
+		return fmt.Errorf("rollback failed uploads on %s: %w", node.Name, rbErr)
+	}
+	if len(failedHashes) > 0 || uploader.FailedBatches() > 0 {
+		return fmt.Errorf("client backup on %s had %d failed batch(es) (%d failed hash(es))", node.Name, uploader.FailedBatches(), len(failedHashes))
+	}
 
 	// Optionally seal any partial open shard immediately so sub-shard backups
 	// (including mixed 64/128/256 MiB tests) enter RS encoding right away.
