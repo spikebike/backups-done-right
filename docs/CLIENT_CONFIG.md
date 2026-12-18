@@ -8,6 +8,8 @@
 | `mnemonic` | string | 24-word recovery phrase for standalone single-host clients (deterministically derives the client's ECDSA P-384 + ML-DSA-87 hybrid identity and 256-bit `MasterKey`). Omit when using `host_key`. |
 | `host_name` | string | Optional host identifier (e.g. `web-01`) for managed hosts provisioned from a Group/Fleet Root Mnemonic via `client provision -host <name>` or `client init -host <name>`. |
 | `host_key` | string | Optional 64-character hex 256-bit per-host seed derived from a Group/Fleet Root Mnemonic (`HKDF(groupSeed, "p2p-backup-host-seed-v1:" + host_name)`). Replaces `mnemonic` on managed hosts so the Group Mnemonic never lives on disk. |
+| `exclude_caches` | bool | Default `true`. Automatically skips any directory containing a valid [Cache Directory Tagging Specification](https://bford.info/cachedir/) `CACHEDIR.TAG` file (`Signature: 8a477f597d28d172789f06886806bc55`) or a `.nobackup` marker file. Set to `false` to back up cache-tagged directories. |
+| `excludes` | []string | Global exclude paths or glob patterns applied across all backed-up directories. Supports `~`, absolute paths, basename globs (`*.tmp`), and recursive `**` globs (`**/.cache`, `**/CacheStorage`, `**/Code Cache`, `**/storage/default/*/cache`). Fresh configs created by `client init` / `client provision` are pre-populated with sensible desktop browser/trash cache defaults. |
 
 ## server
 | Parameter | Type | Description |
@@ -60,8 +62,8 @@ A list of directories to back up by default if none are specified on the command
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `path` | string | Absolute path to the directory to back up |
-| `excludes` | []string | List of subdirectories or files to skip (exact match or prefix) |
+| `path` | string | Path to the directory to back up (supports leading `~`) |
+| `excludes` | []string | List of subdirectories, files, or glob patterns to skip for this root (supports leading `~`, absolute paths, paths relative to `path`, basename globs like `*.tmp`, and recursive `**` globs like `**/.cache`) |
 
 ## Example
 ```yaml
@@ -72,11 +74,24 @@ server:
   expected_server_key: "3076...a1b2"
   expected_server_pq_key: "9f4c...7d0e"
 
+exclude_caches: true # Auto-skip CACHEDIR.TAG and .nobackup directories
+excludes:
+  - "**/.cache"
+  - "**/Cache"
+  - "**/CacheStorage"
+  - "**/Code Cache"
+  - "**/GPUCache"
+  - "**/DawnCache"
+  - "**/GrShaderCache"
+  - "**/ShaderCache"
+  - "**/storage/default/*/cache"
+  - "**/.local/share/Trash"
+
 backup_directories:
-  - path: "/home/bill"
+  - path: "~"
     excludes:
-      - "/home/bill/.cache"
-      - "/home/bill/tmp"
+      - "~/models"
+      - "tmp"
   - path: "/etc"
 
 crypto:

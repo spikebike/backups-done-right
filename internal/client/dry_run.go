@@ -20,6 +20,8 @@ type DryRunOptions struct {
 	RPCClient         RPCClient
 	DataKey           []byte
 	Sources           []config.BackupSource
+	GlobalExcludes    []string
+	ExcludeCaches     *bool // Defaults to true when nil
 	ExcludeSQLiteDB   string
 	ScanThreads       int
 	CryptoThreads     int
@@ -45,6 +47,8 @@ type DryRunReport struct {
 	FilesToUploadRawBytes int64 // Total raw (uncompressed) bytes of files needing upload
 	OfferErrors           int64
 	Runtime               time.Duration
+	TopChurnByFiles       []DirChurnStat
+	TopChurnByBytes       []DirChurnStat
 }
 
 // PrintSummary formats a clear, human-readable dry-run report.
@@ -57,6 +61,9 @@ func (r *DryRunReport) PrintSummary(w io.Writer) {
 	fmt.Fprintf(w, "  New files:             %d (%s)\n", r.Crawl.NewFiles, formatBytes(r.Crawl.NewBytes))
 	fmt.Fprintf(w, "  Changed files:         %d (%s)\n", r.Crawl.ChangedFiles, formatBytes(r.Crawl.ChangedBytes))
 	fmt.Fprintf(w, "  Deleted files:         %d (%s)\n", r.Crawl.DeletedFiles, formatBytes(r.Crawl.DeletedBytes))
+	if r.Crawl.SkippedCacheDirs > 0 {
+		fmt.Fprintf(w, "  Skipped cache dirs:    %d (CACHEDIR.TAG / .nobackup)\n", r.Crawl.SkippedCacheDirs)
+	}
 	fmt.Fprintln(w, "---------------------------------------------------------------------------------")
 	fmt.Fprintf(w, "Files needing upload:    %d (%s raw)\n", r.FilesToUpload, formatBytes(r.FilesToUploadRawBytes))
 	fmt.Fprintf(w, "Chunks offered:          %d (%s encrypted)\n", r.ChunksOffered, formatBytes(r.ChunksOfferedBytes))
@@ -64,6 +71,10 @@ func (r *DryRunReport) PrintSummary(w io.Writer) {
 	fmt.Fprintf(w, "Chunks needing upload:   %d (%s encrypted)\n", r.ChunksToUpload, formatBytes(r.UploadEncryptedBytes))
 	if r.OfferErrors > 0 {
 		fmt.Fprintf(w, "Offer RPC errors:        %d\n", r.OfferErrors)
+	}
+	if len(r.TopChurnByFiles) > 0 || len(r.TopChurnByBytes) > 0 {
+		fmt.Fprintln(w, "---------------------------------------------------------------------------------")
+		PrintTopChurnDirs(w, r.TopChurnByFiles, r.TopChurnByBytes)
 	}
 	fmt.Fprintln(w, "=================================================================================")
 }
@@ -113,6 +124,12 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	archiveChan := make(chan FileArchive, 1000)
 
 	crawler := NewCrawler(opts.DB, nil, backupPaths, jobChan, scanThreads, opts.Verbose)
+	if opts.ExcludeCaches != nil {
+		crawler.ExcludeCaches = *opts.ExcludeCaches
+	}
+	if len(opts.GlobalExcludes) > 0 {
+		crawler.AddGlobalExcludes(opts.GlobalExcludes)
+	}
 	if opts.ExcludeSQLiteDB != "" {
 		crawler.ExcludeSQLiteDB(opts.ExcludeSQLiteDB)
 	}
@@ -231,6 +248,7 @@ func RunBackupDryRun(ctx context.Context, opts DryRunOptions) (*DryRunReport, er
 	<-archiveDone
 
 	report.Crawl = crawler.Metrics()
+	report.TopChurnByFiles, report.TopChurnByBytes = crawler.TopChurnDirs(10)
 	for _, fr := range fileRecords {
 		needsUpload := false
 		for _, h := range fr.chunkHashes {

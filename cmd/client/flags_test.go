@@ -3,6 +3,8 @@ package main
 import (
 	"flag"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -90,4 +92,77 @@ func TestParseSubcommandFlags(t *testing.T) {
 			t.Fatal("expected error for unknown flag, got nil")
 		}
 	})
+}
+
+func TestExpandHomeAndResolveExcludes(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no user home dir available")
+	}
+
+	if got := expandHomePath("~"); got != home {
+		t.Fatalf("expandHomePath(~) = %q, want %q", got, home)
+	}
+	if got := expandHomePath("~/models"); got != filepath.Join(home, "models") {
+		t.Fatalf("expandHomePath(~/models) = %q, want %q", got, filepath.Join(home, "models"))
+	}
+	if got := expandHomePath("/abs/path"); got != "/abs/path" {
+		t.Fatalf("expandHomePath(/abs/path) = %q, want /abs/path", got)
+	}
+
+	gotEx := resolveExcludesForRoot(home, []string{
+		"~/models",
+		".cache",
+		"work/tmp/",
+		filepath.Join(home, "models"), // duplicate should be deduplicated
+		"/var/tmp/skip",
+		"**/.cache",
+		"**/Code Cache",
+		"*.tmp",
+		"projects/*/tmp",
+	})
+	wantEx := []string{
+		filepath.Join(home, "models"),
+		filepath.Join(home, ".cache"),
+		filepath.Join(home, "work", "tmp"),
+		"/var/tmp/skip",
+		"**/.cache",
+		"**/Code Cache",
+		"*.tmp",
+		filepath.Join(home, "projects", "*", "tmp"),
+	}
+	if !reflect.DeepEqual(gotEx, wantEx) {
+		t.Fatalf("resolveExcludesForRoot = %v, want %v", gotEx, wantEx)
+	}
+
+	gotGlobal := resolveGlobalExcludes([]string{
+		"~/models",
+		"**/.cache",
+		"*.swp",
+		"**/.cache",
+	})
+	wantGlobal := []string{
+		filepath.Join(home, "models"),
+		"**/.cache",
+		"*.swp",
+	}
+	if !reflect.DeepEqual(gotGlobal, wantGlobal) {
+		t.Fatalf("resolveGlobalExcludes = %v, want %v", gotGlobal, wantGlobal)
+	}
+
+	// Repeatable --exclude flag parsing
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var excludes stringSliceFlag
+	fs.Var(&excludes, "exclude", "exclude path")
+	pos, err := parseSubcommandFlags(fs, []string{"~", "--exclude", "~/models", "--exclude=.cache"})
+	if err != nil {
+		t.Fatalf("parseSubcommandFlags: %v", err)
+	}
+	if !reflect.DeepEqual(pos, []string{"~"}) {
+		t.Fatalf("pos = %v, want [~]", pos)
+	}
+	if !reflect.DeepEqual([]string(excludes), []string{"~/models", ".cache"}) {
+		t.Fatalf("excludes = %v, want [~/models .cache]", excludes)
+	}
 }

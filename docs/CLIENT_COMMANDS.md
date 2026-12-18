@@ -71,8 +71,9 @@ Once `backup.db` is recovered, browse and restore files:
 ```
 client init [-server <addr_or_peerID>] [-host <hostname>] [-mnemonic "<24 words>"] [-standalone] [-host-key <hex>] [-shared-key <hex>] [-server-pq-key <hex>] [-bootstrap <multiaddr>] [-protocol-prefix <prefix>] [-config client.yaml] [-db backup.db] [-yes]
 ```
-Interactive first-time setup and bare-metal recovery wizard. Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT).
-- **Default (hierarchical per-host keys):** Prompts for a host name (defaulting to the machine's hostname) and a 24-word Group recovery phrase (press Enter to generate a new group). Derives and writes ONLY that host's `host_key` + group `crypto.shared_key` into `client.yaml` (mode `0600`, never storing the 24-word phrase on disk), pins the server's P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown hosts as `pending`), and automatically restores `backup.db` if a prior special recovery blob exists. Any future hosts added under the same Group phrase automatically deduplicate with this host.
+Guided first-time setup and bare-metal recovery wizard (pass `-yes` for non-interactive quick setup). Accepts a plain `host:port`, full `libp2p` multiaddr, or bare `PeerID` (resolved via DHT).
+- **Guided prompts (interactive default):** Walks new users through zero-knowledge key safety (with a 2-word recovery phrase confirmation check), **Group / cross-host deduplication vs. Standalone isolation** pros/cons, default `backup_directories`, automatic cache exclusions (`CACHEDIR.TAG`, `.nobackup`, and desktop browser cache globs), Zstandard compression, and GFS version retention.
+- **Default (hierarchical per-host keys):** Derives and writes ONLY that host's `host_key` + group `crypto.shared_key` into `client.yaml` (mode `0600`, never storing the 24-word phrase on disk), pins the server's P-384 and ML-DSA-87 keys, checks authorization (auto-registering unknown hosts as `pending`), and automatically restores `backup.db` and prior settings if a recovery bundle exists on the server.
 - Pass **`-standalone`** if you explicitly want legacy raw-mnemonic mode (storing `mnemonic:` directly in `client.yaml` without per-host derivation).
 
 ### provision
@@ -87,17 +88,18 @@ Offline fleet provisioning command for managing 1..N hosts under a single **Grou
 
 ### backup
 ```
-client backup [-v|-vv] <dir1> [dir2] ...
+client backup [-v|-vv] [--exclude path] <dir1> [dir2] ...
 client backup --seal [dir1 dir2 ...]
 client backup --dry-run [dir1 dir2 ...]
 client backup --list
 ```
 Scan the specified directories (or `backup_directories` from `client.yaml`), encrypt new/changed files, and upload them to the server over `/tbr/stream/2.0.0`. At the end of every backup, the client automatically uploads a MAC-authenticated, encrypted `tar.zst` bundle of `backup.db` and `client.yaml` as a special recovery blob.
 
-- `-v`: print a once-a-minute progress line with elapsed runtime, directories/files walked, backup size, changed files/bytes (churn), files queued for encryption and upload, and files/bytes uploaded. On incremental runs of previously backed-up directories, prints `Progress percentages based on previous backup (...)` and includes directory/file completion percentages.
+- `--exclude <pattern>`: exclude a path or glob pattern (repeatable, e.g., `client backup ~ --exclude ~/models --exclude '**/.cache' --exclude '*.tmp'`). Supports `~`, absolute paths, root-relative paths, basename globs (`*.tmp`), and recursive `**` globs (`**/CacheStorage`, `**/storage/default/*/cache`). Explicit CLI directories also automatically inherit global `excludes:` and any matching per-directory `excludes:` configured in `client.yaml`.
+- `-v`: print a once-a-minute progress line with elapsed runtime, directories/files walked, backup size, changed files/bytes (churn), files queued for encryption and upload, and files/bytes uploaded, plus a Top 10 Churn Directories summary (by changed files and by bytes) and skipped cache-directory count at completion. On incremental runs of previously backed-up directories, prints `Progress percentages based on previous backup (...)` and includes directory/file completion percentages.
 - `-vv` (or `-v -v`): includes the once-a-minute progress line plus detailed per-file and per-batch pipeline logging.
 - `--seal`: immediately seal the server's active partial open shard after backup completes so the new data is erasure-coded and pushed off-site right away instead of waiting to fill a full shard or hit the server's `storage.seal_idle_minutes` auto-seal timer.
-- `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, and needing-upload counts/sizes — without uploading any data or modifying `backup.db` or server state.
+- `--dry-run`: runs the full crawler, compression, and convergent encryption pipeline and sends read-only `OfferItems` probes (`size=0`) to the server, reporting total files/size found, unchanged, new, changed, deleted, deduplicated, needing-upload counts/sizes, skipped cache directories, and Top 10 Churn Directories — without uploading any data or modifying `backup.db` or server state.
 - `--list` (offline): shows all previous backups with their IDs, timestamps, and file counts.
 
 ### recover
@@ -133,6 +135,15 @@ Compare a backup snapshot recorded in local `backup.db` against a directory on d
 client history <file> [file2 ...]
 ```
 List all backed-up versions of a specific file from local `backup.db` (**offline** — no server connection required), showing Version ID, Backup ID, date, size, and plaintext hash.
+
+### churn
+```
+client churn [--days 30] [--top 15] [path_prefix]
+```
+Analyze local `backup.db` (**offline** — no server connection required) to identify which directories generated the most file versions and versioned bytes over recent backups. Useful for spotting browser/app cache directories (such as Chrome `CacheStorage`, `Code Cache`, or Firefox site caches) that cause unnecessary upload churn and server garbage collection.
+- `--days <N>`: inspect backups started within the last `N` days (default `30`; set `0` to scan all recorded history).
+- `--top <N>`: number of top directories to show in each table (default `15`).
+- `path_prefix`: optional directory prefix or substring filter (supports `~`).
 
 ### restore
 ```

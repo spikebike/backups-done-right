@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -455,4 +456,91 @@ func ListBackedUpFiles(db *sql.DB, ctx context.Context, pathPrefix string, targe
 		entries = append(entries, e)
 	}
 	return entries, rows.Err()
+}
+
+// HistoricalChurnStat summarizes historical backup churn for a single directory
+// recorded in backup.db.
+type HistoricalChurnStat struct {
+	Dir         string
+	Versions    int64
+	UniqueFiles int64
+	TotalBytes  int64
+}
+
+// QueryHistoricalChurn inspects file_versions in backup.db and returns the top
+// directories ranked by number of recorded file versions and by total versioned
+// bytes. When days > 0, only backups started within the last N days are counted.
+func QueryHistoricalChurn(db *sql.DB, ctx context.Context, pathPrefix string, days int, limit int) (byVersions []HistoricalChurnStat, byBytes []HistoricalChurnStat, err error) {
+	if limit <= 0 {
+		limit = 15
+	}
+
+	var whereClauses []string
+	var baseArgs []any
+
+	if days > 0 {
+		whereClauses = append(whereClauses, "b.start_time >= datetime('now', ?)")
+		baseArgs = append(baseArgs, fmt.Sprintf("-%d days", days))
+	}
+
+	if trimmed := strings.TrimSpace(pathPrefix); trimmed != "" {
+		clean := filepath.Clean(trimmed)
+		sep := string(filepath.Separator)
+		if filepath.IsAbs(clean) {
+			if clean == sep {
+				// Root matches everything; no filter needed.
+			} else {
+				whereClauses = append(whereClauses, "(d.full_path = ? OR d.full_path LIKE ?)")
+				baseArgs = append(baseArgs, clean, clean+sep+"%")
+			}
+		} else {
+			whereClauses = append(whereClauses, "d.full_path LIKE ?")
+			baseArgs = append(baseArgs, "%"+trimmed+"%")
+		}
+	}
+
+	whereSQL := ""
+	if len(whereClauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(whereClauses, " AND ")
+	}
+
+	runQuery := func(orderBy string) ([]HistoricalChurnStat, error) {
+		q := `
+			SELECT d.full_path, COUNT(v.id) AS versions, COUNT(DISTINCT f.id) AS unique_files, COALESCE(SUM(v.size), 0) AS total_bytes
+			FROM file_versions v
+			JOIN files f ON v.file_id = f.id
+			JOIN directories d ON f.dir_id = d.id
+			JOIN backups b ON v.backup_id = b.id
+		` + whereSQL + `
+			GROUP BY d.full_path
+			ORDER BY ` + orderBy + `
+			LIMIT ?
+		`
+		args := append(append([]any(nil), baseArgs...), limit)
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var out []HistoricalChurnStat
+		for rows.Next() {
+			var st HistoricalChurnStat
+			if err := rows.Scan(&st.Dir, &st.Versions, &st.UniqueFiles, &st.TotalBytes); err != nil {
+				return nil, err
+			}
+			out = append(out, st)
+		}
+		return out, rows.Err()
+	}
+
+	byVersions, err = runQuery("versions DESC, total_bytes DESC, d.full_path ASC")
+	if err != nil {
+		return nil, nil, err
+	}
+	byBytes, err = runQuery("total_bytes DESC, versions DESC, d.full_path ASC")
+	if err != nil {
+		return nil, nil, err
+	}
+	return byVersions, byBytes, nil
 }

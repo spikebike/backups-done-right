@@ -27,7 +27,12 @@ cd ~/tbr-server
 /path/to/repo/server init
 ```
 
-Press **Enter** at the recovery phrase prompt to generate a new 24-word mnemonic, and accept the default listen address (`0.0.0.0:8080`). `server init` writes a starter `server.yaml` (mode `0600`) with DHT discovery, automatic peer adoption, and hourly self-backups enabled.
+Press **Enter** at the recovery phrase prompt to start the guided setup wizard (or pass `-yes` for non-interactive defaults). `server init` walks you through:
+1. **Generating & verifying your 24-word Server recovery phrase** (including a quick 2-word confirmation check so you know your offline copy is accurate).
+2. **Listen address, blob directory, and `max_storage_gb` cap.**
+3. **Peer discovery & auto-adoption** (pros/cons of automatic DHT peers vs. manual `client addpeer` friends-only).
+4. **Local safety copy (`keep_local_copy`)** and the optional **read-only status web dashboard** (`http://127.0.0.1:8081`).
+5. **Optional paired local `client.yaml`:** If you are also running your first (admin) client on this same machine, answer `y` and the wizard generates both `server.yaml` and `client.yaml` (mode `0600`) with `admin_public_key`, `admin_pq_public_key`, and server keys already pinned — letting you skip Steps 3 and 4 below!
 
 Write down the printed 24-word **Mnemonic** somewhere safe (it is the only way to recover your server after hardware failure — see [SERVER_DISASTER_RECOVERY.md](SERVER_DISASTER_RECOVERY.md)).
 
@@ -51,11 +56,11 @@ cd ~/tbr-client
 /path/to/repo/client init
 ```
 
-`client init` will walk you through four prompts:
-1. **Host name:** Press **Enter** to accept your machine's hostname (or enter a name like `laptop-01`).
-2. **24-word Group recovery phrase:** Press **Enter** to generate a new one (or paste an existing phrase to add this host to an existing group or recover a lost machine). Write down **both** the generated 24-word phrase **and** the host name safely — they are the only way to decrypt/restore this host (and the phrase is **not** written to `client.yaml`).
-3. **Server address:** Enter `127.0.0.1:8080` (or `<server-ip>:8080`, or a `libp2p` multiaddr).
-4. **Trust and pin server keys:** Compare the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity`, then type `y`.
+`client init` launches a guided setup wizard (pass `-yes` for non-interactive mode) that walks you through:
+1. **Client identity & deduplication mode:** Choose between **Group / multi-machine mode** (default — cross-host deduplication with per-host derived `host_key` and mnemonic kept off-disk) or **Standalone mode** (strict per-host isolation).
+2. **24-word recovery phrase:** Press **Enter** to generate a new phrase with a 2-word backup confirmation check (or paste an existing phrase to join an existing group or recover a lost machine).
+3. **Server address & key pinning:** Enter `127.0.0.1:8080` (or `<server-ip>:8080`, or a `libp2p` multiaddr) and confirm the displayed **Server P-384 Key** and **Server ML-DSA-87 Key** against `server -config server.yaml identity`.
+4. **Directories, cache exclusions, compression & retention:** Pick default `backup_directories`, enable automatic `CACHEDIR.TAG` / `.nobackup` + desktop browser cache exclusions, Zstandard compression, and GFS retention.
 
 `client init` writes a pinned `client.yaml` (`chmod 600`) containing only this host's derived `host_key` and group `crypto.shared_key`, registers the host on the server as `pending`, and prints your **Client P-384 Public Key** and **Client ML-DSA-87 PQ Key**.
 

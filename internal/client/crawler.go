@@ -2,26 +2,42 @@ package client
 
 import (
 	"database/sql"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"p2p-backup/internal/db"
+	stdpath "path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 )
 
+// cacheDirTagSignature is the standard 43-byte header defined by the
+// Cache Directory Tagging Specification (https://bford.info/cachedir/).
+const cacheDirTagSignature = "Signature: 8a477f597d28d172789f06886806bc55"
+
+// DirChurnStat summarizes new/changed file churn observed in a single directory.
+type DirChurnStat struct {
+	Dir   string
+	Files int64
+	Bytes int64
+}
+
 // CrawlMetrics tracks file/byte counts classified during a directory crawl.
 type CrawlMetrics struct {
-	DirsWalked     int64
-	UnchangedFiles int64
-	UnchangedBytes int64
-	NewFiles       int64
-	NewBytes       int64
-	ChangedFiles   int64
-	ChangedBytes   int64
-	DeletedFiles   int64
-	DeletedBytes   int64
+	DirsWalked       int64
+	SkippedCacheDirs int64
+	UnchangedFiles   int64
+	UnchangedBytes   int64
+	NewFiles         int64
+	NewBytes         int64
+	ChangedFiles     int64
+	ChangedBytes     int64
+	DeletedFiles     int64
+	DeletedBytes     int64
 }
 
 // TotalFiles returns all live files found on disk (unchanged + new + changed).
@@ -48,35 +64,111 @@ type Crawler struct {
 	DBJobChan       chan<- db.DBJob
 	BackupDirs      []string
 	Excludes        map[string][]string // rootDir -> patterns
-	GlobalExcludes  []string            // exact file/dir paths excluded across all roots
+	GlobalExcludes  []string            // paths or glob patterns excluded across all roots
+	ExcludeCaches   bool                // Skip directories containing valid CACHEDIR.TAG or .nobackup (default true)
 	ScanThreads     int
 	JobChan         chan<- FileJob
 	CurrentBackupID int64
 	Verbose         bool
 
-	dirsWalked     atomic.Int64
-	unchangedFiles atomic.Int64
-	unchangedBytes atomic.Int64
-	newFiles       atomic.Int64
-	newBytes       atomic.Int64
-	changedFiles   atomic.Int64
-	changedBytes   atomic.Int64
-	deletedFiles   atomic.Int64
-	deletedBytes   atomic.Int64
+	dirsWalked       atomic.Int64
+	skippedCacheDirs atomic.Int64
+	unchangedFiles   atomic.Int64
+	unchangedBytes   atomic.Int64
+	newFiles         atomic.Int64
+	newBytes         atomic.Int64
+	changedFiles     atomic.Int64
+	changedBytes     atomic.Int64
+	deletedFiles     atomic.Int64
+	deletedBytes     atomic.Int64
+
+	churnMu  sync.Mutex
+	dirChurn map[string]DirChurnStat
 }
 
 // Metrics returns a snapshot of the files and bytes classified by the crawler.
 func (c *Crawler) Metrics() CrawlMetrics {
 	return CrawlMetrics{
-		DirsWalked:     c.dirsWalked.Load(),
-		UnchangedFiles: c.unchangedFiles.Load(),
-		UnchangedBytes: c.unchangedBytes.Load(),
-		NewFiles:       c.newFiles.Load(),
-		NewBytes:       c.newBytes.Load(),
-		ChangedFiles:   c.changedFiles.Load(),
-		ChangedBytes:   c.changedBytes.Load(),
-		DeletedFiles:   c.deletedFiles.Load(),
-		DeletedBytes:   c.deletedBytes.Load(),
+		DirsWalked:       c.dirsWalked.Load(),
+		SkippedCacheDirs: c.skippedCacheDirs.Load(),
+		UnchangedFiles:   c.unchangedFiles.Load(),
+		UnchangedBytes:   c.unchangedBytes.Load(),
+		NewFiles:         c.newFiles.Load(),
+		NewBytes:         c.newBytes.Load(),
+		ChangedFiles:     c.changedFiles.Load(),
+		ChangedBytes:     c.changedBytes.Load(),
+		DeletedFiles:     c.deletedFiles.Load(),
+		DeletedBytes:     c.deletedBytes.Load(),
+	}
+}
+
+// TopChurnDirs returns the top directories by new+changed file count and by
+// new+changed bytes observed during this crawl.
+func (c *Crawler) TopChurnDirs(limit int) (byFiles []DirChurnStat, byBytes []DirChurnStat) {
+	if limit <= 0 {
+		limit = 10
+	}
+	c.churnMu.Lock()
+	all := make([]DirChurnStat, 0, len(c.dirChurn))
+	for _, st := range c.dirChurn {
+		if st.Files > 0 {
+			all = append(all, st)
+		}
+	}
+	c.churnMu.Unlock()
+
+	if len(all) == 0 {
+		return nil, nil
+	}
+
+	byFiles = append([]DirChurnStat(nil), all...)
+	sort.Slice(byFiles, func(i, j int) bool {
+		if byFiles[i].Files != byFiles[j].Files {
+			return byFiles[i].Files > byFiles[j].Files
+		}
+		if byFiles[i].Bytes != byFiles[j].Bytes {
+			return byFiles[i].Bytes > byFiles[j].Bytes
+		}
+		return byFiles[i].Dir < byFiles[j].Dir
+	})
+	if len(byFiles) > limit {
+		byFiles = byFiles[:limit]
+	}
+
+	byBytes = append([]DirChurnStat(nil), all...)
+	sort.Slice(byBytes, func(i, j int) bool {
+		if byBytes[i].Bytes != byBytes[j].Bytes {
+			return byBytes[i].Bytes > byBytes[j].Bytes
+		}
+		if byBytes[i].Files != byBytes[j].Files {
+			return byBytes[i].Files > byBytes[j].Files
+		}
+		return byBytes[i].Dir < byBytes[j].Dir
+	})
+	if len(byBytes) > limit {
+		byBytes = byBytes[:limit]
+	}
+
+	return byFiles, byBytes
+}
+
+// PrintTopChurnDirs writes a concise summary of the highest-churn directories
+// (by changed file count and by bytes) to w.
+func PrintTopChurnDirs(w io.Writer, byFiles, byBytes []DirChurnStat) {
+	if len(byFiles) == 0 && len(byBytes) == 0 {
+		return
+	}
+	if len(byFiles) > 0 {
+		fmt.Fprintln(w, "Top Churn Directories (by new/changed files):")
+		for _, st := range byFiles {
+			fmt.Fprintf(w, "  %8d files (%10s)  %s\n", st.Files, formatBytes(st.Bytes), st.Dir)
+		}
+	}
+	if len(byBytes) > 0 {
+		fmt.Fprintln(w, "Top Churn Directories (by new/changed bytes):")
+		for _, st := range byBytes {
+			fmt.Fprintf(w, "  %10s (%8d files)  %s\n", formatBytes(st.Bytes), st.Files, st.Dir)
+		}
 	}
 }
 
@@ -86,13 +178,24 @@ func NewCrawler(db *sql.DB, dbJobChan chan<- db.DBJob, backupDirs []string, jobC
 		scanThreads = 4
 	}
 	return &Crawler{
-		DB:          db,
-		DBJobChan:   dbJobChan,
-		BackupDirs:  backupDirs,
-		Excludes:    make(map[string][]string),
-		ScanThreads: scanThreads,
-		JobChan:     jobChan,
-		Verbose:     verbose,
+		DB:            db,
+		DBJobChan:     dbJobChan,
+		BackupDirs:    backupDirs,
+		Excludes:      make(map[string][]string),
+		ExcludeCaches: true,
+		ScanThreads:   scanThreads,
+		JobChan:       jobChan,
+		Verbose:       verbose,
+		dirChurn:      make(map[string]DirChurnStat),
+	}
+}
+
+// AddGlobalExcludes appends global exclude paths or glob patterns (e.g. "**/.cache").
+func (c *Crawler) AddGlobalExcludes(patterns []string) {
+	for _, p := range patterns {
+		if strings.TrimSpace(p) != "" {
+			c.GlobalExcludes = append(c.GlobalExcludes, p)
+		}
 	}
 }
 
@@ -121,18 +224,116 @@ func (c *Crawler) ExcludeSQLiteDB(dbPath string) {
 	)
 }
 
+// HasGlobMeta reports whether pattern contains wildcard glob metacharacters.
+func HasGlobMeta(pattern string) bool {
+	return strings.ContainsAny(pattern, "*?[")
+}
+
+// MatchExcludePattern checks whether fullPath matches an exclude rule.
+// Supports:
+//   - Literal paths (exact match or descendant directory prefix)
+//   - Basename globs without path separators (e.g. "*.tmp", "*.swp")
+//   - Multi-segment / recursive "**" globs (e.g. "**/.cache", "**/Code Cache",
+//     "**/storage/default/*/cache")
+func MatchExcludePattern(fullPath, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	normPath := filepath.ToSlash(filepath.Clean(fullPath))
+	normPat := filepath.ToSlash(pattern)
+	if len(normPat) > 1 {
+		normPat = strings.TrimRight(normPat, "/")
+	}
+
+	if !HasGlobMeta(normPat) {
+		return normPath == normPat || strings.HasPrefix(normPath, normPat+"/")
+	}
+
+	if !strings.Contains(normPat, "/") {
+		ok, err := stdpath.Match(normPat, stdpath.Base(normPath))
+		return err == nil && ok
+	}
+
+	pathSegs := splitSlashSegments(normPath)
+	patSegs := splitSlashSegments(normPat)
+	return matchPathSegments(pathSegs, patSegs)
+}
+
+func splitSlashSegments(p string) []string {
+	raw := strings.Split(strings.Trim(p, "/"), "/")
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func matchPathSegments(pathSegs, patSegs []string) bool {
+	if len(patSegs) == 0 {
+		return true // Matched path itself or an ancestor directory
+	}
+	if patSegs[0] == "**" {
+		for len(patSegs) > 1 && patSegs[1] == "**" {
+			patSegs = patSegs[1:]
+		}
+		if len(patSegs) == 1 {
+			return true
+		}
+		for i := 0; i <= len(pathSegs); i++ {
+			if matchPathSegments(pathSegs[i:], patSegs[1:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(pathSegs) == 0 {
+		return false
+	}
+	ok, err := stdpath.Match(patSegs[0], pathSegs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchPathSegments(pathSegs[1:], patSegs[1:])
+}
+
+// isCacheTaggedDir checks whether entries contains a ".nobackup" marker or a
+// valid Cache Directory Tagging Spec "CACHEDIR.TAG" file.
+func isCacheTaggedDir(dirPath string, entries []os.DirEntry) (bool, string) {
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == ".nobackup" {
+			return true, ".nobackup"
+		}
+		if name == "CACHEDIR.TAG" && !entry.IsDir() {
+			f, err := os.Open(filepath.Join(dirPath, name))
+			if err != nil {
+				continue
+			}
+			var buf [len(cacheDirTagSignature)]byte
+			n, _ := io.ReadFull(f, buf[:])
+			_ = f.Close()
+			if n == len(cacheDirTagSignature) && string(buf[:]) == cacheDirTagSignature {
+				return true, "CACHEDIR.TAG"
+			}
+		}
+	}
+	return false, ""
+}
+
 // isExcluded checks if a path matches any global or root-scoped exclusion patterns.
 func (c *Crawler) isExcluded(path string) bool {
 	for _, p := range c.GlobalExcludes {
-		if path == p || strings.HasPrefix(path, p+string(os.PathSeparator)) {
+		if MatchExcludePattern(path, p) {
 			return true
 		}
 	}
+	sep := string(os.PathSeparator)
 	for root, patterns := range c.Excludes {
-		if strings.HasPrefix(path, root) {
+		if path == root || strings.HasPrefix(path, root+sep) || root == sep {
 			for _, p := range patterns {
-				// Simple prefix or exact match for now
-				if path == p || strings.HasPrefix(path, p+string(os.PathSeparator)) {
+				if MatchExcludePattern(path, p) {
 					return true
 				}
 			}
@@ -211,6 +412,17 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		return nil
 	}
 
+	// Honor CACHEDIR.TAG (Cache Directory Tagging Spec) and .nobackup markers.
+	if c.ExcludeCaches {
+		if tagged, marker := isCacheTaggedDir(dirPath, entries); tagged {
+			c.skippedCacheDirs.Add(1)
+			if c.Verbose {
+				log.Printf("Skipping cache/excluded directory (%s): %s", marker, dirPath)
+			}
+			return nil
+		}
+	}
+
 	fsFiles := make(map[string]os.DirEntry)
 	for _, entry := range entries {
 		fullPath := filepath.Join(dirPath, entry.Name())
@@ -231,6 +443,8 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 	}
 
 	// 3. Compare FS vs DB (Find new, changed, or unchanged files)
+	var dirNewChangedFiles int64
+	var dirNewChangedBytes int64
 	for name, entry := range fsFiles {
 		info, err := entry.Info()
 		if err != nil {
@@ -258,6 +472,8 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		if !exists {
 			c.newFiles.Add(1)
 			c.newBytes.Add(fsSize)
+			dirNewChangedFiles++
+			dirNewChangedBytes += fsSize
 			c.JobChan <- FileJob{
 				DirPath:  dirPath,
 				FileName: name,
@@ -267,6 +483,8 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 		} else if changed {
 			c.changedFiles.Add(1)
 			c.changedBytes.Add(fsSize)
+			dirNewChangedFiles++
+			dirNewChangedBytes += fsSize
 			c.JobChan <- FileJob{
 				DirPath:  dirPath,
 				FileName: name,
@@ -277,6 +495,16 @@ func (c *Crawler) syncDirectory(dirPath string) []string {
 			c.unchangedFiles.Add(1)
 			c.unchangedBytes.Add(fsSize)
 		}
+	}
+
+	if dirNewChangedFiles > 0 {
+		c.churnMu.Lock()
+		c.dirChurn[dirPath] = DirChurnStat{
+			Dir:   dirPath,
+			Files: dirNewChangedFiles,
+			Bytes: dirNewChangedBytes,
+		}
+		c.churnMu.Unlock()
 	}
 
 	// 4. Compare DB vs FS (Find deleted files)

@@ -19,6 +19,7 @@ import (
 	"p2p-backup/internal/p2p"
 	internalrpc "p2p-backup/internal/rpc"
 	"p2p-backup/internal/server"
+	"p2p-backup/internal/wizard"
 
 	capnp "capnproto.org/go/capnp/v3"
 	capnprpc "capnproto.org/go/capnp/v3/rpc"
@@ -130,7 +131,7 @@ func main() {
 		case "help":
 			fmt.Println("Usage: server [options] [command]")
 			fmt.Println("\nCommands:")
-			fmt.Println("  init        Interactive setup (press Enter for new server, or paste 24-word mnemonic to recover server.yaml + server_state.db from peers)")
+			fmt.Println("  init        Guided setup wizard (or pass -yes for quick defaults, or a 24-word mnemonic to recover from peers)")
 			fmt.Println("  recover     Recover server.yaml and server.db from surviving P2P peers (via DHT or -peer)")
 			fmt.Println("  keygen      Generate a new 24-word recovery mnemonic and public key")
 			fmt.Println("  identity    Show public key derived from mnemonic in config")
@@ -600,6 +601,7 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 	noDHTFlag := fs.Bool("no-dht", false, "Disable DHT join during recovery")
 	freshFlag := fs.Bool("fresh", false, "Write a fresh server.yaml even when an existing mnemonic is provided (skip peer recovery)")
 	forceFlag := fs.Bool("force", false, "Overwrite an existing server.yaml")
+	autoYes := fs.Bool("yes", false, "Non-interactive quick setup using defaults/flags (skip guided wizard prompts)")
 	verboseFlag := fs.Bool("v", topVerbose, "Enable verbose logging")
 	_, _ = parseSubcommandFlags(fs, subArgs)
 
@@ -610,34 +612,70 @@ func runServerInit(subArgs []string, defaultConfigPath string, topVerbose bool) 
 		}
 	})
 
-	reader := bufio.NewReader(os.Stdin)
-	prompt := func(label string) string {
-		fmt.Print(label)
-		line, _ := reader.ReadString('\n')
-		return strings.TrimSpace(line)
-	}
-
 	mnemonic := strings.TrimSpace(*mnemFlag)
-	if mnemonic == "" {
-		mnemonic = prompt("Enter your 24-word server recovery phrase (or press Enter to create a new server): ")
-	}
-
 	bootstrapPeers := splitCSV(*bootFlag)
 	directPeers := splitCSV(*peerFlag)
 
-	// Path A: Fresh server setup (no mnemonic entered, or -fresh explicitly set).
-	if mnemonic == "" || *freshFlag {
-		listenAddr := *listenFlag
-		if !listenExplicit && mnemonic == "" {
-			if ans := prompt(fmt.Sprintf("Listen address [%s]: ", listenAddr)); ans != "" {
-				listenAddr = ans
-			}
+	// Guided interactive onboarding (default when -yes is not passed and we aren't jumping straight into mnemonic recovery).
+	if !*autoYes && (mnemonic == "" || *freshFlag) {
+		p := wizard.NewPrompter(os.Stdin, os.Stdout)
+		out, err := runGuidedServerWizard(p, serverWizardInput{
+			ConfigPath:        *cfgFlag,
+			ListenAddress:     *listenFlag,
+			ListenExplicit:    listenExplicit,
+			Mnemonic:          mnemonic,
+			NoDHT:             *noDHTFlag,
+			BootstrapPeers:    bootstrapPeers,
+			DHTProtocolPrefix: *prefixFlag,
+			Fresh:             *freshFlag,
+			Overwrite:         *forceFlag,
+		})
+		if err != nil {
+			log.Fatalf("Server init failed: %v", err)
 		}
+		if out.RecoverMnemonic != "" {
+			mnemonic = out.RecoverMnemonic
+			// Fall through to Path B: Disaster recovery below.
+		} else {
+			res := out.ServerResult
+			fmt.Printf("\nServer configuration written to: %s (mode 0600)\n", res.ConfigPath)
+			fmt.Printf("  Server P-384 Public Key: %s\n", res.Identity.PubKeyHex)
+			fmt.Printf("  Server ML-DSA-87 PQ Key: %s\n", res.Identity.PQKeyFingerprint)
+			if out.ClientResult != nil {
+				cRes := out.ClientResult
+				fmt.Printf("\nPaired admin client configuration written to: %s (mode 0600)\n", cRes.ConfigPath)
+				if cRes.HostName != "" {
+					fmt.Printf("  Host Name:               %s (group mode; 24-word phrase NOT stored on disk)\n", cRes.HostName)
+				}
+				fmt.Printf("  Client P-384 Public Key: %s (pre-authorized as server admin)\n", cRes.ClientIdentity.PubKeyHex)
+				fmt.Printf("  Client ML-DSA-87 PQ Key: %s\n", cRes.ClientIdentity.PQKeyFingerprint)
+				fmt.Println("\nNext steps:")
+				fmt.Printf("  1. Start the server:          ./bin/server -config %s\n", res.ConfigPath)
+				if out.StatusWebURL != "" {
+					fmt.Printf("     (Live status dashboard:    %s)\n", out.StatusWebURL)
+				}
+				fmt.Printf("  2. Preview backup & churn:    ./bin/client -config %s backup --dry-run\n", cRes.ConfigPath)
+				fmt.Printf("  3. Run your first backup:     ./bin/client -config %s backup --seal\n", cRes.ConfigPath)
+				fmt.Printf("  4. Check server/swarm status: ./bin/client -config %s status\n", cRes.ConfigPath)
+			} else {
+				fmt.Println("\nNext steps:")
+				fmt.Printf("  1. Start the server:       ./bin/server -config %s\n", res.ConfigPath)
+				if out.StatusWebURL != "" {
+					fmt.Printf("     (Live status dashboard: %s)\n", out.StatusWebURL)
+				}
+				fmt.Println("  2. Initialize your client: ./bin/client init")
+				fmt.Printf("  3. Add the client's keys to %s as admin_public_key / admin_pq_public_key and restart.\n", res.ConfigPath)
+			}
+			return
+		}
+	}
 
+	// Path A (-yes non-interactive): Fresh server setup.
+	if mnemonic == "" || *freshFlag {
 		res, err := server.InitNewServer(server.NewServerInitOptions{
 			Mnemonic:          mnemonic,
 			ConfigPath:        *cfgFlag,
-			ListenAddress:     listenAddr,
+			ListenAddress:     *listenFlag,
 			EnableUPnP:        true,
 			DiscoveryEnabled:  !*noDHTFlag,
 			BootstrapPeers:    bootstrapPeers,

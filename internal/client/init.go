@@ -267,7 +267,8 @@ func resolvePeerViaDHT(ctx context.Context, h host.Host, target peer.ID, bootstr
 	return kademliaDHT.FindPeer(ctx, target)
 }
 
-// WriteClientConfig persists cfg as YAML with owner-only (0600) permissions.
+// WriteClientConfig persists cfg as YAML with owner-only (0600) permissions
+// and a concise header noting key-safety and exclusion tips.
 func WriteClientConfig(path string, cfg *config.ClientConfig) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -278,7 +279,11 @@ func WriteClientConfig(path string, cfg *config.ClientConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal client config: %w", err)
 	}
-	return os.WriteFile(path, data, 0600)
+	header := "# TBR Zero-Knowledge P2P Backup Client Configuration\n" +
+		"# Keep this file mode 0600. Back up your 24-word recovery phrase offline (no keys = no decryption).\n" +
+		"# Run 'client backup --dry-run' to preview uploads and top churn directories; 'client churn' inspects backup.db.\n\n"
+	out := append([]byte(header), data...)
+	return os.WriteFile(path, out, 0600)
 }
 
 // RecoveryBundleInfo describes one MAC-verified client metadata recovery bundle
@@ -586,9 +591,12 @@ func ProvisionHost(opts ProvisionHostOptions) (*ProvisionHostResult, error) {
 
 	if opts.OutConfigPath != "" {
 		enableComp := true
+		excludeCaches := true
 		cfg := &config.ClientConfig{
-			HostName: creds.HostID,
-			HostKey:  creds.HostKeyHex,
+			HostName:      creds.HostID,
+			HostKey:       creds.HostKeyHex,
+			ExcludeCaches: &excludeCaches,
+			Excludes:      config.DefaultDesktopCacheExcludes(),
 		}
 		cfg.Server.Address = opts.ServerAddress
 		cfg.Server.ExpectedServerKey = opts.ExpectedServerKey
@@ -628,6 +636,14 @@ type InitOptions struct {
 	ConfigPath        string // Destination client.yaml path
 	DBPath            string // Destination backup.db path
 	Verbose           bool
+	// Optional guided onboarding preferences (ignored when recovering an existing client.yaml from server):
+	BackupDirectories []config.BackupSource
+	ExcludeCaches     *bool    // nil defaults to true
+	GlobalExcludes    []string // Used when GlobalExcludesSet is true; otherwise defaults to DefaultDesktopCacheExcludes()
+	GlobalExcludesSet bool
+	EnableCompression *bool // nil defaults to true
+	AutoPrune         bool
+	KeepAll           bool
 	// ConfirmTrust is called with the probed server identity before writing
 	// client.yaml or trusting the server. Return true to accept and pin.
 	// If nil, trust is accepted automatically (e.g. -yes mode).
@@ -771,6 +787,9 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	// Build baseline config with pinned server identity.
 	// Managed hosts store host_key + crypto.shared_key and NEVER store the group mnemonic.
 	enableComp := true
+	if opts.EnableCompression != nil {
+		enableComp = *opts.EnableCompression
+	}
 	newCfg := &config.ClientConfig{}
 	if hostKey != "" {
 		newCfg.HostName = normHost
@@ -791,6 +810,21 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 	newCfg.Pipeline.UploadThreads = 2
 	newCfg.Pipeline.MaxPipelineMemMB = 400
 	newCfg.Pipeline.BatchUploadSize = 10
+	excludeCaches := true
+	if opts.ExcludeCaches != nil {
+		excludeCaches = *opts.ExcludeCaches
+	}
+	newCfg.ExcludeCaches = &excludeCaches
+	if opts.GlobalExcludesSet {
+		newCfg.Excludes = opts.GlobalExcludes
+	} else {
+		newCfg.Excludes = config.DefaultDesktopCacheExcludes()
+	}
+	if len(opts.BackupDirectories) > 0 {
+		newCfg.BackupDirectories = opts.BackupDirectories
+	}
+	newCfg.Retention.AutoPrune = opts.AutoPrune
+	newCfg.Retention.KeepAll = opts.KeepAll
 	newCfg.Storage.SQLitePath = opts.DBPath
 
 	// Probe server authorization & auto-recover special metadata bundle if present.
@@ -814,6 +848,12 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 			if oldCfg, loadErr := config.LoadClientConfig(recCfg); loadErr == nil {
 				if len(oldCfg.BackupDirectories) > 0 {
 					newCfg.BackupDirectories = oldCfg.BackupDirectories
+				}
+				if oldCfg.ExcludeCaches != nil {
+					newCfg.ExcludeCaches = oldCfg.ExcludeCaches
+				}
+				if len(oldCfg.Excludes) > 0 {
+					newCfg.Excludes = oldCfg.Excludes
 				}
 				if oldCfg.Crypto.SharedKey != "" {
 					newCfg.Crypto.SharedKey = oldCfg.Crypto.SharedKey
@@ -858,5 +898,134 @@ func InitClient(ctx context.Context, opts InitOptions) (*InitResult, error) {
 		Status:            status,
 		ConfigPath:        opts.ConfigPath,
 		DBPath:            opts.DBPath,
+	}, nil
+}
+
+// PairedClientOptions configures offline creation of a client.yaml pre-wired to
+// a freshly initialized server (used by `server init` when setting up both
+// server and client on the same machine without manual hex-key copy/paste).
+type PairedClientOptions struct {
+	Mnemonic            string // Optional: if empty, generates a new 24-word mnemonic
+	HostName            string // When non-empty, derives per-host host_key + group shared_key (omits mnemonic from client.yaml)
+	ServerAddress       string // e.g. "127.0.0.1:8080"
+	ExpectedServerKey   string // Server P-384 public key hex
+	ExpectedServerPQKey string // Server ML-DSA-87 fingerprint hex
+	ConfigPath          string // Destination client.yaml path (default "client.yaml")
+	DBPath              string // Default "backup.db"
+	BackupDirectories   []config.BackupSource
+	ExcludeCaches       *bool
+	GlobalExcludes      []string
+	GlobalExcludesSet   bool
+	EnableCompression   *bool
+	AutoPrune           bool
+	KeepAll             bool
+	Overwrite           bool
+}
+
+// PairedClientResult reports the identity and written config for a locally paired client.
+type PairedClientResult struct {
+	Mnemonic          string
+	GeneratedMnemonic bool
+	HostName          string
+	ClientIdentity    *crypto.DerivedIdentity
+	ConfigPath        string
+}
+
+// InitPairedClient derives (or generates) a client identity and writes a pinned
+// 0600 client.yaml offline without requiring the server to be running yet.
+func InitPairedClient(opts PairedClientOptions) (*PairedClientResult, error) {
+	cfgPath := strings.TrimSpace(opts.ConfigPath)
+	if cfgPath == "" {
+		cfgPath = "client.yaml"
+	}
+	if !opts.Overwrite {
+		if _, err := os.Stat(cfgPath); err == nil {
+			return nil, fmt.Errorf("client config %q already exists (pass -force to overwrite)", cfgPath)
+		}
+	}
+	dbPath := strings.TrimSpace(opts.DBPath)
+	if dbPath == "" {
+		dbPath = "backup.db"
+	}
+
+	mnemonic := strings.TrimSpace(opts.Mnemonic)
+	generated := false
+	if mnemonic == "" {
+		var err error
+		mnemonic, err = crypto.GenerateMnemonic()
+		if err != nil {
+			return nil, fmt.Errorf("generate client mnemonic: %w", err)
+		}
+		generated = true
+	}
+
+	var id *crypto.DerivedIdentity
+	var normHost, hostKey, sharedKey string
+	if h := strings.TrimSpace(opts.HostName); h != "" {
+		creds, err := crypto.DeriveHostCredentials(mnemonic, h)
+		if err != nil {
+			return nil, fmt.Errorf("derive host credentials for %q: %w", h, err)
+		}
+		normHost = creds.HostID
+		hostKey = creds.HostKeyHex
+		sharedKey = creds.DedupKeyHex
+		id = creds.Identity
+	} else {
+		var err error
+		id, err = crypto.DeriveIdentity(mnemonic, false)
+		if err != nil {
+			return nil, fmt.Errorf("derive client identity: %w", err)
+		}
+	}
+
+	enableComp := true
+	if opts.EnableCompression != nil {
+		enableComp = *opts.EnableCompression
+	}
+	excludeCaches := true
+	if opts.ExcludeCaches != nil {
+		excludeCaches = *opts.ExcludeCaches
+	}
+
+	cfg := &config.ClientConfig{}
+	if hostKey != "" {
+		cfg.HostName = normHost
+		cfg.HostKey = hostKey
+		cfg.Crypto.SharedKey = sharedKey
+	} else {
+		cfg.Mnemonic = mnemonic
+	}
+	cfg.Server.Address = opts.ServerAddress
+	cfg.Server.ExpectedServerKey = opts.ExpectedServerKey
+	cfg.Server.ExpectedServerPQKey = opts.ExpectedServerPQKey
+	cfg.Crypto.BlockSizeBytes = 4 * 1024 * 1024
+	cfg.Crypto.EnableCompression = &enableComp
+	cfg.Pipeline.ScanThreads = 4
+	cfg.Pipeline.UploadThreads = 2
+	cfg.Pipeline.MaxPipelineMemMB = 400
+	cfg.Pipeline.BatchUploadSize = 10
+	cfg.Storage.SQLitePath = dbPath
+	cfg.ExcludeCaches = &excludeCaches
+	if opts.GlobalExcludesSet {
+		cfg.Excludes = opts.GlobalExcludes
+	} else {
+		cfg.Excludes = config.DefaultDesktopCacheExcludes()
+	}
+	if len(opts.BackupDirectories) > 0 {
+		cfg.BackupDirectories = opts.BackupDirectories
+	}
+	cfg.Retention.AutoPrune = opts.AutoPrune
+	cfg.Retention.KeepAll = opts.KeepAll
+
+	if err := WriteClientConfig(cfgPath, cfg); err != nil {
+		return nil, fmt.Errorf("write %s: %w", cfgPath, err)
+	}
+
+	return &PairedClientResult{
+		Mnemonic:          mnemonic,
+		GeneratedMnemonic: generated,
+		HostName:          normHost,
+		ClientIdentity:    id,
+		ConfigPath:        cfgPath,
 	}, nil
 }

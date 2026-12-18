@@ -26,6 +26,7 @@ import (
 	"p2p-backup/internal/db"
 	"p2p-backup/internal/p2p"
 	"p2p-backup/internal/rpc"
+	"p2p-backup/internal/wizard"
 )
 
 const Version = "0.0.9"
@@ -77,6 +78,109 @@ func (d verbosityDouble) Set(s string) error {
 
 func (d verbosityDouble) IsBoolFlag() bool {
 	return true
+}
+
+// stringSliceFlag allows repeatable CLI flags like --exclude ~/models --exclude .cache.
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	if strings.TrimSpace(val) != "" {
+		*s = append(*s, val)
+	}
+	return nil
+}
+
+// expandHomePath expands a leading "~" or "~/" to the current user's home directory.
+func expandHomePath(p string) string {
+	if p == "" || p[0] != '~' {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if p[1] == '/' || p[1] == os.PathSeparator {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+// isFloatingGlob reports whether a pattern should match across any directory
+// rather than being anchored to a specific backup root:
+//   - recursive globs starting with "**" (e.g. "**/.cache", "**/Code Cache")
+//   - basename globs without path separators (e.g. "*.tmp", "*.swp")
+func isFloatingGlob(pattern string) bool {
+	norm := filepath.ToSlash(pattern)
+	if norm == "**" || strings.HasPrefix(norm, "**/") {
+		return true
+	}
+	return client.HasGlobMeta(norm) && !strings.Contains(norm, "/")
+}
+
+// resolveExcludesForRoot normalizes exclude paths/patterns for absRoot:
+//   - Expands leading "~" / "~/"
+//   - Keeps floating globs (e.g. "**/.cache", "*.tmp") as-is
+//   - Keeps absolute paths/globs cleaned as-is
+//   - Resolves relative paths/globs (e.g. "models", ".cache/pip", "projects/*/tmp") relative to absRoot
+func resolveExcludesForRoot(absRoot string, rawExcludes []string) []string {
+	if len(rawExcludes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawExcludes))
+	out := make([]string, 0, len(rawExcludes))
+	for _, raw := range rawExcludes {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		ex := expandHomePath(raw)
+		var resolved string
+		switch {
+		case isFloatingGlob(ex):
+			resolved = filepath.ToSlash(ex)
+		case filepath.IsAbs(ex):
+			resolved = filepath.Clean(ex)
+		default:
+			resolved = filepath.Clean(filepath.Join(absRoot, ex))
+		}
+		if _, dup := seen[resolved]; !dup {
+			seen[resolved] = struct{}{}
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+// resolveGlobalExcludes normalizes top-level client.yaml excludes (paths or globs).
+func resolveGlobalExcludes(rawExcludes []string) []string {
+	if len(rawExcludes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawExcludes))
+	out := make([]string, 0, len(rawExcludes))
+	for _, raw := range rawExcludes {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		ex := expandHomePath(raw)
+		var resolved string
+		if filepath.IsAbs(ex) {
+			resolved = filepath.Clean(ex)
+		} else {
+			resolved = filepath.ToSlash(ex)
+		}
+		if _, dup := seen[resolved]; !dup {
+			seen[resolved] = struct{}{}
+			out = append(out, resolved)
+		}
+	}
+	return out
 }
 
 func main() {
@@ -171,6 +275,7 @@ func main() {
 	isVerifyCmd := (command == "verify")
 	isRestoreCmd := (command == "restore")
 	isHistoryCmd := (command == "history")
+	isChurnCmd := (command == "churn")
 	isBackupCmd := (command == "backup")
 	isPruneCmd := (command == "prune")
 	isResetCmd := (command == "reset")
@@ -248,8 +353,8 @@ func main() {
 		return
 	}
 
-	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
-		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
+	if !isInitCmd && !isProvisionCmd && !isBenchCmd && !isStatusCmd && !isLsCmd && !isVerifyCmd && !isRestoreCmd && !isHistoryCmd && !isChurnCmd && !isBackupCmd && !isPruneCmd && !isResetCmd && !isAddPeerCmd && !isUpdatePeerCmd && !isListPeersCmd && !isUpdateClientCmd && !isUndeleteCmd && !isPurgeClientCmd && !isListClientsCmd && !isKeygenCmd && !isGenSharedKeyCmd && !isIdentityCmd && !isAddClientCmd && !isRecoverCmd {
+		log.Fatalf("Unknown command: %s. Expected init, provision, bench, keygen, gen-shared-key, identity, recover, status, backup, ls, verify, restore, history, churn, prune, reset, addpeer, updatepeer, listpeers, addclient, updateclient, undelete, purgeclient, or listclients.", command)
 	}
 
 	var backupSources []config.BackupSource
@@ -261,6 +366,8 @@ func main() {
 		listFlag := backupFS.Bool("list", false, "List all previous backup snapshots recorded in local backup.db (offline)")
 		dryRunFlag := backupFS.Bool("dry-run", false, "Simulate backup and offer hashes to server (read-only) without uploading data or modifying backup.db")
 		sealFlag := backupFS.Bool("seal", false, "Immediately seal the server's active open shard after backup so data replicates off-site right away")
+		var cliExcludes stringSliceFlag
+		backupFS.Var(&cliExcludes, "exclude", "Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
 		backupFS.Var(&v, "v", "Print once-a-minute progress totals (use -vv or -v -v for per-file logging)")
 		backupFS.Var(verbosityDouble{&v}, "vv", "Extra verbose per-file and per-batch logging (same as -v -v)")
 		backupArgs, _ := parseSubcommandFlags(backupFS, args[1:])
@@ -269,15 +376,32 @@ func main() {
 		isBackupDryRun = *dryRunFlag
 		isBackupSeal = *sealFlag
 
+		// Pre-resolve configured backup_directories so explicit CLI dirs also inherit
+		// matching client.yaml excludes unless overridden.
+		var resolvedCfgSources []config.BackupSource
+		for _, src := range cfg.BackupDirectories {
+			absPath, err := filepath.Abs(expandHomePath(src.Path))
+			if err != nil {
+				log.Printf("Warning: Failed to resolve absolute path for configured dir %s: %v", src.Path, err)
+				continue
+			}
+			absPath = filepath.Clean(absPath)
+			resolvedCfgSources = append(resolvedCfgSources, config.BackupSource{
+				Path:     absPath,
+				Excludes: resolveExcludesForRoot(absPath, src.Excludes),
+			})
+		}
+
 		if *listFlag {
 			isBackupListCmd = true
 		} else if len(backupArgs) >= 1 {
 			// Explicit directories provided on CLI
 			for _, dir := range backupArgs {
-				absPath, err := filepath.Abs(dir)
+				absPath, err := filepath.Abs(expandHomePath(dir))
 				if err != nil {
 					log.Fatalf("Failed to resolve absolute path for %s: %v", dir, err)
 				}
+				absPath = filepath.Clean(absPath)
 
 				info, err := os.Stat(absPath)
 				if err != nil {
@@ -286,35 +410,32 @@ func main() {
 				if !info.IsDir() {
 					log.Fatalf("Path %s is not a directory", absPath)
 				}
-				backupSources = append(backupSources, config.BackupSource{Path: absPath})
-			}
-		} else {
-			// Use configured directories
-			if len(cfg.BackupDirectories) == 0 {
-				log.Fatalf("Usage: client backup [--list] <dir1> [dir2] ... (or configure backup_directories in %s)", *configPath)
-			}
-			// Normalize paths from config
-			for _, src := range cfg.BackupDirectories {
-				absPath, err := filepath.Abs(src.Path)
-				if err != nil {
-					log.Printf("Warning: Failed to resolve absolute path for configured dir %s: %v", src.Path, err)
-					continue
-				}
 
-				// Normalize excludes
-				var absExcludes []string
-				for _, ex := range src.Excludes {
-					exPath, err := filepath.Abs(ex)
-					if err == nil {
-						absExcludes = append(absExcludes, exPath)
-					} else {
-						absExcludes = append(absExcludes, ex) // Fallback to raw pattern
+				// Combine any matching client.yaml excludes + CLI --exclude flags.
+				var combinedExcludes []string
+				sep := string(os.PathSeparator)
+				for _, cs := range resolvedCfgSources {
+					if absPath == cs.Path || strings.HasPrefix(absPath, cs.Path+sep) || cs.Path == sep {
+						combinedExcludes = append(combinedExcludes, cs.Excludes...)
 					}
 				}
+				combinedExcludes = append(combinedExcludes, cliExcludes...)
 
 				backupSources = append(backupSources, config.BackupSource{
 					Path:     absPath,
-					Excludes: absExcludes,
+					Excludes: resolveExcludesForRoot(absPath, combinedExcludes),
+				})
+			}
+		} else {
+			// Use configured directories (+ any extra CLI --exclude flags)
+			if len(resolvedCfgSources) == 0 {
+				log.Fatalf("Usage: client backup [--list] [--exclude path] <dir1> [dir2] ... (or configure backup_directories in %s)", *configPath)
+			}
+			for _, cs := range resolvedCfgSources {
+				combined := append(append([]string{}, cs.Excludes...), cliExcludes...)
+				backupSources = append(backupSources, config.BackupSource{
+					Path:     cs.Path,
+					Excludes: resolveExcludesForRoot(cs.Path, combined),
 				})
 			}
 		}
@@ -385,6 +506,7 @@ func main() {
 		return
 	}
 
+
 	if isResetCmd {
 		log.Println("Resetting local deduplication cache and sync states...")
 
@@ -409,6 +531,7 @@ func main() {
 		}
 		return
 	}
+
 
 	// Offline manifest inspection commands (no server connection required).
 	if isLsCmd {
@@ -455,6 +578,7 @@ func main() {
 		}
 		return
 	}
+
 
 	if isVerifyCmd {
 		verifyFS := flag.NewFlagSet("verify", flag.ExitOnError)
@@ -552,6 +676,7 @@ func main() {
 		return
 	}
 
+
 	if isHistoryCmd {
 		if len(args) < 2 {
 			log.Fatalf("Usage: client history <file>")
@@ -576,6 +701,63 @@ func main() {
 		}
 		return
 	}
+
+	if isChurnCmd {
+		churnFS := flag.NewFlagSet("churn", flag.ExitOnError)
+		daysFlag := churnFS.Int("days", 30, "Inspect backups from the last N days (0 = all recorded history)")
+		topFlag := churnFS.Int("top", 15, "Number of top directories to display")
+		churnArgs, _ := parseSubcommandFlags(churnFS, args[1:])
+
+		pathPrefix := ""
+		if len(churnArgs) > 0 {
+			pathPrefix = expandHomePath(churnArgs[0])
+		}
+
+		byVersions, byBytes, err := client.QueryHistoricalChurn(database, context.Background(), pathPrefix, *daysFlag, *topFlag)
+		if err != nil {
+			if database != nil {
+				database.Close()
+			}
+			log.Fatalf("Failed to analyze backup churn: %v", err)
+		}
+
+		windowLabel := "all recorded backups"
+		if *daysFlag > 0 {
+			windowLabel = fmt.Sprintf("last %d day(s)", *daysFlag)
+		}
+		if pathPrefix != "" {
+			fmt.Printf("=== Backup Churn Report (%s, filter: %s) ===\n", windowLabel, pathPrefix)
+		} else {
+			fmt.Printf("=== Backup Churn Report (%s) ===\n", windowLabel)
+		}
+
+		if len(byVersions) == 0 {
+			fmt.Println("No backed-up file versions matched the selected window/filter.")
+		} else {
+			fmt.Println("\nTop Directories by File Versions Recorded (cache/churn hotspots):")
+			fmt.Printf("  %-10s | %-10s | %-11s | %s\n", "Versions", "Files", "Total Size", "Directory")
+			fmt.Println("  " + strings.Repeat("-", 92))
+			for _, st := range byVersions {
+				fmt.Printf("  %-10d | %-10d | %-11s | %s\n", st.Versions, st.UniqueFiles, formatHumanBytes(uint64(max(0, st.TotalBytes))), st.Dir)
+			}
+
+			fmt.Println("\nTop Directories by Versioned Bytes:")
+			fmt.Printf("  %-11s | %-10s | %-10s | %s\n", "Total Size", "Versions", "Files", "Directory")
+			fmt.Println("  " + strings.Repeat("-", 92))
+			for _, st := range byBytes {
+				fmt.Printf("  %-11s | %-10d | %-10d | %s\n", formatHumanBytes(uint64(max(0, st.TotalBytes))), st.Versions, st.UniqueFiles, st.Dir)
+			}
+
+			fmt.Println("\nTip: Exclude noisy cache directories via 'excludes:' in client.yaml (supports '**' globs),")
+			fmt.Println("     with '--exclude <pattern>' on backup, or by placing an empty '.nobackup' file inside a directory.")
+		}
+
+		if database != nil {
+			database.Close()
+		}
+		return
+	}
+
 	// Do NOT defer database.Close() here, close it after pipeline finishes
 
 	// 1. Identity Derivation (supports standalone mnemonic, managed host_key, or group mnemonic + host_name)
@@ -980,6 +1162,9 @@ func main() {
 	}
 
 	if isBackupCmd {
+		globalExcludes := resolveGlobalExcludes(cfg.Excludes)
+		excludeCaches := cfg.EffectiveExcludeCaches()
+
 		if isBackupDryRun {
 			enableCompression := true
 			if cfg.Crypto.EnableCompression != nil {
@@ -990,6 +1175,8 @@ func main() {
 				RPCClient:         rpcClient,
 				DataKey:           dataKey,
 				Sources:           backupSources,
+				GlobalExcludes:    globalExcludes,
+				ExcludeCaches:     &excludeCaches,
 				ExcludeSQLiteDB:   actualDBPath,
 				ScanThreads:       cfg.Pipeline.ScanThreads,
 				CryptoThreads:     cfg.Pipeline.CryptoThreads,
@@ -1062,6 +1249,8 @@ func main() {
 		}
 
 		crawler := client.NewCrawler(database, dbJobChan, backupPaths, jobChan, scanThreads, extraVerbose)
+		crawler.ExcludeCaches = excludeCaches
+		crawler.AddGlobalExcludes(globalExcludes)
 		crawler.ExcludeSQLiteDB(actualDBPath)
 		for _, s := range backupSources {
 			if len(s.Excludes) > 0 {
@@ -1161,6 +1350,11 @@ func main() {
 		stats.PrintSummary()
 
 		if verbose {
+			if skipped := crawler.Metrics().SkippedCacheDirs; skipped > 0 {
+				fmt.Printf("Skipped %d cache-tagged directory(ies) (CACHEDIR.TAG / .nobackup).\n", skipped)
+			}
+			byFiles, byBytes := crawler.TopChurnDirs(10)
+			client.PrintTopChurnDirs(os.Stdout, byFiles, byBytes)
 			log.Println("Backup process completed successfully.")
 		} else {
 			fmt.Println("Backup completed.")
@@ -1341,7 +1535,7 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 	prefixFlag := initFS.String("protocol-prefix", "", "Optional private DHT protocol prefix (used with -bootstrap)")
 	cfgOutFlag := initFS.String("config", defaultConfigPath, "Output path for client.yaml")
 	dbOutFlag := initFS.String("db", defaultDBPath, "Output path for recovered backup.db")
-	autoYes := initFS.Bool("yes", false, "Automatically accept and pin the server's cryptographic keys without prompting")
+	autoYes := initFS.Bool("yes", false, "Non-interactive quick setup: skip guided wizard prompts and automatically accept/pin server keys")
 	initArgs, _ := parseSubcommandFlags(initFS, subArgs)
 
 	// Allow positional server argument: `client init <server>`
@@ -1349,98 +1543,110 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		*srvFlag = initArgs[0]
 	}
 
-	reader := bufio.NewReader(os.Stdin)
-	prompt := func(label string) string {
-		fmt.Print(label)
-		line, _ := reader.ReadString('\n')
-		return strings.TrimSpace(line)
-	}
+	hostExplicit := topHost != ""
+	standaloneSet := false
+	initFS.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "host":
+			hostExplicit = true
+		case "standalone":
+			standaloneSet = true
+		}
+	})
 
 	mnemonic := strings.TrimSpace(*mnemFlag)
 	hostName := strings.TrimSpace(*hostFlag)
 	hostKey := strings.TrimSpace(*hostKeyFlag)
-
-	// Default to hierarchical per-host derivation (host_name + host_key + group dedup key)
-	// unless -standalone is explicitly requested or a pre-provisioned -host-key is passed.
-	if *standaloneFlag {
-		hostName = ""
-	} else if hostKey == "" && hostName == "" {
-		defaultHost, _ := os.Hostname()
-		defaultHost = strings.TrimSpace(defaultHost)
-		if defaultHost == "" {
-			defaultHost = "host-1"
-		}
-		if *autoYes {
-			hostName = defaultHost
-		} else {
-			if ans := prompt(fmt.Sprintf("Enter host name [%s]: ", defaultHost)); ans != "" {
-				hostName = ans
-			} else {
-				hostName = defaultHost
-			}
-		}
-	}
-
-	if hostKey == "" && mnemonic == "" && !*autoYes {
-		if hostName != "" {
-			mnemonic = prompt(fmt.Sprintf("Enter your 24-word Group recovery phrase for host %q (or press Enter to generate a new one): ", hostName))
-		} else {
-			mnemonic = prompt("Enter your 24-word recovery phrase (or press Enter to generate a new one): ")
-		}
-	}
-
 	serverTarget := strings.TrimSpace(*srvFlag)
-	if serverTarget == "" {
-		serverTarget = prompt("Enter server address (host:port, libp2p multiaddr, or PeerID): ")
-	}
-	if serverTarget == "" {
-		log.Fatal("Server address or PeerID is required.")
+
+	initOpts := client.InitOptions{
+		HostKey:           hostKey,
+		SharedKey:         strings.TrimSpace(*sharedKeyFlag),
+		ExpectedPQKey:     *pqKeyFlag,
+		ConfigPath:        *cfgOutFlag,
+		DBPath:            *dbOutFlag,
+		Verbose:           verbose,
 	}
 
-	var bootstrapPeers []string
+	var p *wizard.Prompter
+	wizardGeneratedMnemonic := false
+
+	if *autoYes {
+		if *standaloneFlag {
+			hostName = ""
+		} else if hostKey == "" && hostName == "" {
+			defaultHost, _ := os.Hostname()
+			defaultHost = strings.TrimSpace(defaultHost)
+			if defaultHost == "" {
+				defaultHost = "host-1"
+			}
+			hostName = defaultHost
+		}
+		if serverTarget == "" {
+			log.Fatal("Server address or PeerID is required (pass -server <addr>).")
+		}
+		initOpts.Mnemonic = mnemonic
+		initOpts.HostName = hostName
+		initOpts.ServerTarget = serverTarget
+	} else {
+		p = wizard.NewPrompter(os.Stdin, os.Stdout)
+		wOut, err := runGuidedClientWizard(p, clientWizardInput{
+			Mnemonic:      mnemonic,
+			HostName:      hostName,
+			HostExplicit:  hostExplicit,
+			Standalone:    *standaloneFlag,
+			StandaloneSet: standaloneSet,
+			HostKey:       hostKey,
+			ServerTarget:  serverTarget,
+		})
+		if err != nil {
+			log.Fatalf("Client setup failed: %v", err)
+		}
+		if wOut.ServerTarget == "" {
+			log.Fatal("Server address or PeerID is required.")
+		}
+		wizardGeneratedMnemonic = wOut.GeneratedMnemonic
+		initOpts.Mnemonic = wOut.Mnemonic
+		initOpts.HostName = wOut.HostName
+		initOpts.ServerTarget = wOut.ServerTarget
+		initOpts.BackupDirectories = wOut.BackupDirectories
+		initOpts.ExcludeCaches = wOut.ExcludeCaches
+		initOpts.GlobalExcludes = wOut.GlobalExcludes
+		initOpts.GlobalExcludesSet = wOut.GlobalExcludesSet
+		initOpts.EnableCompression = wOut.EnableCompression
+		initOpts.AutoPrune = wOut.AutoPrune
+		initOpts.KeepAll = wOut.KeepAll
+	}
+
 	for _, b := range strings.Split(*bootFlag, ",") {
 		if trimmed := strings.TrimSpace(b); trimmed != "" {
-			bootstrapPeers = append(bootstrapPeers, trimmed)
+			initOpts.BootstrapPeers = append(initOpts.BootstrapPeers, trimmed)
 		}
 	}
+	initOpts.DHTProtocolPrefix = *prefixFlag
 
-	var confirmFn func(probe *client.ServerProbeResult) bool
 	if !*autoYes {
-		confirmFn = func(probe *client.ServerProbeResult) bool {
-			fmt.Println("\n=== Server Identity Discovered ===")
-			fmt.Printf("  Address:               %s\n", probe.DialAddress)
-			fmt.Printf("  Server Peer ID:        %s\n", probe.PeerID.String())
-			fmt.Printf("  Server P-384 Key:      %s\n", probe.PubKeyHex)
-			fmt.Printf("  Server ML-DSA-87 Key:  %s\n", probe.PQKeyFingerprint)
-			fmt.Println("==================================")
-			fmt.Println("Tip: verify these keys by running 'server identity' on the server.")
-			ans := strings.ToLower(prompt(fmt.Sprintf("Trust and pin this server in %s? [y/N]: ", *cfgOutFlag)))
-			return ans == "y" || ans == "yes"
+		initOpts.ConfirmTrust = func(probe *client.ServerProbeResult) bool {
+			p.Println("\n=== Server Identity Discovered ===")
+			p.Printf("  Address:               %s\n", probe.DialAddress)
+			p.Printf("  Server Peer ID:        %s\n", probe.PeerID.String())
+			p.Printf("  Server P-384 Key:      %s\n", probe.PubKeyHex)
+			p.Printf("  Server ML-DSA-87 Key:  %s\n", probe.PQKeyFingerprint)
+			p.Println("==================================")
+			p.Println("Tip: verify these keys by running 'server identity' on the server.")
+			return p.AskYesNo(fmt.Sprintf("Trust and pin this server in %s?", *cfgOutFlag), false)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	res, err := client.InitClient(ctx, client.InitOptions{
-		Mnemonic:          mnemonic,
-		HostName:          hostName,
-		HostKey:           hostKey,
-		SharedKey:         strings.TrimSpace(*sharedKeyFlag),
-		ServerTarget:      serverTarget,
-		ExpectedPQKey:     *pqKeyFlag,
-		BootstrapPeers:    bootstrapPeers,
-		DHTProtocolPrefix: *prefixFlag,
-		ConfigPath:        *cfgOutFlag,
-		DBPath:            *dbOutFlag,
-		Verbose:           verbose,
-		ConfirmTrust:      confirmFn,
-	})
+	res, err := client.InitClient(ctx, initOpts)
 	if err != nil {
 		log.Fatalf("Client init failed: %v", err)
 	}
 
-	if res.GeneratedMnemonic {
+	if res.GeneratedMnemonic && !wizardGeneratedMnemonic {
 		if res.HostName != "" {
 			fmt.Println("\n=== NEW 24-WORD GROUP RECOVERY PHRASE GENERATED ===")
 			fmt.Printf("Group Mnemonic: %s\n", res.Mnemonic)
@@ -1472,11 +1678,14 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		fmt.Printf("  2. Browse files:       client -db %s ls [-b <id>] [path_prefix]\n", res.DBPath)
 		fmt.Printf("  3. File versions:      client -db %s history <file_path>\n", res.DBPath)
 		fmt.Printf("  4. Restore files:      client -config %s -db %s restore [-b <id>] <file_or_dir> [dest]\n", res.ConfigPath, res.DBPath)
-		fmt.Printf("  5. Continue backups:   client -config %s backup <dir>\n", res.ConfigPath)
+		fmt.Printf("  5. Continue backups:   client -config %s backup\n", res.ConfigPath)
 
 	case client.InitStatusAuthorized:
 		fmt.Println("\nSUCCESS: Server recognized your key! You are authorized to run backups.")
-		fmt.Printf("Next step: client -config %s backup <dir1> [dir2] ...\n", res.ConfigPath)
+		fmt.Println("Next steps:")
+		fmt.Printf("  1. Preview backup & churn: client -config %s backup --dry-run\n", res.ConfigPath)
+		fmt.Printf("  2. Run first backup:       client -config %s backup --seal\n", res.ConfigPath)
+		fmt.Printf("  3. Inspect churn later:    client -db %s churn\n", res.DBPath)
 
 	case client.InitStatusPendingApproval:
 		fmt.Println("\nREGISTERED AS PENDING APPROVAL:")
@@ -1484,6 +1693,7 @@ func runInit(subArgs []string, defaultConfigPath, defaultDBPath, topMnemonic, to
 		fmt.Println("  Ask the server admin to approve this client and set a storage quota:")
 		fmt.Println("    client listclients")
 		fmt.Println("    client updateclient <id> trusted [--max=GB]")
+		fmt.Println("  (Or if this is your own server, set admin_public_key & admin_pq_public_key in server.yaml and restart.)")
 	}
 }
 
@@ -1888,12 +2098,13 @@ func formatPartialShardStatus(status rpc.StatusInfo) string {
 func printTopUsage() {
 	fmt.Println("Usage: client [global options] <command> [args...]")
 	fmt.Println("\nClient Commands (any authorized host):")
-	fmt.Println("  init [options]                  Interactive setup or bare-metal recovery (defaults to per-host derived key)")
+	fmt.Println("  init [options]                  Guided first-time setup or bare-metal recovery (pass -yes for non-interactive)")
 	fmt.Println("  backup [--list] [--dry-run] [--seal] [dir...]  Back up specified/configured directories (--seal triggers immediate off-site replication)")
 	fmt.Println("  ls [-b backup_id] [-a] [path]   List backed-up files in local backup.db (offline)")
 	fmt.Println("  verify [-b id] [-v] [-q] [backed_up_dir] <dir>  Compare a backup snapshot against a directory via BLAKE3 (offline)")
 	fmt.Println("  restore [-b backup_id] <file|dir> [dest]  Restore files from server (default: newest backup, to 'restored_files')")
 	fmt.Println("  history <file>                  List all backed-up versions of a file (offline)")
+	fmt.Println("  churn [--days 30] [--top 15] [path]  Find highest-churn directories in backup.db (offline)")
 	fmt.Println("  recover [destination]           Recover this host's backup.db and client.yaml from server")
 	fmt.Println("  prune [flags]                   Apply GFS version retention and mark unreferenced server blobs deleted")
 	fmt.Println("  reset                           Clear local dedup cache and mtimes to force a full re-scan")
@@ -1938,19 +2149,21 @@ func hasHelpFlag(subArgs []string) bool {
 func printSubcommandHelp(cmd string) bool {
 	switch cmd {
 	case "backup":
-		fmt.Println("Usage: client [global options] backup [-v|-vv] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
+		fmt.Println("Usage: client [global options] backup [-v|-vv] [--exclude path] [--list] [--dry-run] [--seal] [dir1 dir2 ...]")
 		fmt.Println("\nBack up specified directories (or backup_directories from client.yaml) to the server.")
 		fmt.Println("At the end of every backup, uploads an encrypted recovery copy of backup.db and client.yaml.")
 		fmt.Println("\nOptions:")
-		fmt.Println("  -v         Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
-		fmt.Println("  -vv        Extra verbose per-file and per-batch logging (same as -v -v)")
-		fmt.Println("  --list     List all previous backup snapshots recorded in local backup.db (offline)")
-		fmt.Println("  --dry-run  Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
-		fmt.Println("             deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
-		fmt.Println("  --seal     Immediately seal the server's active open shard after backup so partial shards are")
-		fmt.Println("             erasure-coded and sent off-site right away instead of waiting for auto-seal")
+		fmt.Println("  -v                Print once-a-minute progress totals (adds dir/file percentages on incremental runs)")
+		fmt.Println("  -vv               Extra verbose per-file and per-batch logging (same as -v -v)")
+		fmt.Println("  --exclude string  Exclude a path or glob pattern (repeatable; supports ~, root-relative paths, and globs like '**/.cache' or '*.tmp')")
+		fmt.Println("  --list            List all previous backup snapshots recorded in local backup.db (offline)")
+		fmt.Println("  --dry-run         Scan, encrypt, and probe server (read-only) to report unchanged, new, changed, deleted,")
+		fmt.Println("                    deduplicated, and to-be-uploaded files/bytes without uploading or modifying backup.db")
+		fmt.Println("  --seal            Immediately seal the server's active open shard after backup so partial shards are")
+		fmt.Println("                    erasure-coded and sent off-site right away instead of waiting for auto-seal")
 		fmt.Println("\nExamples:")
 		fmt.Println("  client backup /path/to/folder")
+		fmt.Println("  client backup ~ --exclude ~/models --exclude .cache")
 		fmt.Println("  client backup --seal /path/to/folder")
 		fmt.Println("  client backup --dry-run /path/to/folder")
 		fmt.Println("  client backup                  # back up backup_directories from client.yaml")
@@ -1981,6 +2194,18 @@ func printSubcommandHelp(cmd string) bool {
 	case "history":
 		fmt.Println("Usage: client [global options] history <file> [file2 ...]")
 		fmt.Println("\nList all backed-up versions of a file recorded in local backup.db (offline).")
+		return true
+	case "churn":
+		fmt.Println("Usage: client [global options] churn [--days 30] [--top 15] [path_prefix]")
+		fmt.Println("\nAnalyze local backup.db (offline) to identify directories generating the most file versions")
+		fmt.Println("and versioned bytes — useful for spotting browser/app cache directories to exclude.")
+		fmt.Println("\nOptions:")
+		fmt.Println("  --days int   Inspect backups started within the last N days (default 30; 0 = all history)")
+		fmt.Println("  --top int    Number of top directories to display in each table (default 15)")
+		fmt.Println("\nExamples:")
+		fmt.Println("  client churn")
+		fmt.Println("  client churn --days 7 --top 20")
+		fmt.Println("  client churn ~/snap")
 		return true
 	case "recover":
 		fmt.Println("Usage: client [global options] recover [--list] [--version N] [--hash prefix] [destination_dir]")

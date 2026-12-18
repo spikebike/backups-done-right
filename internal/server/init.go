@@ -31,12 +31,19 @@ type NewServerInitOptions struct {
 	Mnemonic          string // Optional: if empty, a new 24-word BIP-39 mnemonic is generated
 	ConfigPath        string // Destination path for server.yaml (default: "server.yaml")
 	ListenAddress     string // Default: "0.0.0.0:8080"
+	AdminPublicKey    string // Optional client ECDSA P-384 public key hex to pre-authorize as admin
+	AdminPQPublicKey  string // Optional client ML-DSA-87 fingerprint hex to pre-pin for admin
+	BlobStoreDir      string // Default: "server_blobs"
+	MaxStorageGB      int    // Optional max total storage in GB (0 = uncapped)
+	KeepLocalCopy     bool   // If true, retain full shards locally in addition to off-site P2P pieces
 	EnableUPnP        bool
 	DiscoveryEnabled  bool
 	BootstrapPeers    []string
 	DHTProtocolPrefix string
 	AdoptionEnabled   bool
-	Overwrite         bool // If false, refuses to overwrite an existing ConfigPath
+	StatusWebEnabled  bool   // If true, enable read-only HTTP status dashboard
+	StatusWebListen   string // Default: "127.0.0.1:8081"
+	Overwrite         bool   // If false, refuses to overwrite an existing ConfigPath
 }
 
 // NewServerInitResult describes a freshly initialized server configuration.
@@ -80,8 +87,9 @@ func InitNewServer(opts NewServerInitOptions) (*NewServerInitResult, error) {
 	if listenAddr == "" {
 		listenAddr = "0.0.0.0:8080"
 	}
+	opts.ListenAddress = listenAddr
 
-	content := renderStarterServerYAML(mnemonic, listenAddr, opts.EnableUPnP, opts.DiscoveryEnabled, opts.BootstrapPeers, opts.DHTProtocolPrefix, opts.AdoptionEnabled)
+	content := renderStarterServerYAML(mnemonic, opts)
 	if dir := filepath.Dir(configPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return nil, fmt.Errorf("create config directory %q: %w", dir, err)
@@ -99,48 +107,86 @@ func InitNewServer(opts NewServerInitOptions) (*NewServerInitResult, error) {
 	}, nil
 }
 
-func renderStarterServerYAML(mnemonic, listenAddr string, enableUPnP, discoveryEnabled bool, bootstrapPeers []string, protocolPrefix string, adoptionEnabled bool) string {
+func renderStarterServerYAML(mnemonic string, opts NewServerInitOptions) string {
+	blobDir := strings.TrimSpace(opts.BlobStoreDir)
+	if blobDir == "" {
+		blobDir = "server_blobs"
+	}
+	statusListen := strings.TrimSpace(opts.StatusWebListen)
+	if statusListen == "" {
+		statusListen = "127.0.0.1:8081"
+	}
+
 	var b strings.Builder
 	b.WriteString("# TBR Zero-Knowledge P2P Backup Server Configuration\n")
-	b.WriteString("# Keep this file mode 0600: it contains your 24-word server recovery phrase.\n\n")
+	b.WriteString("# Keep this file mode 0600: it contains your 24-word server recovery phrase.\n")
+	b.WriteString("# IMPORTANT: Back up your 24-word mnemonic offline (paper/password manager).\n\n")
 	fmt.Fprintf(&b, "mnemonic: %q\n\n", mnemonic)
-	b.WriteString("# Add your admin client's keys after running 'client init':\n")
-	b.WriteString("# admin_public_key: \"<Client P-384 Public Key>\"\n")
-	b.WriteString("# admin_pq_public_key: \"<Client ML-DSA-87 PQ Key>\"\n\n")
+
+	if strings.TrimSpace(opts.AdminPublicKey) != "" {
+		b.WriteString("# Authorized admin client identity (can run status, listpeers, addpeer, updateclient):\n")
+		fmt.Fprintf(&b, "admin_public_key: %q\n", strings.TrimSpace(opts.AdminPublicKey))
+		if strings.TrimSpace(opts.AdminPQPublicKey) != "" {
+			fmt.Fprintf(&b, "admin_pq_public_key: %q\n", strings.TrimSpace(opts.AdminPQPublicKey))
+		}
+		b.WriteString("\n")
+	} else {
+		b.WriteString("# Add your admin client's keys after running 'client init':\n")
+		b.WriteString("# admin_public_key: \"<Client P-384 Public Key>\"\n")
+		b.WriteString("# admin_pq_public_key: \"<Client ML-DSA-87 PQ Key>\"\n\n")
+	}
+
 	b.WriteString("network:\n")
-	fmt.Fprintf(&b, "  listen_address: %q\n", listenAddr)
-	fmt.Fprintf(&b, "  enable_upnp: %t\n", enableUPnP)
+	fmt.Fprintf(&b, "  listen_address: %q\n", opts.ListenAddress)
+	fmt.Fprintf(&b, "  enable_upnp: %t\n", opts.EnableUPnP)
 	b.WriteString("  # Off-site peer diversity for automatic DHT adoption (manual peers bypass all limits).\n")
 	b.WriteString("  # Set to 0 to disable and allow peers on the local network.\n")
 	fmt.Fprintf(&b, "  peer_min_rtt_ms: %.0f\n", config.DefaultPeerMinRTTMs)
 	fmt.Fprintf(&b, "  peer_prefer_lowest_rtt: %t\n", config.DefaultPeerPreferLowestRTT)
 	fmt.Fprintf(&b, "  peer_subnet_ipv4_bits: %d\n", config.DefaultPeerSubnetIPv4Bits)
 	fmt.Fprintf(&b, "  peer_subnet_ipv6_bits: %d\n\n", config.DefaultPeerSubnetIPv6Bits)
+
 	b.WriteString("storage:\n")
 	b.WriteString("  sqlite_path: \"server_state.db\"\n")
-	b.WriteString("  blob_store_dir: \"server_blobs\"\n")
+	fmt.Fprintf(&b, "  blob_store_dir: %q\n", blobDir)
 	b.WriteString("  spool_dir: \"server_spool\"\n")
 	b.WriteString("  queue_dir: \"server_queue\"\n")
+	if opts.MaxStorageGB > 0 {
+		fmt.Fprintf(&b, "  max_storage_gb: %d\n", opts.MaxStorageGB)
+	} else {
+		b.WriteString("  # max_storage_gb: 500  # Uncomment to cap total local disk space (0 = uncapped)\n")
+	}
+	fmt.Fprintf(&b, "  keep_local_copy: %t  # true = keep full local shards too; false = rely on off-site peers\n", opts.KeepLocalCopy)
 	b.WriteString("  self_backup_interval_minutes: 60\n")
 	fmt.Fprintf(&b, "  seal_idle_minutes: %d\n", config.DefaultSealIdleMinutes)
 	fmt.Fprintf(&b, "  max_open_shard_minutes: %d\n\n", config.DefaultMaxOpenShardMinutes)
+
 	b.WriteString("discovery:\n")
-	fmt.Fprintf(&b, "  enabled: %t\n", discoveryEnabled)
-	if strings.TrimSpace(protocolPrefix) != "" {
-		fmt.Fprintf(&b, "  protocol_prefix: %q\n", strings.TrimSpace(protocolPrefix))
+	b.WriteString("  # Enable DHT peer discovery so your server can find off-site storage peers.\n")
+	fmt.Fprintf(&b, "  enabled: %t\n", opts.DiscoveryEnabled)
+	if strings.TrimSpace(opts.DHTProtocolPrefix) != "" {
+		fmt.Fprintf(&b, "  protocol_prefix: %q\n", strings.TrimSpace(opts.DHTProtocolPrefix))
 	}
-	if len(bootstrapPeers) > 0 {
+	if len(opts.BootstrapPeers) > 0 {
 		b.WriteString("  bootstrap_peers:\n")
-		for _, bp := range bootstrapPeers {
+		for _, bp := range opts.BootstrapPeers {
 			if trimmed := strings.TrimSpace(bp); trimmed != "" {
 				fmt.Fprintf(&b, "    - %q\n", trimmed)
 			}
 		}
 	}
+
 	b.WriteString("\nadoption:\n")
-	fmt.Fprintf(&b, "  enabled: %t\n", adoptionEnabled)
+	b.WriteString("  # true = automatically vet & adopt off-site DHT peers; false = manual 'client addpeer' only.\n")
+	fmt.Fprintf(&b, "  enabled: %t\n", opts.AdoptionEnabled)
 	b.WriteString("  test_period_minutes: 60\n")
 	b.WriteString("  challenge_pieces: 1\n")
+
+	b.WriteString("\nstatus_web:\n")
+	b.WriteString("  # Optional read-only HTTP dashboard showing shard replication, peers, and partial shard progress.\n")
+	fmt.Fprintf(&b, "  enabled: %t\n", opts.StatusWebEnabled)
+	fmt.Fprintf(&b, "  listen_address: %q\n", statusListen)
+	b.WriteString("  refresh_seconds: 10\n")
 	return b.String()
 }
 
@@ -485,7 +531,14 @@ func RecoverServer(ctx context.Context, opts RecoverServerOptions) (*RecoverServ
 		if listenAddr == "" {
 			listenAddr = "0.0.0.0:8080"
 		}
-		fallback := renderStarterServerYAML(mnemonic, listenAddr, opts.EnableUPnP, opts.EnableDHT, opts.BootstrapPeers, opts.DHTProtocolPrefix, true)
+		fallback := renderStarterServerYAML(mnemonic, NewServerInitOptions{
+			ListenAddress:     listenAddr,
+			EnableUPnP:        opts.EnableUPnP,
+			DiscoveryEnabled:  opts.EnableDHT,
+			BootstrapPeers:    opts.BootstrapPeers,
+			DHTProtocolPrefix: opts.DHTProtocolPrefix,
+			AdoptionEnabled:   true,
+		})
 		if err := os.WriteFile(configPath, []byte(fallback), 0600); err != nil {
 			return nil, fmt.Errorf("write fallback server.yaml to %q: %w", configPath, err)
 		}

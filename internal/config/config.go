@@ -56,7 +56,32 @@ type ClientConfig struct {
 		AutoPrune       bool `yaml:"auto_prune,omitempty"`        // If true, automatically run retention prune at the end of `client backup`
 	} `yaml:"retention,omitempty"`
 
+	ExcludeCaches     *bool          `yaml:"exclude_caches,omitempty"` // Default true: skip directories containing CACHEDIR.TAG or .nobackup
+	Excludes          []string       `yaml:"excludes,omitempty"`       // Global exclude patterns/paths (supports ~ and ** globs, e.g. "**/.cache")
 	BackupDirectories []BackupSource `yaml:"backup_directories"`
+}
+
+// DefaultDesktopCacheExcludes returns a conservative starter list of OS and
+// browser cache glob patterns written into newly generated client.yaml files.
+func DefaultDesktopCacheExcludes() []string {
+	return []string{
+		"**/.cache",
+		"**/Cache",
+		"**/CacheStorage",
+		"**/Code Cache",
+		"**/GPUCache",
+		"**/storage/default/*/cache",
+		"**/.local/share/Trash",
+	}
+}
+
+// EffectiveExcludeCaches reports whether CACHEDIR.TAG and .nobackup directories
+// should be skipped automatically during crawling (defaults to true when omitted).
+func (c *ClientConfig) EffectiveExcludeCaches() bool {
+	if c == nil || c.ExcludeCaches == nil {
+		return true
+	}
+	return *c.ExcludeCaches
 }
 
 // PeerConfig represents a remote peer in the server configuration.
