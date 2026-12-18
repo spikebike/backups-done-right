@@ -512,3 +512,219 @@ func TestBackupAndRestoreUncompressedAndMixedCompression(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoreVerifiesWholeFilePlainHashAndSize(t *testing.T) {
+	ctx := context.Background()
+	const blockSize = 64 * 1024
+	key := bytes.Repeat([]byte{0x5A}, 32)
+
+	lookupVersionID := func(t *testing.T, database *sql.DB, dirPath, fileName string) int64 {
+		t.Helper()
+		fileID, err := GetFileIDByPathAndName(database, ctx, dirPath, fileName)
+		if err != nil {
+			t.Fatalf("GetFileIDByPathAndName(%s/%s): %v", dirPath, fileName, err)
+		}
+		meta, err := GetFileVersionMeta(database, ctx, fileID, 0)
+		if err != nil {
+			t.Fatalf("GetFileVersionMeta(%s/%s): %v", dirPath, fileName, err)
+		}
+		return meta.VersionID
+	}
+
+	t.Run("rejects_swapped_chunks_with_identical_total_size", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		// Two distinct full-size chunks so swapping them preserves exact OriginalSize (128 KiB)
+		// while every individual chunk still passes Stage 4 (AEAD) and Stage 5 (hash_encrypted).
+		twoChunks := append(bytes.Repeat([]byte{'A'}, blockSize), bytes.Repeat([]byte{'B'}, blockSize)...)
+		if err := os.WriteFile(filepath.Join(srcDir, "two.bin"), twoChunks, 0644); err != nil {
+			t.Fatalf("write two.bin: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, true)
+
+		verID := lookupVersionID(t, database, srcDir, "two.bin")
+		// Swap sequence 0 and sequence 1 in file_blobs via temporary sequence -1.
+		for _, q := range []string{
+			"UPDATE file_blobs SET sequence = -1 WHERE version_id = ? AND sequence = 0",
+			"UPDATE file_blobs SET sequence = 0 WHERE version_id = ? AND sequence = 1",
+			"UPDATE file_blobs SET sequence = 1 WHERE version_id = ? AND sequence = -1",
+		} {
+			if _, err := database.Exec(q, verID); err != nil {
+				t.Fatalf("swap chunk sequence (%s): %v", q, err)
+			}
+		}
+
+		restoreDir := filepath.Join(tmpDir, "restored")
+		err = NewRestorer(database, rpcMock, key, restoreDir, false).Restore(ctx, srcDir, 0)
+		if err == nil {
+			t.Fatal("expected Restore to fail on swapped chunk sequence, got nil")
+		}
+		if !strings.Contains(err.Error(), "plaintext checksum") {
+			t.Fatalf("expected plaintext checksum verification error, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(restoreDir, "two.bin")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected corrupt restored file to be removed, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("rejects_truncated_file_blobs_missing_final_chunk", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		threeChunks := bytes.Repeat([]byte("chunk-data-"), 15000) // ~150 KiB = 3 chunks at 64 KiB
+		if err := os.WriteFile(filepath.Join(srcDir, "three.bin"), threeChunks, 0644); err != nil {
+			t.Fatalf("write three.bin: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, true)
+
+		verID := lookupVersionID(t, database, srcDir, "three.bin")
+		if _, err := database.Exec("DELETE FROM file_blobs WHERE version_id = ? AND sequence = 2", verID); err != nil {
+			t.Fatalf("delete final chunk row: %v", err)
+		}
+
+		restoreDir := filepath.Join(tmpDir, "restored")
+		err = NewRestorer(database, rpcMock, key, restoreDir, false).Restore(ctx, srcDir, 0)
+		if err == nil {
+			t.Fatal("expected Restore to fail on truncated file_blobs, got nil")
+		}
+		if !strings.Contains(err.Error(), "size mismatch") {
+			t.Fatalf("expected size mismatch error, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(restoreDir, "three.bin")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected truncated restored file to be removed, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("rejects_missing_all_file_blobs_for_non_empty_file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(srcDir, "nonempty.txt"), []byte("must have at least one chunk"), 0644); err != nil {
+			t.Fatalf("write nonempty.txt: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, true)
+
+		verID := lookupVersionID(t, database, srcDir, "nonempty.txt")
+		if _, err := database.Exec("DELETE FROM file_blobs WHERE version_id = ?", verID); err != nil {
+			t.Fatalf("delete all file_blobs: %v", err)
+		}
+
+		restoreDir := filepath.Join(tmpDir, "restored")
+		err = NewRestorer(database, rpcMock, key, restoreDir, false).Restore(ctx, srcDir, 0)
+		if err == nil {
+			t.Fatal("expected Restore to fail when all file_blobs are missing, got nil")
+		}
+		if !strings.Contains(err.Error(), "size mismatch") {
+			t.Fatalf("expected size mismatch error, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(restoreDir, "nonempty.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no 0-byte file on disk when chunks missing, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("verifies_empty_and_sparse_files_and_rejects_tampered_hash_plain", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		srcDir := filepath.Join(tmpDir, "src")
+		if err := os.MkdirAll(srcDir, 0755); err != nil {
+			t.Fatalf("mkdir src: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(srcDir, "empty.txt"), nil, 0644); err != nil {
+			t.Fatalf("write empty.txt: %v", err)
+		}
+		sparsePath := filepath.Join(srcDir, "sparse.raw")
+		sf, err := os.Create(sparsePath)
+		if err != nil {
+			t.Fatalf("create sparse.raw: %v", err)
+		}
+		if _, err := sf.WriteAt(bytes.Repeat([]byte{0x11}, 512), 0); err != nil {
+			t.Fatalf("write sparse header: %v", err)
+		}
+		if _, err := sf.WriteAt(bytes.Repeat([]byte{0x22}, 512), 4*blockSize); err != nil {
+			t.Fatalf("write sparse middle: %v", err)
+		}
+		if err := sf.Truncate(8 * blockSize); err != nil {
+			t.Fatalf("truncate sparse.raw: %v", err)
+		}
+		if err := sf.Close(); err != nil {
+			t.Fatalf("close sparse.raw: %v", err)
+		}
+
+		database, err := clientdb.InitClientDB(filepath.Join(tmpDir, "backup.db"))
+		if err != nil {
+			t.Fatalf("InitClientDB: %v", err)
+		}
+		defer database.Close()
+
+		rpcMock := newMemBlobRPC()
+		runTestBackupCycle(t, database, rpcMock, key, srcDir, blockSize, 1, true)
+
+		// 1. Intact restore of both empty.txt and multi-hole sparse.raw succeeds.
+		okDir := filepath.Join(tmpDir, "restored_ok")
+		if err := NewRestorer(database, rpcMock, key, okDir, false).Restore(ctx, srcDir, 0); err != nil {
+			t.Fatalf("intact Restore of empty + sparse failed: %v", err)
+		}
+
+		// 2. Tamper hash_plain on empty.txt -> rejected before creating file.
+		emptyVerID := lookupVersionID(t, database, srcDir, "empty.txt")
+		if _, err := database.Exec("UPDATE file_versions SET hash_plain = 'deadbeef' WHERE id = ?", emptyVerID); err != nil {
+			t.Fatalf("tamper empty.txt hash_plain: %v", err)
+		}
+		badEmptyDir := filepath.Join(tmpDir, "restored_bad_empty")
+		err = NewRestorer(database, rpcMock, key, badEmptyDir, false).RestoreFile(ctx, filepath.Join(srcDir, "empty.txt"), 0, srcDir)
+		if err == nil || !strings.Contains(err.Error(), "plaintext checksum") {
+			t.Fatalf("expected plaintext checksum error for tampered empty.txt, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(badEmptyDir, "empty.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected tampered empty.txt not to exist on disk, statErr=%v", statErr)
+		}
+
+		// 3. Tamper hash_plain on sparse.raw -> rejected and partial file deleted.
+		sparseVerID := lookupVersionID(t, database, srcDir, "sparse.raw")
+		if _, err := database.Exec("UPDATE file_versions SET hash_plain = 'cafebabe' WHERE id = ?", sparseVerID); err != nil {
+			t.Fatalf("tamper sparse.raw hash_plain: %v", err)
+		}
+		badSparseDir := filepath.Join(tmpDir, "restored_bad_sparse")
+		err = NewRestorer(database, rpcMock, key, badSparseDir, false).RestoreFile(ctx, filepath.Join(srcDir, "sparse.raw"), 0, srcDir)
+		if err == nil || !strings.Contains(err.Error(), "plaintext checksum") {
+			t.Fatalf("expected plaintext checksum error for tampered sparse.raw, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(badSparseDir, "sparse.raw")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected tampered sparse.raw to be removed from disk, statErr=%v", statErr)
+		}
+	})
+}

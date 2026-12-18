@@ -286,9 +286,10 @@ func GetFileIDByPathAndName(db *sql.DB, ctx context.Context, dirPath, fileName s
 
 // FileVersionMeta holds file metadata from database.
 type FileVersionMeta struct {
-	VersionID    int64
-	OriginalSize int64
-	Mtime        int64
+	VersionID     int64
+	OriginalSize  int64
+	PlainHash     string
+	Mtime         int64
 	UID           int
 	GID           int
 	Mode          uint32
@@ -301,20 +302,20 @@ func GetFileVersionMeta(db *sql.DB, ctx context.Context, fileID, targetBackupID 
 	var err error
 	if targetBackupID > 0 {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, mtime, uid, gid, mode, COALESCE(symlink_target, '')
+			SELECT id, size, COALESCE(hash_plain, ''), mtime, uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? AND backup_id <= ?
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
+		`, fileID, targetBackupID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	} else {
 		err = db.QueryRowContext(ctx, `
-			SELECT id, size, mtime, uid, gid, mode, COALESCE(symlink_target, '')
+			SELECT id, size, COALESCE(hash_plain, ''), mtime, uid, gid, mode, COALESCE(symlink_target, '')
 			FROM file_versions 
 			WHERE file_id = ? 
 			ORDER BY id DESC 
 			LIMIT 1
-		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
+		`, fileID).Scan(&meta.VersionID, &meta.OriginalSize, &meta.PlainHash, &meta.Mtime, &meta.UID, &meta.GID, &meta.Mode, &meta.SymlinkTarget)
 	}
 	return meta, err
 }

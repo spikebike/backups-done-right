@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
@@ -12,8 +13,21 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"lukechampine.com/blake3"
 	"p2p-backup/internal/crypto"
 )
+
+// writeZerosToHasher feeds n zero bytes into w using a stack buffer so sparse
+// file holes contribute accurately to the full-file BLAKE3 verification hash
+// without heap allocations.
+func writeZerosToHasher(w io.Writer, n int) {
+	var zeroBuf [32 * 1024]byte
+	for n > 0 {
+		step := min(n, len(zeroBuf))
+		_, _ = w.Write(zeroBuf[:step])
+		n -= step
+	}
+}
 
 // Restorer handles downloading and decrypting files from the backup server.
 type Restorer struct {
@@ -203,6 +217,15 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 
 	// Handle symbolic links directly from backup.db metadata (0 blobs needed).
 	if meta.SymlinkTarget != "" {
+		if int64(len(meta.SymlinkTarget)) != originalSize {
+			return fmt.Errorf("restored symlink %s size mismatch: got %d bytes, expected %d bytes", relativePath, len(meta.SymlinkTarget), originalSize)
+		}
+		if meta.PlainHash != "" {
+			actualTargetHash := hex.EncodeToString(crypto.Hash([]byte(meta.SymlinkTarget)))
+			if actualTargetHash != meta.PlainHash {
+				return fmt.Errorf("restored symlink %s failed target checksum verification: got %s, expected %s", relativePath, actualTargetHash, meta.PlainHash)
+			}
+		}
 		if err := ensureNoSymlinkParent(r.OutputDir, outPath); err != nil {
 			return fmt.Errorf("unsafe restore path %q: %w", relativePath, err)
 		}
@@ -234,7 +257,22 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 
 	if len(chunks) == 0 && originalSize == 0 {
 		// Empty file
-		return r.writeEmptyFile(outPath)
+		emptyHash := hex.EncodeToString(blake3.New(32, nil).Sum(nil))
+		expectedPlainHash := meta.PlainHash
+		if expectedPlainHash == "" {
+			expectedPlainHash = emptyHash
+		}
+		if expectedPlainHash != emptyHash {
+			return fmt.Errorf("restored file %s failed plaintext checksum verification: got %s, expected %s", relativePath, emptyHash, expectedPlainHash)
+		}
+		if err := r.writeEmptyFile(outPath); err != nil {
+			return err
+		}
+		r.applyMetadata(outPath, fileMtime, fileUID, fileGID, fileMode)
+		return nil
+	}
+	if len(chunks) == 0 && originalSize != 0 {
+		return fmt.Errorf("restored file %s size mismatch: got 0 bytes (0 chunks), expected %d bytes", relativePath, originalSize)
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
 		return fmt.Errorf("failed to create output directory: %w", err)
@@ -260,6 +298,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 	var bytesRestored int64
 	endedWithHole := false
 	batchSize := 10
+	plainHasher := blake3.New(32, nil)
 
 	var zstdDecoder *zstd.Decoder
 	for _, c := range chunks {
@@ -336,6 +375,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 					if _, err := outFile.Seek(int64(entry.size), io.SeekCurrent); err != nil {
 						return fmt.Errorf("failed to seek sparse hole on disk: %w", err)
 					}
+					writeZerosToHasher(plainHasher, entry.size)
 					bytesRestored += int64(entry.size)
 					endedWithHole = true
 				} else {
@@ -343,6 +383,7 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 					if err != nil {
 						return fmt.Errorf("failed to write cached chunk to disk: %w", err)
 					}
+					_, _ = plainHasher.Write(entry.data)
 					bytesRestored += int64(n)
 					endedWithHole = false
 				}
@@ -368,6 +409,8 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 			} else {
 				plaintext = decrypted
 			}
+
+			_, _ = plainHasher.Write(plaintext)
 
 			if isAllZeros(plaintext) {
 				if usesLeft > 0 {
@@ -402,6 +445,14 @@ func (r *Restorer) RestoreFile(ctx context.Context, relativePath string, targetB
 		if err := outFile.Truncate(bytesRestored); err != nil {
 			return fmt.Errorf("failed to set sparse file size %d: %w", bytesRestored, err)
 		}
+	}
+
+	if bytesRestored != originalSize {
+		return fmt.Errorf("restored file %s size mismatch: got %d bytes, expected %d bytes", relativePath, bytesRestored, originalSize)
+	}
+	actualPlainHash := hex.EncodeToString(plainHasher.Sum(nil))
+	if actualPlainHash != meta.PlainHash {
+		return fmt.Errorf("restored file %s failed plaintext checksum verification: got %s, expected %s", relativePath, actualPlainHash, meta.PlainHash)
 	}
 
 	if r.Verbose {
