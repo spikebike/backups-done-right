@@ -70,8 +70,8 @@ func updateBackupUploadedCount(dbJobChan chan<- db.DBJob, backupID int64, count 
 
 // rollbackFailedUploadVersions deletes any file_versions rows created in backupID
 // whose file_blobs reference any hash in failedHashes (cascading file_blobs via
-// ON DELETE CASCADE), removes brand-new files rows left with zero versions, and
-// cleans up unreferenced local_blobs entries. All SQL executes sequentially via
+// ON DELETE CASCADE), and removes brand-new files rows left with zero versions.
+// All SQL executes sequentially via
 // DBWriter so pending StateManager inserts are flushed first without lock contention.
 func rollbackFailedUploadVersions(dbJobChan chan<- db.DBJob, backupID int64, failedHashes []string) (int64, error) {
 	if dbJobChan == nil || len(failedHashes) == 0 {
@@ -90,10 +90,8 @@ func rollbackFailedUploadVersions(dbJobChan chan<- db.DBJob, backupID int64, fai
 		// Args for queries taking (backupID, hash1, hash2, ...).
 		backupAndHashes := make([]any, 0, len(slice)+1)
 		backupAndHashes = append(backupAndHashes, backupID)
-		hashArgs := make([]any, 0, len(slice))
 		for _, h := range slice {
 			backupAndHashes = append(backupAndHashes, h)
-			hashArgs = append(hashArgs, h)
 		}
 
 		// 1. Synchronous Scan barrier flushes prior DBWriter batches (including StateManager
@@ -134,24 +132,9 @@ func rollbackFailedUploadVersions(dbJobChan chan<- db.DBJob, backupID int64, fai
 			ResultChan: delVerCh,
 		}
 		pendingRes = append(pendingRes, delVerCh)
-
-		// 3. Clean up unreferenced local_blobs entries for failed hashes.
-		delLocalCh := make(chan db.DBResult, 1)
-		dbJobChan <- db.DBJob{
-			Query: `
-				DELETE FROM local_blobs
-				WHERE hash_encrypted IN (` + placeholders + `)
-				  AND NOT EXISTS (
-					SELECT 1 FROM file_blobs fb WHERE fb.hash_encrypted = local_blobs.hash_encrypted
-				  )
-			`,
-			Args:       hashArgs,
-			ResultChan: delLocalCh,
-		}
-		pendingRes = append(pendingRes, delLocalCh)
 	}
 
-	// 4. Remove brand-new files rows whose sole version was rolled back.
+	// 3. Remove brand-new files rows whose sole version was rolled back.
 	delFilesCh := make(chan db.DBResult, 1)
 	dbJobChan <- db.DBJob{
 		Query: `
@@ -270,15 +253,6 @@ func insertFileVersion(dbJobChan chan<- db.DBJob, fileID, backupID int64, mtime,
 	}
 	res := <-resChan
 	return versionID, res.Err
-}
-
-// insertLocalBlob asynchronously inserts a local blob mapping.
-func insertLocalBlob(dbJobChan chan<- db.DBJob, plainHash, encHash string, size int) {
-	dbJobChan <- db.DBJob{
-		Query:      "INSERT OR IGNORE INTO local_blobs (hash_plain, hash_encrypted, size) VALUES (?, ?, ?)",
-		Args:       []interface{}{plainHash, encHash, size},
-		ResultChan: make(chan db.DBResult, 1),
-	}
 }
 
 // insertFileBlob asynchronously links a chunk to a file version.

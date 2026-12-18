@@ -104,9 +104,6 @@ func (s *StateManager) processArchive(archive FileArchive) {
 
 	// 3. Insert Chunks
 	for _, chunk := range archive.Chunks {
-		// Log local deduplication blob mapping
-		insertLocalBlob(s.DBJobChan, chunk.PlainHash, chunk.EncHash, chunk.Size)
-
 		// Link chunk to file
 		insertFileBlob(s.DBJobChan, versionID, chunk.EncHash, chunk.Size, chunk.Sequence, chunk.Compressed)
 	}

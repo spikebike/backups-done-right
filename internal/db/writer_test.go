@@ -73,12 +73,9 @@ func TestInitClientDBDropsRedundantUniqueIndexes(t *testing.T) {
 		t.Fatalf("InitClientDB: %v", err)
 	}
 
-	// Simulate an existing DB that still has the two redundant secondary indexes.
+	// Simulate an existing DB that still has the redundant secondary directory index.
 	if _, err := database.Exec("CREATE INDEX idx_directories_path ON directories(full_path)"); err != nil {
 		t.Fatalf("create redundant dir index: %v", err)
-	}
-	if _, err := database.Exec("CREATE INDEX idx_local_blobs_hash_encrypted ON local_blobs(hash_encrypted)"); err != nil {
-		t.Fatalf("create redundant blob index: %v", err)
 	}
 	_ = database.Close()
 
@@ -91,12 +88,38 @@ func TestInitClientDBDropsRedundantUniqueIndexes(t *testing.T) {
 	var redundantCount int
 	if err := reopened.QueryRow(`
 		SELECT COUNT(*) FROM sqlite_master
-		WHERE type = 'index' AND name IN ('idx_directories_path', 'idx_local_blobs_hash_encrypted')
+		WHERE type = 'index' AND name = 'idx_directories_path'
 	`).Scan(&redundantCount); err != nil {
 		t.Fatalf("query sqlite_master: %v", err)
 	}
 	if redundantCount != 0 {
 		t.Fatalf("expected 0 redundant indexes after InitClientDB, got %d", redundantCount)
+	}
+}
+
+func TestInitClientDBDropsLegacyLocalBlobsTable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_local_blobs.db")
+	database, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitClientDB: %v", err)
+	}
+	if _, err := database.Exec(`CREATE TABLE local_blobs (hash_plain TEXT PRIMARY KEY, hash_encrypted TEXT UNIQUE NOT NULL, size INTEGER NOT NULL)`); err != nil {
+		t.Fatalf("create legacy local_blobs: %v", err)
+	}
+	_ = database.Close()
+
+	reopened, err := InitClientDB(dbPath)
+	if err != nil {
+		t.Fatalf("reopen InitClientDB: %v", err)
+	}
+	defer reopened.Close()
+
+	var n int
+	if err := reopened.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name = 'local_blobs'").Scan(&n); err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("expected legacy local_blobs table to be dropped, still present")
 	}
 }
 

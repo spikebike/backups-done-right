@@ -508,12 +508,7 @@ func main() {
 
 
 	if isResetCmd {
-		log.Println("Resetting local deduplication cache and sync states...")
-
-		_, err = database.Exec(`DELETE FROM local_blobs`)
-		if err != nil {
-			log.Fatalf("Failed to clear local_blobs: %v", err)
-		}
+		log.Println("Resetting sync states...")
 
 		_, err = database.Exec(`UPDATE directories SET last_seen = '1970-01-01 00:00:00'`)
 		if err != nil {

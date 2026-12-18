@@ -70,12 +70,6 @@ CREATE TABLE IF NOT EXISTS file_versions (
     FOREIGN KEY(backup_id) REFERENCES backups(id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS local_blobs (
-    hash_plain TEXT PRIMARY KEY,
-    hash_encrypted TEXT UNIQUE NOT NULL,
-    size INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS file_blobs (
     version_id INTEGER NOT NULL,
     hash_encrypted TEXT NOT NULL,
@@ -88,8 +82,8 @@ CREATE TABLE IF NOT EXISTS file_blobs (
 
 
 -- Indexes for fast lookups during directory crawls and syncs.
--- Note: directories(full_path) and local_blobs(hash_encrypted) already have
--- implicit UNIQUE auto-indexes, so no redundant secondary indexes are created.
+-- Note: directories(full_path) already has an implicit UNIQUE auto-index, so no
+-- redundant secondary index is created.
 CREATE INDEX IF NOT EXISTS idx_file_versions_file_id ON file_versions(file_id);
 CREATE INDEX IF NOT EXISTS idx_file_blobs_hash_encrypted ON file_blobs(hash_encrypted);
 `
@@ -123,6 +117,9 @@ func InitClientDB(dbPath string) (*sql.DB, error) {
 	// Drop redundant indexes that duplicated implicit UNIQUE auto-indexes.
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_directories_path")
 	_, _ = db.Exec("DROP INDEX IF EXISTS idx_local_blobs_hash_encrypted")
+	// local_blobs was a write-only plain->encrypted cache that nothing ever read;
+	// drop it from existing databases to shrink backup.db.
+	_, _ = db.Exec("DROP TABLE IF EXISTS local_blobs")
 
 	return db, nil
 }
